@@ -21,6 +21,7 @@ from .worker_partial import partial_result
 
 # Сообщение создателя в ходе воркера (agent_loop) и при воскрешении (run_worker с prior_messages)
 INJECT_PREFIX = "[INJECT]"
+from cortex.core.task_compaction import compact_for_storage, compact_task_messages  # noqa: E402
 from cortex.core.worker_ctx import (  # noqa: E402
     worker_last_answer_var, worker_session_var, worker_state_var, worker_task_var,
 )
@@ -153,6 +154,7 @@ async def _loop_until_answered(deps: WorkerDeps, messages: list, llm_config: dic
     from .agent_loop import STEP_LIMIT_REPLY   # agent_loop импортирует этот модуль: импорт при вызове
     final, out_of_steps = "", False
     for round_no in range(MAX_ANSWER_ROUNDS + 1):
+        messages[:], _ = compact_task_messages(messages)
         result, _ = await deps.agent_loop(
             messages, llm_config, deps.worker_tool_names,
             max_turns=deps.max_turns, session_id=session_id,
@@ -286,7 +288,7 @@ async def run_worker_task(
         )
         deps.worker_session_module.save_session(
             deps.db, task_id, device=device, description=description,
-            messages=worker_messages, parent_session=parent_session,
+            messages=compact_for_storage(worker_messages), parent_session=parent_session,
             status="idle",
         )
         saved = True
@@ -397,7 +399,7 @@ async def resume_worker_task(
         )
         deps.worker_session_module.save_session(
             deps.db, task_id, device=device, description=description,
-            messages=new_messages, parent_session=parent_session,
+            messages=compact_for_storage(new_messages), parent_session=parent_session,
             status="idle",
         )
         saved = True

@@ -11,7 +11,7 @@ from cortex.core.working_board import BoardBudgetError, BoardError, WorkingBoard
 
 
 def test_working_board_pinned_survives_fifo_eviction_and_rejects_pinned_overflow() -> None:
-    board = WorkingBoard(max_chars=300)
+    board = WorkingBoard(max_chars=300, max_pinned_chars=250)
     board.put("sys_ref", "A" * 100, pinned=True, position="top")
     board.put("old_note", "B" * 100, pinned=False)
     board.put("mid_note", "C" * 100, pinned=False)

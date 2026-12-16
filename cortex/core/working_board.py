@@ -21,6 +21,8 @@ from common import bus_health, cli_base, log_tail
 from common.env import env_int
 
 DEFAULT_BOARD_MAX_CHARS = env_int("SAM_WORKING_BOARD_MAX_CHARS", 32_000)
+DEFAULT_MAX_PINNED_SLOTS = env_int("SAM_WORKING_BOARD_MAX_PINNED_SLOTS", 8)
+DEFAULT_PINNED_RATIO = 0.5  # по умолчанию pinned не занимают больше 50% бюджета борды
 DEFAULT_BOARD_FILE = bus_health.BUS_DIR / "cortex-board.json"
 BOARD_SCHEMA_VERSION = 1
 
@@ -95,10 +97,18 @@ class WorkingBoard:
         *,
         path: Path | None = None,
         max_chars: int = DEFAULT_BOARD_MAX_CHARS,
+        max_pinned_chars: int | None = None,
+        max_pinned_slots: int = DEFAULT_MAX_PINNED_SLOTS,
         slots: Iterable[BoardSlot] = (),
     ) -> None:
         self.path = path
         self.max_chars = max(256, int(max_chars))
+        self.max_pinned_chars = (
+            max(128, min(int(max_pinned_chars), self.max_chars))
+            if max_pinned_chars is not None
+            else max(128, int(self.max_chars * DEFAULT_PINNED_RATIO))
+        )
+        self.max_pinned_slots = max(1, int(max_pinned_slots))
         self.slots: list[BoardSlot] = list(slots)
 
     @classmethod
@@ -139,7 +149,17 @@ class WorkingBoard:
         return None
 
     def _enforce_budget(self, candidate: list[BoardSlot]) -> list[BoardSlot]:
-        """Вытеснить самые старые незамороженные (`pinned=False`) слоты FIFO до укладки в `max_chars`."""
+        """Проверить квоту `pinned` и вытеснить самые старые `pinned=False` слоты FIFO до `max_chars`."""
+        pinned_slots = [s for s in candidate if s.pinned]
+        pinned_chars = sum(len(s.content) for s in pinned_slots)
+        if len(pinned_slots) > self.max_pinned_slots or pinned_chars > self.max_pinned_chars:
+            heaviest = sorted(pinned_slots, key=lambda s: len(s.content), reverse=True)[:3]
+            hint = ", ".join(f"{s.id}({len(s.content)})" for s in heaviest)
+            raise BoardBudgetError(
+                f"превышена квота pinned ({len(pinned_slots)}/{self.max_pinned_slots} слотов, "
+                f"{pinned_chars}/{self.max_pinned_chars} симв.); самые тяжёлые: {hint}"
+            )
+
         work = list(candidate)
         total = sum(len(s.content) for s in work)
         while total > self.max_chars:
