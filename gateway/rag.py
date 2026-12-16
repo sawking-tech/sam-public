@@ -78,7 +78,13 @@ DEDUP_SIM_THRESHOLD = 0.92
 SUMMARY_DEFAULT_CHARS = 200
 MMR_DIVERSITY_LAMBDA = 0.7
 # SAM-102: лексическая ветка поиска; 0 - только вектор, как до гибрида
-LEXICAL_ENABLED = env_bool("SAM_RAG_LEXICAL", True)
+from . import features as _features
+
+LEXICAL_ENABLED = _features.is_enabled(_features.FeatureKeys.RAG_LEXICAL)
+
+
+def lexical_enabled() -> bool:
+    return _features.is_enabled(_features.FeatureKeys.RAG_LEXICAL)
 # Сколько фактов читает лексическая ветка за поиск. 10 окт в памяти 4 факта; BM25 по тысячам коротких
 # фактов в Python - миллисекунды, дальше нужен индекс
 LEXICAL_SCAN_LIMIT = env_int("SAM_RAG_LEXICAL_SCAN", 5000)
@@ -536,7 +542,7 @@ class RAGStore:
         score_threshold: float | None = None,
         mmr: bool = False,
         mmr_lambda: float = MMR_DIVERSITY_LAMBDA,
-        lexical_branch: bool = LEXICAL_ENABLED,
+        lexical_branch: bool | None = None,
     ) -> list[RAGResult]:
         """Гибридный поиск (SAM-102): вектор Qdrant + BM25 по словам фактов, слияние RRF → MongoDB.
 
@@ -553,6 +559,8 @@ class RAGStore:
         threshold = score_threshold if score_threshold is not None else self.score_threshold
         pool = top_k * CANDIDATE_FACTOR
 
+        if lexical_branch is None:
+            lexical_branch = lexical_enabled()
         query_vec, vector_hits = self._vector_hits(query, pool, tags, threshold)
         lexical_hits = self._lexical_hits(query, pool, tags) if lexical_branch else []
         candidates = self._fuse(vector_hits, lexical_hits, vector_weight=0.0 if lexical.is_short(query) else 1.0)

@@ -1600,7 +1600,7 @@ async def _start_workflows() -> None:
     global _workflow_scheduler
     from . import workflows
     from .agent import build_workflows
-    if not workflows.ENABLED:
+    if not workflows.is_enabled():
         return
     _workflow_scheduler = build_workflows()
     if _workflow_scheduler is None:
@@ -1647,7 +1647,7 @@ async def _start_dream() -> None:
     """Ночная консолидация памяти (SAM-22): SAM_DREAM=1 включает; без Mongo или памяти - строка в лог."""
     from . import dream
     from .agent import build_dream
-    if not dream.ENABLED:
+    if not dream.is_enabled():
         return
     job = build_dream()
     if job is None:

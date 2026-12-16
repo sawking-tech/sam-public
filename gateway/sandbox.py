@@ -300,6 +300,9 @@ def run(params: dict, root: Path | None = None, limits: Limits | None = None,
     root = Path(root or SANDBOX_DIR)
     command = str(params.get("command") or "").strip()
     job_id = str(params.get("job") or "").strip() or new_id()
+    from . import features
+    if reason := features.disabled_reason(features.FeatureKeys.SANDBOX):
+        return RunOutcome(job_id, reason)
     base = job_path(job_id, root)
     if base is None:      # id не из песочницы - имени журнала у такой задачи нет
         return RunOutcome(job_id, f"job {job_id!r} не из песочницы: нужен id прошлого запуска или пусто")

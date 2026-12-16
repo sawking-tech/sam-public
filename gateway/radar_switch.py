@@ -11,7 +11,7 @@ from __future__ import annotations
 import sys
 from typing import Mapping
 
-from .env import env_bool
+from . import features
 
 ENV = "SAM_RADAR"
 DEFAULT = False
@@ -21,7 +21,9 @@ OFF_LINE = f"радар выключен: {ENV}=1 в .env включает"
 
 
 def enabled(environ: Mapping[str, str] | None = None) -> bool:
-    return env_bool(ENV, DEFAULT, environ=environ)
+    if environ is None:
+        return features.is_enabled(features.FeatureKeys.RADAR)
+    return features.FeatureCatalog(environ=environ).is_enabled(features.FeatureKeys.RADAR)
 
 
 def main() -> None:

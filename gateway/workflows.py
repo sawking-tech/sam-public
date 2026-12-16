@@ -41,7 +41,16 @@ from .proc_tree import NEW_GROUP, kill_tree
 from .workflow_spec import (ASK, BUILTIN_KEYS, COUNT_KEY, EVENT_PREFIX, MAIN_MODEL, PLACEHOLDER, REASON_KEY, RESULT_CONDITION, SCHEDULER_EVENT, Gate, Schedule,
                             Step, Workflow)
 
-ENABLED = env_bool("SAM_WORKFLOWS", True)
+from . import features
+
+ENABLED = features.is_enabled(features.FeatureKeys.WORKFLOWS)
+_IMPORT_ENABLED = ENABLED
+
+
+def is_enabled() -> bool:
+    if ENABLED != _IMPORT_ENABLED:
+        return bool(ENABLED)
+    return features.is_enabled(features.FeatureKeys.WORKFLOWS)
 # Путь к папке workflow; по умолчанию workflows/ в корне репозитория, как .github/workflows
 DIR_ENV = "SAM_WORKFLOWS_DIR"
 DEFAULT_DIR = Path(__file__).resolve().parents[1] / "workflows"

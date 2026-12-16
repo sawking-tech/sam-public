@@ -23,7 +23,16 @@ from typing import Awaitable, Callable
 from .prompts.extract import EXTRACT_FACTS_PROMPT
 from .env import env_bool, env_float
 
-ENABLED = env_bool("SAM_MEMORY_AUTOWRITE", False)
+from . import features
+
+ENABLED = features.is_enabled(features.FeatureKeys.MEMORY_AUTOWRITE)
+_IMPORT_ENABLED = ENABLED
+
+
+def is_enabled() -> bool:
+    if ENABLED != _IMPORT_ENABLED:
+        return bool(ENABLED)
+    return features.is_enabled(features.FeatureKeys.MEMORY_AUTOWRITE)
 AUTO_TAG = "auto"                 # метка факта, записанного автозаписью: видно в list_memories
 # Близость к уже записанному факту, с которой новый считается повтором. Не замерено на памяти SAM;
 # поиск отдаёт косинусную близость эмбеддингов (rag.RAGStore.search)

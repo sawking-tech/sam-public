@@ -42,6 +42,19 @@ def list_capabilities_impl(
         except Exception:
             pass
 
+    from .. import features
+    catalog = features.default_catalog()
+    off_deps = [d.key for d in catalog.all_dependencies() if not d.enabled]
+    off_feats = [f for f in catalog.all_features() if not f.enabled and "paused" not in f.tags]
+    if off_deps or off_feats:
+        lines.append("")
+        lines.append("ВЫКЛЮЧЕННЫЕ ФИЧИ И ЗАВИСИМОСТИ (config/features.json):")
+        for dep in off_deps:
+            lines.append(f"  - dep:{dep} (выключена)")
+        for feat in off_feats:
+            why = f"из-за {', '.join(feat.blocked_by)}" if feat.blocked_by else feat.source
+            lines.append(f"  - {feat.key} ({why})")
+
     return "\n".join(lines)
 
 

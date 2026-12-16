@@ -103,7 +103,7 @@
       "legacyEnv": "SAM_WORKFLOWS"
     },
     "dream": {
-      "enabled": true,
+      "enabled": false,
       "effect": "enables",
       "environments": {},
       "tags": ["memory"],
@@ -116,7 +116,7 @@
       "legacyEnv": "SAM_DREAM"
     },
     "memory.autowrite": {
-      "enabled": true,
+      "enabled": false,
       "effect": "enables",
       "environments": {},
       "tags": ["memory"],

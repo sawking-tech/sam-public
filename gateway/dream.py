@@ -23,7 +23,16 @@ from typing import Any, Awaitable, Callable
 from .heartbeat import in_hours
 from .env import env_bool, env_float, env_int
 
-ENABLED = env_bool("SAM_DREAM", False)
+from . import features
+
+ENABLED = features.is_enabled(features.FeatureKeys.DREAM)
+_IMPORT_ENABLED = ENABLED
+
+
+def is_enabled() -> bool:
+    if ENABLED != _IMPORT_ENABLED:
+        return bool(ENABLED)
+    return features.is_enabled(features.FeatureKeys.DREAM)
 APPLY = env_bool("SAM_DREAM_APPLY", False)
 DREAM_FROM_H = env_int("SAM_DREAM_FROM_H", 3)     # ночью: домашние спят, GPU свободен
 DREAM_TO_H = env_int("SAM_DREAM_TO_H", 6)

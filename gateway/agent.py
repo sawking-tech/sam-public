@@ -72,7 +72,13 @@ DIALOGUE_NOTES_MAX_AGE_S = env_float("SAM_DIALOGUE_NOTES_MAX_AGE_S", 3600.0)
 DIALOGUE_NOTES_TURNS = env_int("SAM_DIALOGUE_NOTES_TURNS", 30)
 # Граница компетенции быстрой (SAM-169): на факт вне контекста быстрая берёт паузу, по существу отвечает основная
 # (workflow fast-handoff); 0 - всё отвечает быстрая
-FAST_BOUNDARY = env_bool("SAM_FAST_BOUNDARY", True)
+from . import features as _features
+
+FAST_BOUNDARY = _features.is_enabled(_features.FeatureKeys.VOICE_FAST_BOUNDARY)
+
+
+def _features_fast_boundary() -> bool:
+    return _features.is_enabled(_features.FeatureKeys.VOICE_FAST_BOUNDARY)
 # Сколько реплик создателя отдаёт входящий канала агента разработки за раз (SAM-164)
 AGENT_INBOX_MAX = env_int("SAM_AGENT_INBOX_MAX", 20)
 # Быстрый голос при ведущем Claude Code (SAM-173): быстрая отвечает сразу, ведущий следом; 0 - ведущий отвечает один
@@ -426,7 +432,7 @@ def build_dream():
 
 def _memory_autowriter():
     """Автозапись фактов перед сжатием: SAM_MEMORY_AUTOWRITE=1 и живое хранилище памяти."""
-    if not _memory_extract.ENABLED or rag_store is None:
+    if not _memory_extract.is_enabled() or rag_store is None:
         return None
     return _memory_extract.AutoWriter(_extract_llm, rag_store)
 
@@ -3632,7 +3638,7 @@ async def run_voice_turn(text: str, session_id: str, on_delta=None, on_reset=Non
         quiet=_quiet_book, say=say_own, notes=dialogue_notes_text, fast_with_lead=FAST_WITH_LEAD,
         fast_runner=_fast_runner(who), notes_parts=dialogue_notes_parts,
         **({"responder_for": _phrase_class.responder_for, "capabilities": capabilities_brief,
-            "pause": _fast_pause} if FAST_BOUNDARY and FAST_PAUSE_PHRASES else {}),
+            "pause": _fast_pause} if _features_fast_boundary() and FAST_PAUSE_PHRASES else {}),
     )
     _voice_last_phrase[session_id] = text   # поправка ответа на прежнюю фразу не отзывает ответ на эту (amend_reply)
     with _idle_gate.gate.activity():   # голосовой ход - тоже не пауза (SAM-62)

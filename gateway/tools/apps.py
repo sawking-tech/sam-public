@@ -88,6 +88,9 @@ def _extras(params: dict) -> tuple[dict, str | None]:
 
 def app_make_impl(params: dict, root: Path, emit: Emit, run: apps.Runner | None = None,
                   sandbox_root: Path | None = None, owner: sandbox.Owner | None = None) -> str:
+    from .. import features
+    if reason := features.disabled_reason(features.FeatureKeys.APPS):
+        return reason
     run = run or apps.docker_run          # в момент вызова: подмена в тесте и настройка видны
     name, command = str(params.get("name") or "").strip(), str(params.get("command") or "").strip()
     files = params.get("files") or {}
@@ -110,6 +113,9 @@ def app_make_impl(params: dict, root: Path, emit: Emit, run: apps.Runner | None 
 
 def app_update_impl(params: dict, root: Path, emit: Emit, run: apps.Runner | None = None,
                     sandbox_root: Path | None = None, owner: sandbox.Owner | None = None) -> str:
+    from .. import features
+    if reason := features.disabled_reason(features.FeatureKeys.APPS):
+        return reason
     run = run or apps.docker_run          # в момент вызова: подмена в тесте и настройка видны
     m, error = _find(root, str(params.get("app") or ""))
     if m is None:

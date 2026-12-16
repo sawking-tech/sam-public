@@ -327,3 +327,13 @@ def is_enabled(key: str) -> bool:
 
 def is_dependency_enabled(key: str) -> bool:
     return _default_catalog.is_dependency_enabled(key)
+
+
+def disabled_reason(key: str, catalog: FeatureCatalog | None = None) -> str | None:
+    """Возвращает однострочную причину отказа, если фича выключена, иначе None."""
+    state = (catalog or _default_catalog).feature_state(key)
+    if state.enabled:
+        return None
+    if state.blocked_by:
+        return f"фича {state.key} выключена ({state.source}: {', '.join(state.blocked_by)})"
+    return f"фича {state.key} выключена ({state.source})"
