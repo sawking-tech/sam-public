@@ -135,7 +135,9 @@ async def test_system_prompt_carries_device_memory_summary_and_skill(session, hi
 async def test_history_turns_reach_model_once_and_clean(fields, history, message, chat):
     deps = runner_deps(said("Ок."), history=history, **fields)
     await runner.run_turn(deps, message, device_id="s")
-    assert [m["content"] for m in _first_request(deps)[1:]] == chat
+    tail = [m["content"] for m in _first_request(deps)[1:]]
+    assert tail[:-1] == chat[:-1]
+    assert tail[-1].endswith(chat[-1])
 
 
 async def test_harmony_history_gives_past_calls_as_text():
@@ -179,8 +181,11 @@ async def test_long_pause_marks_new_session(last, mark):
     history = [] if last is None else [{"role": "user", "content": "x", **last}]
     deps = runner_deps(said("Ок."), history=history, utcnow=lambda: NOW)
     await runner.run_turn(deps, "привет", device_id="s")
-    system = _first_request(deps)[0]["content"]
-    assert (mark in system) if mark else ("НОВАЯ СЕССИЯ" not in system)
+    req = _first_request(deps)
+    # Метка новой сессии идёт в динамическом хвосте, не ломая KV-кэш system-префикса (#47).
+    assert "НОВАЯ СЕССИЯ" not in req[0]["content"]
+    last_user = req[-1]["content"]
+    assert (mark in last_user) if mark else ("НОВАЯ СЕССИЯ" not in last_user)
 
 
 # ──────────────── Итог хода ────────────────

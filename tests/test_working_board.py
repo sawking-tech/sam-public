@@ -74,6 +74,26 @@ def test_working_board_scrubs_secrets_persists_and_drops(tmp_path: Path) -> None
         reloaded.move("nonexistent", "top")
 
 
+def test_working_board_purge_matching_and_clear_blobs() -> None:
+    board = WorkingBoard(max_chars=5000)
+    board.put("safe_pin", "контракт", pinned=True)
+    board.put("bad_pin", "галлюцинация X", pinned=True)
+    board.put("bad_blob", "галлюцинация Y", pinned=False)
+    board.put("ok_blob", "нормальный файл", pinned=False)
+
+    # По умолчанию purge не трогает pinned
+    assert board.purge_matching("галлюцинация") == ["bad_blob"]
+    assert [s.id for s in board.slots] == ["safe_pin", "bad_pin", "ok_blob"]
+
+    # С include_pinned=True вычищает даже успевший запиниться бред
+    assert board.purge_matching("галлюцинация", include_pinned=True) == ["bad_pin"]
+    assert [s.id for s in board.slots] == ["safe_pin", "ok_blob"]
+
+    # clear_blobs сбрасывает все незакреплённые слоты, оставляя проверенные pinned
+    assert board.clear_blobs() == 1
+    assert [s.id for s in board.slots] == ["safe_pin"]
+
+
 def test_working_board_cli_supports_multiline_stdin_put_move_pack_and_render(tmp_path: Path) -> None:
     board_file = tmp_path / "cli-board.json"
 

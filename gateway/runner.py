@@ -238,20 +238,31 @@ def build_messages(
     rag: str,
     llm_config: dict,
     archive: str = "",
+    board: Any = None,
 ) -> list[dict]:
-    """Собирает messages = system + chat_turns + current user (раскладка основной модели). archive - блок давнего из
-    архива к фразе (SAM-228), посчитанный вызывающим вне цикла событий (archive_for)."""
+    """Собирает messages = system (статика + PINNED + сводки) + chat_turns + динамический хвост (#47).
+
+    Выносит `time_line`, `session_break`, `own_work`, `rag`, `archive` и незакреплённые слоты `WorkingBoard`
+    в динамический хвост, чтобы KV-кэш префикса и истории диалога не сбрасывался на каждом ходе.
+    """
+    from memory import ContextInput, build_context_messages
+
     p = prompt_parts(deps, session_id, message, history, rag, llm_config, own_work=True)
-    system_parts = [p.system_prompt, p.time_line, *p.rules]
-    system_parts += [x for x in (p.device_line, p.session_break, p.own_work) if x]
-    if p.rag:
-        system_parts.append(f"{RAG_HEADER}\n{p.rag}")
-    if archive:
-        system_parts.append(archive)
-    system = "\n\n".join(system_parts)
-    if p.summaries:
-        system += f"\n\n{SUMMARIES_HEADER}\n" + SUMMARY_SEP.join(p.summaries)
-    return [{"role": "system", "content": system}, *p.chat_turns, {"role": "user", "content": p.message}]
+    inp = ContextInput(
+        identity=p.system_prompt,
+        rules=tuple(p.rules),
+        infra=p.device_line,
+        board=board,
+        summaries=tuple(p.summaries),
+        chat_turns=p.chat_turns,
+        rag=p.rag,
+        archive=archive,
+        time_line=p.time_line,
+        session_break=p.session_break,
+        own_work=p.own_work,
+        message=p.message,
+    )
+    return build_context_messages(inp)
 
 
 async def archive_for(deps: RunnerDeps, session_id: str, phrase: str, timeout_s: float) -> str:

@@ -240,6 +240,23 @@ class RecoverySessionStore:
             return False, []
         return True, removed
 
+    def evict_acked(self, acked_ids: Any) -> int:
+        """Pre-turn вырезание подтверждённых `ACK(msg_id)` записей из любой глубины Thread Mirror.
+
+        Возвращает количество удалённых записей. Если совпадений нет — файл не перезаписывается.
+        """
+        targets = {str(x) for x in (acked_ids or ()) if x}
+        if not targets:
+            return 0
+        entries = self._read_raw()
+        if not entries:
+            return 0
+        kept = [e for e in entries if str(e.get("id") or "") not in targets]
+        removed = len(entries) - len(kept)
+        if removed == 0:
+            return 0
+        return removed if self._write_raw_atomic(kept) else 0
+
 
 class CortexInboxBuffer:
     """Небольшой выравнивающий буфер входящих сообщений Cortex (`cortex-inbox.jsonl`).
@@ -545,8 +562,9 @@ async def run_recovery_agent_async(
     store = RecoverySessionStore(state_dir, mission.incident_id, max_chars=window_chars)
     inbox = CortexInboxBuffer(state_dir)
     board = WorkingBoard.load(state_dir / "cortex-board.json")
-    board_text = board.render()
-    system_text = f"{RECOVERY_SYSTEM_PROMPT}\n\n{board_text}" if board_text else RECOVERY_SYSTEM_PROMPT
+    pinned_text = board.render_pinned()
+    blobs_text = board.render_blobs()
+    system_text = f"{RECOVERY_SYSTEM_PROMPT}\n\n{pinned_text}" if pinned_text else RECOVERY_SYSTEM_PROMPT
     history = store.load()
     if history and history[0].get("role") == "system":
         history = [{"role": "system", "content": system_text}] + history[1:]
@@ -554,6 +572,8 @@ async def run_recovery_agent_async(
         history = [{"role": "system", "content": system_text}] + history
 
     merged_prompt = inbox.drain_with_pulse(build_wake_prompt(mission))
+    if blobs_text:
+        merged_prompt = f"<working_board>\n{blobs_text}\n</working_board>\n\n{merged_prompt}"
     user_msg = {"role": "user", "content": merged_prompt}
     messages = trim_sliding_window(history + [user_msg], window_chars)
     before_len = len(messages)

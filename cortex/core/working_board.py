@@ -289,6 +289,53 @@ class WorkingBoard:
         self.slots.pop(idx)
         return True
 
+    def clear_blobs(self) -> int:
+        """Оперативно очистить все незакреплённые слоты доски, сохранив проверенные `pinned`."""
+        before = len(self.slots)
+        self.slots = [s for s in self.slots if s.pinned]
+        return before - len(self.slots)
+
+    def purge_matching(self, needle: str, *, include_pinned: bool = False) -> list[str]:
+        """Вычистить слоты, содержащие `needle` (в id или content), чтобы внешний агент мог убрать бред."""
+        term = (needle or "").strip().lower()
+        if not term:
+            return []
+        removed: list[str] = []
+        kept: list[BoardSlot] = []
+        for s in self.slots:
+            matched = term in s.id.lower() or term in s.content.lower()
+            if matched and (include_pinned or not s.pinned):
+                removed.append(s.id)
+            else:
+                kept.append(s)
+        self.slots = kept
+        return removed
+
+    @property
+    def pinned_chars(self) -> int:
+        return sum(len(s.content) for s in self.slots if s.pinned)
+
+    @property
+    def pinned_count(self) -> int:
+        return sum(1 for s in self.slots if s.pinned)
+
+    def oldest_evictable_id(self) -> str | None:
+        """ID самого старого незакреплённого слота, который первым вылетит по FIFO."""
+        for s in self.slots:
+            if not s.pinned:
+                return s.id
+        return None
+
+    def pressure_summary(self) -> str:
+        """Компактная строка давления на рабочую доску и квоту pinned."""
+        pct = int(round((self.total_chars / self.max_chars) * 100)) if self.max_chars else 0
+        victim = self.oldest_evictable_id()
+        victim_part = f", под вытеснением: {victim}" if victim else ""
+        return (
+            f"доска {self.total_chars}/{self.max_chars} ({pct}%{victim_part}), "
+            f"pinned {self.pinned_chars}/{self.max_pinned_chars} ({self.pinned_count}/{self.max_pinned_slots})"
+        )
+
     def toc(self) -> str:
         """Компактное оглавление слотов и остаток бюджета для модели."""
         items = [
@@ -297,6 +344,22 @@ class WorkingBoard:
         ]
         body = ", ".join(items) if items else "пусто"
         return f"L1 WorkingBoard ({self.total_chars}/{self.max_chars} chars): [{body}]"
+
+    def render_pinned(self) -> str:
+        """Рендер только закреплённых слотов (блок [2], для кэшируемого system-префикса без динамического toc)."""
+        pinned = [s for s in self.slots if s.pinned]
+        if not pinned:
+            return ""
+        return "\n\n".join(f"### [PIN:{s.id}]\n{s.content}" for s in pinned)
+
+    def render_blobs(self) -> str:
+        """Рендер только незакреплённых слотов + оглавление (блок [5], без дублирования pinned)."""
+        blobs = [s for s in self.slots if not s.pinned]
+        if not blobs and not self.slots:
+            return ""
+        parts = [f"### [BLOB:{s.id}]\n{s.content}" for s in blobs]
+        parts.append(f"---\n{self.toc()}")
+        return "\n\n".join(parts)
 
     def render(self) -> str:
         """Собрать все слоты строго в их текущем порядке + компактное оглавление внизу."""
@@ -345,6 +408,12 @@ def cli_main(argv: list[str] | None = None) -> int:
     p_drop = sub.add_parser("drop", help="Удалить слот")
     p_drop.add_argument("id")
 
+    p_purge = sub.add_parser("purge", help="Вычистить слоты с указанным текстом/бредом")
+    p_purge.add_argument("needle", help="Подстрока для поиска в id или тексте слота")
+    p_purge.add_argument("--force-pinned", action="store_true", help="Вычищать также закреплённые слоты")
+
+    sub.add_parser("clear-blobs", help="Сбросить все незакреплённые слоты доски")
+
     sub.add_parser("show", help="Показать оглавление слотов и бюджет")
     sub.add_parser("render", help="Вывести собранный текст борды")
 
@@ -378,6 +447,22 @@ def cli_main(argv: list[str] | None = None) -> int:
                     ctx,
                     compact=f"dropped={ok} | {board.toc()}",
                     data={"dropped": ok, "toc": board.toc()},
+                )
+            elif args.cmd == "purge":
+                removed = board.purge_matching(args.needle, include_pinned=args.force_pinned)
+                board.save()
+                cli_base.emit_output(
+                    ctx,
+                    compact=f"purged={len(removed)} ({','.join(removed)}) | {board.toc()}",
+                    data={"purged": removed, "toc": board.toc()},
+                )
+            elif args.cmd == "clear-blobs":
+                count = board.clear_blobs()
+                board.save()
+                cli_base.emit_output(
+                    ctx,
+                    compact=f"cleared_blobs={count} | {board.toc()}",
+                    data={"cleared_blobs": count, "toc": board.toc()},
                 )
             elif args.cmd == "show":
                 cli_base.emit_output(

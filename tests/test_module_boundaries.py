@@ -54,24 +54,26 @@ def test_packages_import_leaf_utils_from_common_not_gateway(pkg):
     assert violations == [], f"{pkg}/ должен импортировать leaf-утилиты из common/*: {violations}"
 
 
-def test_cortex_has_zero_imports_from_gateway():
+@pytest.mark.parametrize("pkg", ["cortex", "memory"])
+def test_autonomous_packages_have_zero_imports_from_gateway(pkg):
     violations = []
-    for rel, line, target in _iter_imports(REPO_ROOT / "cortex"):
+    for rel, line, target in _iter_imports(REPO_ROOT / pkg):
         if target == "gateway" or target.startswith("gateway."):
             violations.append(f"{rel}:{line} -> {target}")
-    assert violations == [], f"cortex/ должен быть автономен от gateway/ (#27 P1): {violations}"
+    assert violations == [], f"{pkg}/ должен быть автономен от gateway/ (#27, #47): {violations}"
 
 
-def test_cortex_has_zero_imports_from_organs():
+@pytest.mark.parametrize("pkg", ["cortex", "memory"])
+def test_autonomous_packages_have_zero_imports_from_organs(pkg):
     local_mcp = frozenset(p.stem for p in (REPO_ROOT / "mcp").glob("*.py"))
     violations = []
-    for rel, line, target in _iter_imports(REPO_ROOT / "cortex"):
+    for rel, line, target in _iter_imports(REPO_ROOT / pkg):
         parts = target.split(".")
         if parts[0] in ("voice", "radar"):
             violations.append(f"{rel}:{line} -> {target}")
         elif parts[0] == "mcp" and len(parts) >= 2 and parts[1] in local_mcp:
             violations.append(f"{rel}:{line} -> {target}")
-    assert violations == [], f"cortex/ не должен импортировать органы напрямую: {violations}"
+    assert violations == [], f"{pkg}/ не должен импортировать органы напрямую: {violations}"
 
 
 def test_legacy_leaf_alias_imports_in_tests_do_not_grow():
