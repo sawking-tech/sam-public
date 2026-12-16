@@ -1,6 +1,14 @@
 {
-  "version": "0.8.0",
+  "version": "0.9.0-alpha",
   "releaseNotes": {
+    "0.9.0-alpha": {
+      "headline": "",
+      "highlights": [],
+      "ru": {
+        "headline": "",
+        "highlights": []
+      }
+    },
     "0.8.0": {
       "headline": "First public release of SAM: restructured documentation and CI, automatic recovery of fallen parts, and working apps on the first try.",
       "highlights": [
