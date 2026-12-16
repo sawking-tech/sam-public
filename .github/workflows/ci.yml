@@ -40,7 +40,7 @@ jobs:
           fi
           changed=$(git diff --name-only "$base" HEAD)
           echo "Изменено:"; echo "$changed"
-          code=$(echo "$changed" | grep -vE '^(docs/|\.claude/|[^/]*\.md$|LICENSE$|\.gitignore$)' || true)
+          code=$(echo "$changed" | grep -vE '^(docs/|\.claude/|\.agents/|[^/]*\.md$|LICENSE$|\.gitignore$)' || true)
           if [ -n "$code" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
             echo "Правка в коде, проверки идут все:"; echo "$code"

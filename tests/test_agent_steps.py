@@ -117,7 +117,7 @@ def test_estimate_adds_the_steps_already_done_before_the_turn():
     assert budgets.estimate("ap02", 3) == POOL.format(pool=2)   # не больше выделенного
 
 
-SKILL = pathlib.Path(__file__).resolve().parents[1] / ".claude" / "skills" / "make-app" / "SKILL.md"
+SKILL = pathlib.Path(__file__).resolve().parents[1] / ".agents" / "skills" / "make-app" / "SKILL.md"
 
 
 def test_make_app_skill_starts_with_app_make_and_checks_after():

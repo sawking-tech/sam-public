@@ -14,7 +14,7 @@ from typing import Callable
 REPO = Path(__file__).resolve().parents[2]
 PLAN_FILE_ENV = "SAM_PLAN_FILE"
 WITHIN_ENV = "SAM_PLAN_WITHIN"          # слаг узла задачи агента в плане: правка только внутри него (plan.mjs --within)
-DEFAULT_PLAN_FILE = ".claude/session-context/plan.kdl"        # от корня репозитория
+DEFAULT_PLAN_FILE = ".agents/session-context/plan.kdl"        # от корня репозитория
 TOOL_ENV = "SAM_PLAN_TOOL"
 DEFAULT_TOOL = Path.home() / ".claude" / "skills" / "plan-and-iterate" / "plan.mjs"
 NODE = "node"

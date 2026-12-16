@@ -24,7 +24,7 @@ from voice.layer import radar_feed
 ROOT = Path(__file__).resolve().parents[1]
 MENTION = re.compile(r"radar|радар", re.I)
 ON = {radar_switch.ENV: "1"}
-SKILLS_DIR = ROOT / ".claude" / "skills"
+SKILLS_DIR = ROOT / ".agents" / "skills"
 SKILLS_WITHOUT_RADAR = ("sam-self", "make-app")
 RADAR_FILES = ("workflows/stand-silence.yml", "SAM.md")
 
