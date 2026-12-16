@@ -304,13 +304,19 @@ def wake_cortex_subprocess(
     if not command:
         return f"не задан {WAKE_CMD_ENV}", True
     try:
-        argv = shlex.split(command, posix=(sys.platform != "win32"))
+        raw_argv = shlex.split(command, posix=(sys.platform != "win32"))
+        argv = [
+            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
+            for tok in raw_argv
+        ]
         proc = subprocess.run(
             argv,
             input=build_wake_prompt(mission),
             cwd=str(repo_root),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=max(5.0, float(timeout_s)),
             check=False,
         )
