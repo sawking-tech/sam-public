@@ -32,15 +32,24 @@ from pathlib import Path
 from typing import Callable
 
 # Запуск из любой папки: корень репозитория на пути импорта
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from gateway.access import auth_headers                     # noqa: E402
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
+from common.access import auth_headers                      # noqa: E402
+from common import bus_health as voice_health               # noqa: E402
+from common.env import env_float                            # noqa: E402
+from cortex.supervisor import (                             # noqa: E402
+    Action as _SupAction,
+    EscalationPolicy as _SupPolicy,
+    RecoveryState as _SupState,
+    check_security_perimeter as _check_perimeter,
+    decide_recovery as _decide_recovery,
+)
+from cortex.supervisor.escalation import emit_bus_event as _emit_bus_event  # noqa: E402
 from gateway.stand_report import COMPRESS_PREFIX, GATEWAY, REPORT_PATH, UP   # noqa: E402
 from gateway import restart                                 # noqa: E402
 from gateway import stand_checks as sc                      # noqa: E402
 from gateway import stand_watch_keeper as keeper            # noqa: E402
-from gateway.env import env_float                           # noqa: E402
 from gateway.stand_checks import DOWN                       # noqa: E402
-from voice.layer import health as voice_health              # noqa: E402
 
 POLL_S = float(os.getenv("SAM_STAND_WATCH_POLL_S", "15"))   # реже не заметить падения в разговоре, чаще - нагрузка wmic
 # Отбивка шлюзу, когда ничего не менялось: каждый второй опрос. Ворота молчания надзора ждут две-три пропущенные
@@ -236,6 +245,70 @@ def post_report(report: dict, url: str = REPORT_URL) -> None:
         pass
 
 
+class SupervisorBridge:
+    """Связка надзора с `cortex.supervisor` (ADR-030, #34): эскалация и аномалии в единую шину."""
+
+    def __init__(
+        self,
+        repo_root: Path = REPO_ROOT,
+        *,
+        policy: _SupPolicy = _SupPolicy(),
+        emit: Callable[[dict], bool] = _emit_bus_event,
+        clock: Callable[[], float] = time.time,
+        log: Callable[[str], None] = print,
+    ) -> None:
+        self._repo_root = repo_root
+        self._policy = policy
+        self._emit = emit
+        self._clock = clock
+        self._log = log
+        self.state = _SupState()
+        self._last_anomalies: tuple[str, ...] = ()
+
+    def tick(self, snap: dict[str, str], *, bus_writable: bool = True, dirty_paths: tuple[str, ...] = ()) -> list[dict]:
+        """Прогнать снимок стенда и проверку периметра через `cortex.supervisor`; вернуть отправленные события."""
+        now = self._clock()
+        emitted: list[dict] = []
+        channel_alive = snap.get(GATEWAY) == UP
+        anomalies = _check_perimeter(self._repo_root, dirty_paths=dirty_paths, bus_writable=bus_writable)
+        codes = tuple(a.code for a in anomalies)
+        if codes != self._last_anomalies:
+            self._last_anomalies = codes
+            for a in anomalies:
+                ev = {"type": "security_anomaly", "code": a.code, "severity": a.severity.value,
+                      "detail": a.detail, "at": now}
+                self._emit(ev)
+                emitted.append(ev)
+                self._log(f"[стенд] аномалия безопасности ({a.severity.value}): {a.code} — {a.detail}")
+
+        critical = next((a.code for a in anomalies if a.severity.value == "critical"), None)
+        for comp, st in sorted(snap.items()):
+            if comp.startswith(COMPRESS_PREFIX):
+                continue
+            action = _decide_recovery(
+                comp,
+                is_up=(st == UP),
+                now=now,
+                state=self.state,
+                policy=self._policy,
+                bus_healthy=bus_writable,
+                channel_to_human_alive=channel_alive,
+                critical_anomaly=critical,
+            )
+            if action in (_SupAction.ESCALATE_CORTEX, _SupAction.BREAK_GLASS):
+                ev = {
+                    "type": action.value,
+                    "component": comp,
+                    "at": now,
+                    "mission_id": self.state.lease.mission_id if self.state.lease else None,
+                    "reason": self.state.lease.reason if self.state.lease else f"{comp} не поднялся",
+                }
+                self._emit(ev)
+                emitted.append(ev)
+                self._log(f"[стенд] эскалация {action.value}: {comp} ({ev['reason']})")
+        return emitted
+
+
 def main() -> None:
     lock = keeper.acquire_lock()
     if lock is None:
@@ -248,6 +321,7 @@ def main() -> None:
     gateway = GatewayKeeper(restart.cold_start_command(os.environ, sys.platform == "win32"), run_gateway_command,
                             keeper.STOP_FLAG.exists, log=lambda line: print(line, flush=True))
     cortex = CortexKeeper(post_cortex_restart, keeper.STOP_FLAG.exists, log=lambda line: print(line, flush=True))
+    supervisor = SupervisorBridge(log=lambda line: print(line, flush=True))
     print(f"[стенд] надзор запущен, PID {os.getpid()}", flush=True)
     while True:
         mark["tick"] = time.time()
@@ -258,6 +332,7 @@ def main() -> None:
         reporter.tick(now)
         gateway.tick(now.get(GATEWAY))
         cortex.tick(now.get(sc.CORTEX) if now.get(GATEWAY) == UP else None)    # шлюз лежит - Cortex поднимет его старт
+        supervisor.tick(now)
         time.sleep(POLL_S)
 
 

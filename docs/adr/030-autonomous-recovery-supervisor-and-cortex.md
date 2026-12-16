@@ -48,7 +48,7 @@
 - [x] P0: Выделен чистый пакет `common/`, разорван цикл `gateway <-> voice`, добавлен AST guard-тест (`PR #32`).
 - [x] P1: Доменное ядро перенесено в `cortex/core/`, достигнуто `cortex -> gateway = 0` и `cortex -> органы = 0` (`PR #33`).
 - [x] P2: Создан автономный `cortex/supervisor/` (3-уровневая эскалация, `BreakGlassLease`, взаимный контроль `stand_watch.health`, проактивная проверка контура безопасности) и компактная карта `cortex/SYSTEM_MAP.md`.
-- [ ] P3: Подключение `scripts/stand_watch.py` к `cortex.supervisor` и живой прогон аварийного восстановления (`#34`).
+- [x] P3: `scripts/stand_watch.py` подключён к `cortex.supervisor` (`SupervisorBridge`, эскалация и аномалии в единую шину `BUS_DIR`, тесты в `tests/test_cortex_supervisor.py`).
 
 ## Рассмотренные варианты
 

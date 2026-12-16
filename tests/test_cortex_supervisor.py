@@ -96,3 +96,40 @@ def test_emit_bus_event_writes_jsonl_to_single_bus(tmp_path):
     assert ok is True
     lines = (tmp_path / EVENTS_FILE).read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 1 and json.loads(lines[0])["component"] == "mcp"
+
+
+def test_stand_watch_supervisor_bridge_escalates_and_emits_anomalies(tmp_path):
+    from scripts import stand_watch
+
+    (tmp_path / "gateway").mkdir()
+    (tmp_path / "gateway" / "tool_policy.json").write_text('{"deny": ["rm -rf"]}', encoding="utf-8")
+
+    now = [100.0]
+    events: list[dict] = []
+    bridge = stand_watch.SupervisorBridge(
+        repo_root=tmp_path,
+        policy=EscalationPolicy(max_restarts=1, base_backoff_s=5.0, max_backoff_s=10.0),
+        emit=lambda ev: events.append(ev) or True,
+        clock=lambda: now[0],
+        log=lambda _: None,
+    )
+
+    # Попытка 1 (RESTART) -> в шину эскалации ещё не пишем
+    assert bridge.tick({"gateway": "up", "mcp": "down"}) == []
+    # Попытка 2 (исчерпали max_restarts=1) -> ESCALATE_CORTEX
+    now[0] = 110.0
+    out = bridge.tick({"gateway": "up", "mcp": "down"})
+    assert len(out) == 1 and out[0]["type"] == "escalate_cortex" and out[0]["component"] == "mcp"
+
+    # Повреждение контура при упавшем шлюзе -> security_anomaly + BREAK_GLASS
+    now[0] = 120.0
+    out2 = bridge.tick({"gateway": "down", "mcp": "down"}, dirty_paths=("common/access.py",))
+    types = {e["type"] for e in out2}
+    assert {"security_anomaly", "break_glass"} <= types
+    assert bridge.state.lease is not None and bridge.state.lease.active is True
+
+    # Канал и чистота вернулись -> BreakGlassLease автоматически снят
+    now[0] = 130.0
+    bridge.tick({"gateway": "up", "mcp": "up"}, dirty_paths=())
+    assert bridge.state.lease.active is False
+
