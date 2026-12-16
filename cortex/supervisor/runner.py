@@ -280,13 +280,11 @@ def build_wake_prompt(mission: RecoveryMission) -> str:
     anoms = ", ".join(a.code for a in mission.anomalies) or "нет"
     logs_block = "\n\n".join(mission.log_tails.values()) if mission.log_tails else "(срезы логов отсутствуют)"
     return (
-        f"ПРОБУЖДЕНИЕ CORTEX (mission_id={mission.lease.mission_id}, incident_id={mission.incident_id})\n"
-        f"Причина: {mission.reason}\n"
-        f"Аномалии: {anoms}\n\n"
-        f"Срочно загрузи скилл `self-recovery` (.agents/skills/self-recovery/SKILL.md) и проверь хелсчеки.\n"
-        f"Порядок восстановления:\n{plan_lines}\n\n"
+        f"Пульс Cortex (mission={mission.lease.mission_id}, incident={mission.incident_id}): {mission.reason}. "
+        f"Аномалии: {anoms}.\n"
+        f"Проверь состояние стенда по порядку (при необходимости см. скилл self-recovery):\n{plan_lines}\n\n"
         f"Хвосты логов:\n{logs_block[:4096]}\n\n"
-        f"Карта системы (cortex/SYSTEM_MAP.md):\n{mission.system_map[:3072]}\n"
+        f"Карта (cortex/SYSTEM_MAP.md):\n{mission.system_map[:3072]}\n"
     )
 
 
@@ -971,9 +969,9 @@ def check_total_silence(
     if not proof.all_green:
         reasons.append(proof.reason)
     return (
-        "ТРЕВОГА (dead-man switch): нет признаков связи с миром ("
+        "Внутренний пульс: нет свежих признаков связи с миром ("
         + "; ".join(reasons)
-        + "). Срочно загрузи скилл self-recovery и выполни диагностику P0 -> P1 -> P2 -> P3."
+        + "). Если это не плановая пауза, проверь хелсчеки стенда (при необходимости — скилл self-recovery)."
     )
 
 
