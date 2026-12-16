@@ -7,9 +7,10 @@
 
 | Блок | Роль | Процесс |
 |---|---|---|
-| `common/` | чистый leaf-слой без зависимостей: `env`, `access`, `privilege_key`, `secret_mask`, `app_tools`, `bus_health`, `speech_meta`, `cli_utils`, `log_tail` | библиотека (импортируется всеми пакетами) |
-| `cortex/` | **Слой 1 (базовый харнес):** агентское ядро (`core/`), ACP-агент (`acp/`), автономный надзор, кратковременная память, буфер, пульс и восстановительный агент (`supervisor/`), карта (`SYSTEM_MAP.md`) | `python -m cortex.acp`, `python -m cortex.supervisor` |
-| `gateway/` | **Слой 2 (SAM-харнес):** HTTP/WS шлюз, оркестрация, большая память (`data/sam.db` + `data/qdrant`), песочница, приложения (`/apps`), workflow | процесс `uvicorn gateway.main:app`, порт 8000 |
+| `common/` | чистый leaf-слой без зависимостей: `env`, `cli_base`, `access`, `privilege_key`, `secret_mask`, `app_tools`, `bus_health`, `speech_meta`, `cli_utils`, `log_tail` | библиотека (импортируется всеми пакетами) |
+| `cortex/` | **Слой 1 (базовый харнес):** агентское ядро (`core/`: `agent_loop`, `working_board`, `task_compaction`), ACP-агент (`acp/`), автономный надзор, пульс и восстановительный агент (`supervisor/`), карта (`SYSTEM_MAP.md`) | `python -m cortex.acp`, `python -m cortex.supervisor` |
+| `memory/` | **Автономный слой памяти и контекста (0 импортов из `gateway/` и органов):** `ContextJournal` (Checkpoint+WAL), `ContextThreadRepo` + `memory/repos/`, `ContextBuilder` (под KV-кэш), зональная разметка `segments`, система ассоциаций `associations` | библиотека (`memory/`) |
+| `gateway/` | **Слой 2 (HTTP/WS-фасад и корень композиции):** маршруты, шина-клей `EventBus`, сжатие, песочница, приложения (`/apps`), планировщик workflow | процесс `uvicorn gateway.main:app`, порт 8000 |
 | `voice/` | голосовой слой: слух, синтез, шина, мост, тикер | процессы `voice.layer.voice`, `.bridge`, `.ticker` |
 | `mcp/` | MCP-серверы и агрегатор | процесс `mcp/mcp_aggregator.py`, порт 3000; остальные — его дочерние |
 | `radar/` | радар присутствия, отдельное приложение (на паузе, `SAM_RADAR=1`) | процесс `python -m radar.presence_service`, порт 8010 |
@@ -106,18 +107,24 @@ flowchart BT
     COMMON["common\n(leaf-утилиты, 0 зависимостей)"]
 
     subgraph CORTEX["Слой 1: базовый харнес (cortex)"]
-        CORE["cortex.core"] --> COMMON
+        CORE["cortex.core\n(agent_loop, WorkingBoard, task_compaction)"] --> COMMON
         ACP["cortex.acp"] --> CORE
         ACP --> COMMON
         SUP["cortex.supervisor"] --> CORE
         SUP --> COMMON
     end
 
-    subgraph SAM["Слой 2: SAM-харнес (gateway + органы)"]
-        GW["gateway"] --> COMMON
+    subgraph MEM["Автономный слой памяти (memory)"]
+        MEMORY["memory\n(ContextJournal, ContextThreadRepo,\nContextBuilder, segments, associations)"] --> COMMON
+        MEMORY --> CORE
+    end
+
+    subgraph SAM["Слой 2: фасад (gateway) + органы"]
+        GW["gateway\n(HTTP/WS-фасад, EventBus-клей,\nworkflows, /apps, sandbox)"] --> COMMON
         GW --> CORE
         GW --> ACP
         GW --> SUP
+        GW --> MEMORY
         VOICE["voice"] --> COMMON
         MCP["mcp"] --> COMMON
         RADAR["radar"] --> COMMON

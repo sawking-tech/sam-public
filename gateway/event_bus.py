@@ -27,29 +27,135 @@ def _as_is(value: Any) -> Any:
     return value
 
 
+class ThreadPersistSubscriber:
+    """Независимый подписчик `EventBus` для записи событий в `ContextThread` (БД) и отправки `thread_ack` (#59)."""
+
+    def __init__(
+        self,
+        db=None,
+        *,
+        on_history: Callable[[str], Any] | None = None,
+        on_ack: Callable[[str, str], Any] | None = None,
+    ) -> None:
+        self.db = db
+        self.on_history = on_history
+        self.on_ack = on_ack
+
+    def __call__(self, event_type: str, data: dict) -> None:
+        session_id = data.get("session")
+        if event_type not in _PERSIST or self.db is None or not session_id or data.get("system"):
+            return
+        try:
+            from .self_config import get_instance as _get_self_cfg
+            if _get_self_cfg().get("debug_mode", False):
+                return  # debug — не персистим
+        except Exception:
+            pass
+        self.persist(event_type, session_id, data)
+
+    def persist(self, event_type: str, session_id: str, data: dict) -> bool:
+        doc = {"session_id": session_id, "msg_id": data.get("msg_id", ""), "timestamp": datetime.utcnow()}
+        if event_type == "user_message":
+            doc.update({"role": "user", "content": data.get("content", ""),
+                        **({"who": data["who"]} if data.get("who") else {})})
+            if secret_mark.is_secret_phrase(doc["content"]):
+                doc[secret_mark.FIELD] = True
+        elif event_type in ("assistant_reply", "assistant_spoken"):
+            doc.update({
+                "role": "assistant",
+                "content": data.get("content") or data.get("voice") or "",
+            })
+            if data.get("fate"):
+                doc["fate"] = data["fate"]
+        elif event_type == "tool_call":
+            doc.update({
+                "role": "tool_call",
+                "tool_name": data.get("name", ""),
+                "tool_args": data.get("args", {}),
+                "content": "",
+            })
+        elif event_type == "tool_result" and data.get(LINGER):
+            doc.update({"role": "tool", "tool_name": data.get("name", ""), "content": data.get("content", ""),
+                        LINGER: True})
+        elif event_type == "tool_result":
+            return False
+        doc.update({k: data[k] for k in _MARKS if data.get(k)})
+        try:
+            from .sqlite_store import SqliteStore
+            if isinstance(self.db, SqliteStore):
+                from .repos.sqlite.session_repo import SqliteSessionRepo
+                SqliteSessionRepo(self.db).insert_raw(doc)
+            else:
+                self.db.sessions.insert_one(doc)
+        except Exception as e:
+            print(f"[EventBus] history write failed: {event_type} session={session_id}: {e}")
+            return False
+        if self.on_ack is not None and doc.get("msg_id"):
+            try:
+                self.on_ack(str(doc["msg_id"]), session_id)
+            except Exception as e:
+                print(f"[EventBus] ack listener failed: session={session_id}: {e}")
+        if not doc.get(IGNORE) and self.on_history is not None:
+            try:
+                self.on_history(session_id)
+            except Exception as e:
+                print(f"[EventBus] history listener failed: session={session_id}: {e}")
+        return True
+
+
 class EventBus:
     def __init__(self):
         self._subscribers: list[asyncio.Queue] = []
         self._inject_queues: dict[str, asyncio.Queue] = {}
-        self._db = None
         self._scrub: Callable[[Any], Any] = _as_is
-        self._on_history: Callable[[str], Any] | None = None
-        self._listeners: list[Callable[[str, dict], Any]] = []   # SAM-96: workflow по событию
+        self._listeners: list[Callable[[str, dict], Any]] = []   # SAM-96: независимые подписчики шины
+        self._persist_sub = ThreadPersistSubscriber(
+            db=None,
+            on_ack=self._emit_ack,
+        )
+
+    @property
+    def _db(self):
+        return self._persist_sub.db
+
+    @_db.setter
+    def _db(self, db):
+        self._persist_sub.db = db
+
+    @property
+    def _on_history(self):
+        return self._persist_sub.on_history
+
+    @_on_history.setter
+    def _on_history(self, listener):
+        self._persist_sub.on_history = listener
 
     def set_scrubber(self, scrub: Callable[[Any], Any]) -> None:
         """Чем чистить данные события до монитора и истории (SAM-88: секрет не утекает); корень композиции."""
         self._scrub = scrub
 
     def set_db(self, db):
-        self._db = db
+        """Подключить или отключить (`None`) независимого подписчика записи в `ContextThread`."""
+        self._persist_sub.db = db
 
     def set_history_listener(self, listener: Callable[[str], Any]) -> None:
         """Кого звать с id сессии после записи реплики в историю (SAM-97: постановка сжатия); корень композиции."""
-        self._on_history = listener
+        self._persist_sub.on_history = listener
 
     def add_listener(self, listener: Callable[[str, dict], Any]) -> None:
         """Слушатель каждого события (тип, данные после маскировки); его сбой - строка в лог, шина работает."""
         self._listeners.append(listener)
+
+    def notify_listeners(self, event_type: str, data: dict) -> None:
+        """Внутреннее уведомление слушателей шины без отправки в WS-монитор (например `thread_ack`)."""
+        for listener in self._listeners:
+            try:
+                listener(event_type, data)
+            except Exception as e:
+                print(f"[EventBus] слушатель {event_type}: {e}")
+
+    def _emit_ack(self, acked_id: str, session_id: str) -> None:
+        self.notify_listeners("thread_ack", {"acked_id": acked_id, "session": session_id})
 
     # ── Subscribe / Unsubscribe (WS monitor) ─────────────────────────────────
 
@@ -102,76 +208,20 @@ class EventBus:
         for q in dead:
             self._drop(q)
 
-        for listener in self._listeners:
-            try:
-                listener(event_type, data)
-            except Exception as e:
-                print(f"[EventBus] слушатель {event_type}: {e}")
+        # 2. Независимые слушатели шины (ContextJournal, workflows и др.)
+        self.notify_listeners(event_type, data)
 
-        # 2. Persist to MongoDB (session events only, skip system=True)
-        # Debug-режим из self_config → НЕ сохраняем chat history,
-        # remember() в RAG всё равно работает (отдельная коллекция).
-        session_id = data.get("session")
-        if event_type in _PERSIST and self._db is not None and session_id and not data.get("system"):
-            try:
-                from .self_config import get_instance as _get_self_cfg
-                if _get_self_cfg().get("debug_mode", False):
-                    return  # debug — не персистим
-            except Exception:
-                pass
-            self._persist(event_type, session_id, data)
+        # 3. Опциональный подписчик записи в ContextThread (БД); при db=None шина работает без БД
+        self._persist_sub(event_type, data)
 
     def _persist(self, event_type: str, session_id: str, data: dict):
-        doc = {"session_id": session_id, "msg_id": data.get("msg_id", ""), "timestamp": datetime.utcnow()}
-        if event_type == "user_message":
-            doc.update({"role": "user", "content": data.get("content", ""),
-                        **({"who": data["who"]} if data.get("who") else {})})   # кто сказал - для голосового хода
-            if secret_mark.is_secret_phrase(doc["content"]):   # ADR-027: секрет помечается кодом при записи
-                doc[secret_mark.FIELD] = True
-        elif event_type in ("assistant_reply", "assistant_spoken"):
-            # Сохраняем RAW content (со всеми <think> и мета-тегами): после F5 renderRaw в мониторе
-            # разберёт его на речь и мета-блоки.
-            doc.update({
-                "role": "assistant",
-                "content": data.get("content") or data.get("voice") or "",
-            })
-            if data.get("fate"):
-                doc["fate"] = data["fate"]   # судьба реплики - поле записи, не текст
-        elif event_type == "tool_call":
-            # нейтральный формат — форматируется при чтении под текущую модель
-            doc.update({
-                "role": "tool_call",
-                "tool_name": data.get("name", ""),
-                "tool_args": data.get("args", {}),
-                "content": "",
-            })
-        elif event_type == "tool_result" and data.get(LINGER):
-            # тело скилла: живёт в контексте несколько ходов целиком (runner), сжатие его не пересказывает
-            doc.update({"role": "tool", "tool_name": data.get("name", ""), "content": data.get("content", ""),
-                        LINGER: True})
-        elif event_type == "tool_result":
-            return  # не сохраняем — шум в истории, воркер пишет через report_status
-        doc.update({k: data[k] for k in _MARKS if data.get(k)})
-        try:
-            from .sqlite_store import SqliteStore
-            if isinstance(self._db, SqliteStore):
-                from .repos.sqlite.session_repo import SqliteSessionRepo
-                SqliteSessionRepo(self._db).insert_raw(doc)
-            else:
-                self._db.sessions.insert_one(doc)
-        except Exception as e:
-            # Реплика не попала в историю: следующий ход её не увидит (SAM-76)
-            print(f"[EventBus] history write failed: {event_type} session={session_id}: {e}")
-            return
-        if not doc.get(IGNORE):   # скрытая запись (фон, SAM-98) контекст модели не меняет - сжатию нечего ставить
-            self._notify_history(session_id)
+        self._persist_sub.persist(event_type, session_id, data)
 
     def _notify_history(self, session_id: str) -> None:
-        """Сбой слушателя не роняет emit: реплика уже в истории и в мониторе."""
-        if self._on_history is None:
+        if self._persist_sub.on_history is None:
             return
         try:
-            self._on_history(session_id)
+            self._persist_sub.on_history(session_id)
         except Exception as e:
             print(f"[EventBus] history listener failed: session={session_id}: {e}")
 

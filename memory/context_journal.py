@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -19,8 +20,15 @@ from common import bus_health, log_tail
 from common.env import env_int
 
 SHORT_MEMORY_FILE = "cortex-short-memory.jsonl"
+CHECKPOINT_FILE = "cortex-checkpoint.json"
 DEFAULT_WINDOW_CHARS = env_int("SAM_RECOVERY_WINDOW_CHARS", 240_000)
 SHORT_MEMORY_WINDOW_CHARS = env_int("SAM_CORTEX_SHORT_MEMORY_CHARS", 32_000)
+
+_JOURNAL_ROLES = {
+    "user_message": "user",
+    "assistant_reply": "assistant",
+    "assistant_spoken": "assistant",
+}
 
 
 def _scrub_obj(obj: Any) -> Any:
@@ -87,7 +95,20 @@ class ContextJournal:
     ) -> None:
         self.incident_id = incident_id
         self.path = base_dir / SHORT_MEMORY_FILE
+        self.checkpoint_path = base_dir / CHECKPOINT_FILE
         self.max_chars = max_chars
+        self._lock = threading.RLock()
+        self._seq = self._init_seq()
+
+    def _init_seq(self) -> int:
+        cp_seq = int(self.load_checkpoint().get("watermark_seq") or 0)
+        wal_seq = max((int(e.get("seq") or 0) for e in self._read_raw()), default=0)
+        return max(cp_seq, wal_seq)
+
+    @property
+    def current_seq(self) -> int:
+        with self._lock:
+            return self._seq
 
     def _read_raw(self) -> list[dict[str, Any]]:
         if not self.path.is_file():
@@ -141,24 +162,27 @@ class ContextJournal:
         return self._read_raw()[-int(count):]
 
     def append(self, messages: list[dict[str, Any]]) -> list[str]:
-        """Дописать новые сообщения в JSONL (с автогенерацией `id`, `at` и маскировкой секретов)."""
+        """Дописать новые сообщения в JSONL (с монотонным `seq`, `id`, `at` и маскировкой секретов)."""
         if not messages:
             return []
         ids: list[str] = []
         now = time.time()
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fh:
-                for msg in messages:
-                    clean = _scrub_obj(dict(msg))
-                    entry_id = str(clean.get("id") or uuid.uuid4().hex[:12])
-                    clean["id"] = entry_id
-                    clean.setdefault("at", now)
-                    ids.append(entry_id)
-                    fh.write(json.dumps(clean, ensure_ascii=False) + "\n")
-                fh.flush()
-        except OSError:
-            return []
+        with self._lock:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with self.path.open("a", encoding="utf-8") as fh:
+                    for msg in messages:
+                        clean = _scrub_obj(dict(msg))
+                        entry_id = str(clean.get("id") or uuid.uuid4().hex[:12])
+                        self._seq += 1
+                        clean["id"] = entry_id
+                        clean["seq"] = self._seq
+                        clean.setdefault("at", now)
+                        ids.append(entry_id)
+                        fh.write(json.dumps(clean, ensure_ascii=False) + "\n")
+                    fh.flush()
+            except OSError:
+                return []
         return ids
 
     def pop_tail(self, count: int, expected_last_id: str) -> tuple[bool, list[dict[str, Any]]]:
@@ -178,19 +202,193 @@ class ContextJournal:
             return False, []
         return True, removed
 
-    def evict_acked(self, acked_ids: Any) -> int:
-        """Pre-turn вырезание подтверждённых `ACK(msg_id)` записей из любой глубины журнала.
+    def evict_acked(self, acked_ids: Any, *, max_seq: int | None = None) -> int:
+        """Pre-turn вырезание подтверждённых `ACK(msg_id)` записей из WAL (опционально не выше `max_seq`).
 
-        Возвращает количество удалённых записей. Если совпадений нет — файл не перезаписывается.
+        Если задан `max_seq`, записи с `seq > max_seq` никогда не удаляются - защита от гонки
+        между формированием `thread_checkpoint` и параллельным `thread_ack`.
         """
+        targets = {str(x) for x in (acked_ids or ()) if x}
+        if not targets and max_seq is None:
+            return 0
+        with self._lock:
+            entries = self._read_raw()
+            if not entries:
+                return 0
+            kept: list[dict[str, Any]] = []
+            for e in entries:
+                eid = str(e.get("id") or "")
+                eseq = int(e.get("seq") or 0)
+                if max_seq is not None and eseq > max_seq:
+                    kept.append(e)
+                    continue
+                if eid in targets or (max_seq is not None and eseq > 0 and eseq <= max_seq and (not targets or e.get("acked"))):
+                    continue
+                kept.append(e)
+            removed = len(entries) - len(kept)
+            if removed == 0:
+                return 0
+            return removed if self._write_raw_atomic(kept) else 0
+
+    def mark_acked(self, acked_ids: Any) -> int:
+        """Пометить записи `acked=True` без удаления тех, что ещё не покрыты `checkpoint` (watermark_seq)."""
         targets = {str(x) for x in (acked_ids or ()) if x}
         if not targets:
             return 0
-        entries = self._read_raw()
-        if not entries:
-            return 0
-        kept = [e for e in entries if str(e.get("id") or "") not in targets]
-        removed = len(entries) - len(kept)
-        if removed == 0:
-            return 0
-        return removed if self._write_raw_atomic(kept) else 0
+        with self._lock:
+            cp = self.load_checkpoint()
+            watermark = int(cp.get("watermark_seq") or 0)
+            cp_ids = {str(t.get("id") or t.get("msg_id") or "") for t in cp.get("turns") or ()}
+            entries = self._read_raw()
+            if not entries:
+                return 0
+            changed = 0
+            kept: list[dict[str, Any]] = []
+            for e in entries:
+                eid = str(e.get("id") or "")
+                eseq = int(e.get("seq") or 0)
+                if eid in targets:
+                    covered = (eid in cp_ids) or (watermark > 0 and eseq > 0 and eseq <= watermark)
+                    if covered:
+                        changed += 1
+                        continue
+                    if not e.get("acked"):
+                        e = {**e, "acked": True}
+                        changed += 1
+                kept.append(e)
+            if changed == 0:
+                return 0
+            return changed if self._write_raw_atomic(kept) else 0
+
+    # ── Checkpoint (последнее известное состояние ContextThread, #59) ────────
+
+    def save_checkpoint(
+        self,
+        summaries: list[str],
+        turns: list[dict[str, Any]],
+        *,
+        thread_rev: str = "",
+        acked_ids: Any = (),
+        watermark_seq: int | None = None,
+    ) -> bool:
+        """Атомарно сохранить снимок `ContextThread` и вырезать из WAL только покрытый префикс (`<= watermark_seq`).
+
+        Записи, прилетевшие в WAL во время формирования снапшота (`seq > watermark_seq`), не удаляются,
+        даже если по ним уже пришёл `thread_ack` - они дождутся следующего чекпоинта.
+        """
+        with self._lock:
+            prev = self.load_checkpoint()
+            prev_wm = int(prev.get("watermark_seq") or 0)
+            turn_ids = {str(t.get("id") or t.get("msg_id") or "") for t in (turns or ()) if isinstance(t, dict)}
+            if watermark_seq is None:
+                # Вычислить верхний seq среди записей WAL, реально попавших в этот снимок
+                matched_seqs = [
+                    int(e.get("seq") or 0)
+                    for e in self._read_raw()
+                    if str(e.get("id") or "") in turn_ids
+                ]
+                eff_watermark = max([prev_wm, *matched_seqs]) if matched_seqs else prev_wm
+            else:
+                eff_watermark = max(prev_wm, int(watermark_seq))
+
+            payload = {
+                "thread_rev": str(thread_rev or ""),
+                "watermark_seq": eff_watermark,
+                "updated_at": time.time(),
+                "summaries": [_scrub_obj(str(s)) for s in (summaries or []) if str(s).strip()],
+                "turns": [_scrub_obj(dict(t)) for t in (turns or []) if isinstance(t, dict) and t.get("role")],
+            }
+            try:
+                self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.checkpoint_path.with_suffix(self.checkpoint_path.suffix + ".tmp")
+                tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                for attempt in range(bus_health.REPLACE_TRIES):
+                    try:
+                        os.replace(tmp, self.checkpoint_path)
+                        break
+                    except PermissionError:
+                        if attempt == bus_health.REPLACE_TRIES - 1:
+                            raise
+                        time.sleep(bus_health.REPLACE_PAUSE_S)
+            except OSError:
+                return False
+
+            # Вырезаем из WAL строго покрытое этим чекпоинтом: id в turns/acked_ids с seq <= eff_watermark
+            covered = turn_ids | {str(x) for x in (acked_ids or ()) if x}
+            if covered or eff_watermark > 0:
+                self.evict_acked(covered, max_seq=eff_watermark if eff_watermark > 0 else None)
+            return True
+
+    def load_checkpoint(self) -> dict[str, Any]:
+        """Загрузить последний сохранённый снимок `ContextThread` (или пустую структуру при его отсутствии)."""
+        empty = {"thread_rev": "", "watermark_seq": 0, "updated_at": 0.0, "summaries": [], "turns": []}
+        if not self.checkpoint_path.is_file():
+            return empty
+        try:
+            raw = json.loads(self.checkpoint_path.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(raw, dict):
+                return empty
+            return {
+                "thread_rev": str(raw.get("thread_rev") or ""),
+                "watermark_seq": int(raw.get("watermark_seq") or 0),
+                "updated_at": float(raw.get("updated_at") or 0.0),
+                "summaries": [str(s) for s in (raw.get("summaries") or []) if str(s).strip()],
+                "turns": [dict(t) for t in (raw.get("turns") or []) if isinstance(t, dict) and t.get("role")],
+            }
+        except (OSError, ValueError, TypeError):
+            return empty
+
+    def load_with_checkpoint(self) -> tuple[list[str], list[dict[str, Any]]]:
+        """Собрать непрерывный контекст `Checkpoint + unacked_tail` без дублирования по `id`/`msg_id`."""
+        with self._lock:
+            cp = self.load_checkpoint()
+            seen_ids: set[str] = set()
+            merged: list[dict[str, Any]] = []
+
+            for item in cp["turns"]:
+                item_id = str(item.get("id") or item.get("msg_id") or "")
+                if item_id:
+                    seen_ids.add(item_id)
+                merged.append({k: v for k, v in item.items() if k in self._LLM_FIELDS})
+
+            for item in self._read_raw():
+                item_id = str(item.get("id") or item.get("msg_id") or "")
+                if item_id and item_id in seen_ids:
+                    continue
+                if item_id:
+                    seen_ids.add(item_id)
+                merged.append({k: v for k, v in item.items() if k in self._LLM_FIELDS})
+
+            return cp["summaries"], trim_sliding_window(merged, self.max_chars)
+
+    def on_bus_event(self, event_type: str, data: dict[str, Any]) -> None:
+        """Независимый подписчик `EventBus`: принимает события с `msg_id`, `thread_ack` и `thread_checkpoint`."""
+        if not isinstance(data, dict):
+            return
+        if event_type == "thread_ack":
+            acked = data.get("acked_id") or data.get("msg_id")
+            if acked:
+                self.mark_acked([acked])
+            return
+        if event_type == "thread_checkpoint":
+            wm = data.get("watermark_seq")
+            self.save_checkpoint(
+                summaries=list(data.get("summaries") or ()),
+                turns=list(data.get("turns") or ()),
+                thread_rev=str(data.get("thread_rev") or ""),
+                acked_ids=list(data.get("acked_ids") or ()),
+                watermark_seq=int(wm) if wm is not None else None,
+            )
+            return
+        if event_type not in _JOURNAL_ROLES or data.get("system") or data.get("ignore"):
+            return
+        content = data.get("content") or data.get("voice") or ""
+        if not str(content).strip():
+            return
+        entry: dict[str, Any] = {
+            "role": _JOURNAL_ROLES[event_type],
+            "content": str(content),
+        }
+        if data.get("msg_id"):
+            entry["id"] = str(data["msg_id"])
+        self.append([entry])

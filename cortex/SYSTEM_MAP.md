@@ -6,11 +6,12 @@
 
 | Пакет | Назначение | Зависимости |
 |---|---|---|
-| `common/` | Чистый leaf-слой: `env`, `access`, `privilege_key`, `secret_mask`, `app_tools`, `bus_health`, `speech_meta`, `cli_utils`, `log_tail` | нет |
-| `cortex/core/` | Доменное ядро агента: `agent_loop`, `llm_client`, `llm_router`, `tool_policy`, `provider_transform`, `guard_patterns` | `common/` |
+| `common/` | Чистый leaf-слой: `env`, `cli_base`, `access`, `privilege_key`, `secret_mask`, `app_tools`, `bus_health`, `speech_meta`, `cli_utils`, `log_tail` | нет |
+| `cortex/core/` | Доменное ядро агента: `agent_loop`, `working_board` (`WorkingBoard`), `task_compaction`, `llm_client`, `llm_router`, `tool_policy`, `provider_transform`, `guard_patterns` | `common/` |
 | `cortex/acp/` | Автономный ACP-агент (`python -m cortex.acp`): сессии, каналы, права | `common/`, `cortex/core/` |
-| `cortex/supervisor/` | Базовый восстановительный харнес (`python -m cortex.supervisor [--once|--deadman|--reset-halt]`): FSM, `topology.py` (P0..P3), `ownership.py` (`helpless`/блэкхол), `recovery_agent.py` (кратковременная память `32K -> 240K`, буфер, локальные tools), `BreakGlassLease`, tamper-evident аудит | `common/`, `cortex/core/` |
-| `gateway/` | HTTP/WS шлюз (`:8000`), хранилище (`data/sam.db` + `data/qdrant`), приложения (`/apps`), планировщик `workflows` | `common/`, `cortex/` |
+| `cortex/supervisor/` | Базовый восстановительный харнес (`python -m cortex.supervisor [--once|--deadman|--reset-halt]`): FSM, `topology.py` (P0..P3), `ownership.py` (`helpless`/блэкхол), `recovery_agent.py`, `BreakGlassLease`, tamper-evident аудит | `common/`, `cortex/core/`, `memory/` |
+| `memory/` | Автономный слой памяти и контекста: `ContextJournal` (Checkpoint+WAL), `ContextThreadRepo` + `memory/repos/`, `ContextBuilder` (под KV-кэш), `segments` (`t`/`b`/`a`), `associations` (система ассоциаций с мягкой деградацией) | `common/`, `cortex/core/` |
+| `gateway/` | Тонкий HTTP/WS-фасад (`:8000`), шина-клей `EventBus`, приложения (`/apps`), планировщик `workflows` | `common/`, `cortex/`, `memory/` |
 | `voice/` | Слух, синтез Silero/Cosy, узел звука (`:10210`), мост к шлюзу | `common/` |
 | `mcp/` | Агрегатор MCP (`:3000`) и серверы инструментов ПК | `common/` |
 | `radar/` | Радар присутствия (`:8010`, на паузе, включается `SAM_RADAR=1`) | `common/` |
