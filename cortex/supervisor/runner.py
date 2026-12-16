@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from common import bus_health
+from common import bus_health, cli_base
 from common.access import auth_headers
 from common.env import env_float
 from common.log_tail import LOGS_DIR, component_log_tail, scrub_log_text
@@ -992,37 +992,40 @@ def check_total_silence(
 
 
 def cli_main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Автономный надзор и самовосстановление Cortex (ADR-030)")
+    parser = cli_base.make_parser(
+        prog="python -m cortex.supervisor",
+        description="Автономный надзор и самовосстановление Cortex (ADR-030, #44)",
+    )
     parser.add_argument("--once", action="store_true", help="Выполнить один тик и выйти (режим крона)")
     parser.add_argument("--deadman", action="store_true", help="Проверка тотальной тишины (gate для вечного крона)")
     parser.add_argument("--reset-halt", action="store_true", help="Сбросить липкое состояние HALTED")
     parser.add_argument("--poll", type=float, default=DEFAULT_POLL_S, help="Интервал опроса в секундах")
-    args = parser.parse_args(argv)
 
-    if args.deadman:
-        alarm = check_total_silence()
-        if alarm:
-            print(alarm, flush=True)
-        return 0
+    def _handle(args: argparse.Namespace, ctx: cli_base.CliContext) -> int:
+        if args.deadman:
+            alarm = check_total_silence()
+            if alarm:
+                cli_base.emit_output(ctx, compact=alarm, data={"alarm": True, "message": alarm})
+            elif ctx.as_json:
+                cli_base.emit_output(ctx, compact="", data={"alarm": False})
+            return cli_base.EXIT_OK
 
-    if args.once or args.reset_halt:
-        runner = SupervisorRunner()
-        res = runner.tick(reset_halt=args.reset_halt)
-        print(
-            json.dumps(
-                {
-                    "state": res.state.value,
-                    "effects": [e.value for e in res.effects],
-                    "events_read": res.events_read,
-                    "mission_id": res.mission_id,
-                    "incident_id": res.incident_id,
-                    "locked_by_other": res.locked_by_other,
-                },
-                ensure_ascii=False,
-            ),
-            flush=True,
-        )
-        return 0
+        if args.once or args.reset_halt:
+            runner = SupervisorRunner()
+            res = runner.tick(reset_halt=args.reset_halt)
+            payload = {
+                "state": res.state.value,
+                "effects": [e.value for e in res.effects],
+                "events_read": res.events_read,
+                "mission_id": res.mission_id,
+                "incident_id": res.incident_id,
+                "locked_by_other": res.locked_by_other,
+            }
+            compact = f"[{ctx.node}] state={res.state.value} effects={','.join(payload['effects'])}"
+            cli_base.emit_output(ctx, compact=compact, data=payload)
+            return cli_base.EXIT_OK
 
-    run_forever(poll_s=args.poll)
-    return 0
+        run_forever(poll_s=args.poll)
+        return cli_base.EXIT_OK
+
+    return cli_base.run_cli(parser, argv, _handle)

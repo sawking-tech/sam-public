@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from common import bus_health, log_tail
+from common import bus_health, cli_base, log_tail
 from common.env import env_int
 
 DEFAULT_BOARD_MAX_CHARS = env_int("SAM_WORKING_BOARD_MAX_CHARS", 32_000)
@@ -291,9 +291,9 @@ class WorkingBoard:
 
 
 def cli_main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
+    parser = cli_base.make_parser(
         prog="python -m cortex.core.working_board",
-        description="CLI-управление L1-бордой Cortex (ADR-031)",
+        description="CLI-управление L1-бордой Cortex (ADR-031, #44)",
     )
     parser.add_argument("--file", type=Path, default=DEFAULT_BOARD_FILE, help="Путь к JSON-файлу борды")
     parser.add_argument("--max-chars", type=int, default=DEFAULT_BOARD_MAX_CHARS, help="Лимит символов борды")
@@ -328,42 +328,55 @@ def cli_main(argv: list[str] | None = None) -> int:
     sub.add_parser("show", help="Показать оглавление слотов и бюджет")
     sub.add_parser("render", help="Вывести собранный текст борды")
 
-    args = parser.parse_args(argv)
-    board = WorkingBoard.load(args.file, max_chars=args.max_chars)
+    def _handle(args: argparse.Namespace, ctx: cli_base.CliContext) -> int:
+        board = WorkingBoard.load(args.file, max_chars=args.max_chars)
+        try:
+            if args.cmd == "put":
+                text = cli_base.read_text_arg(args.content)
+                pinned = False if args.unpin else args.pin
+                slot = board.put(args.id, text, pinned=pinned, position=args.pos)
+                board.save()
+                cli_base.emit_output(ctx, compact=board.toc(), data={"slot": slot.to_dict(), "toc": board.toc()})
+            elif args.cmd == "pin":
+                slot = board.pin(args.id, pinned=not args.unpin, position=args.pos)
+                board.save()
+                cli_base.emit_output(ctx, compact=board.toc(), data={"slot": slot.to_dict(), "toc": board.toc()})
+            elif args.cmd == "move":
+                slot = board.move(args.id, args.pos)
+                board.save()
+                cli_base.emit_output(ctx, compact=board.toc(), data={"slot": slot.to_dict(), "toc": board.toc()})
+            elif args.cmd == "pack":
+                summary = cli_base.read_text_arg(args.summary)
+                ids = [s.strip() for s in args.ids.split(",") if s.strip()]
+                slot = board.pack(ids, args.new_id, summary, pinned=args.pin, position=args.pos)
+                board.save()
+                cli_base.emit_output(ctx, compact=board.toc(), data={"slot": slot.to_dict(), "toc": board.toc()})
+            elif args.cmd == "drop":
+                ok = board.drop(args.id)
+                board.save()
+                cli_base.emit_output(
+                    ctx,
+                    compact=f"dropped={ok} | {board.toc()}",
+                    data={"dropped": ok, "toc": board.toc()},
+                )
+            elif args.cmd == "show":
+                cli_base.emit_output(
+                    ctx,
+                    compact=board.toc(),
+                    data={"toc": board.toc(), "total_chars": board.total_chars, "max_chars": board.max_chars},
+                )
+            elif args.cmd == "render":
+                rendered = board.render()
+                cli_base.emit_output(
+                    ctx,
+                    compact=rendered,
+                    data={"rendered": rendered, "total_chars": board.total_chars, "max_chars": board.max_chars},
+                )
+            return cli_base.EXIT_OK
+        except BoardError as e:
+            raise cli_base.CliError(str(e), code=cli_base.EXIT_USAGE) from e
 
-    try:
-        if args.cmd == "put":
-            text = args.content if args.content is not None else sys.stdin.read()
-            pinned = False if args.unpin else args.pin
-            board.put(args.id, text, pinned=pinned, position=args.pos)
-            board.save()
-            print(board.toc())
-        elif args.cmd == "pin":
-            board.pin(args.id, pinned=not args.unpin, position=args.pos)
-            board.save()
-            print(board.toc())
-        elif args.cmd == "move":
-            board.move(args.id, args.pos)
-            board.save()
-            print(board.toc())
-        elif args.cmd == "pack":
-            summary = args.summary if args.summary is not None else sys.stdin.read()
-            ids = [s.strip() for s in args.ids.split(",") if s.strip()]
-            board.pack(ids, args.new_id, summary, pinned=args.pin, position=args.pos)
-            board.save()
-            print(board.toc())
-        elif args.cmd == "drop":
-            ok = board.drop(args.id)
-            board.save()
-            print(json.dumps({"dropped": ok, "toc": board.toc()}, ensure_ascii=False))
-        elif args.cmd == "show":
-            print(board.toc())
-        elif args.cmd == "render":
-            print(board.render())
-        return 0
-    except BoardError as e:
-        print(f"Ошибка WorkingBoard: {e}", file=sys.stderr)
-        return 2
+    return cli_base.run_cli(parser, argv, _handle)
 
 
 if __name__ == "__main__":
