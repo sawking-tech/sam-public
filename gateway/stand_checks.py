@@ -17,8 +17,8 @@ import subprocess
 import time
 import urllib.request
 
-from voice.layer import health as voice_health
-from voice.layer.config import BUS_DIR
+from shared import bus_health as voice_health
+from shared.bus_health import BUS_DIR
 
 from . import radar_client, radar_switch
 from .stand_report import GATEWAY, UP

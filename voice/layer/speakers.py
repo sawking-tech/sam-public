@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from .config import SELF_PROFILE, VOICES_DIR
-from gateway.env import env_float
+from shared.env import env_float
 
 VOICES = VOICES_DIR
 MODEL = "speechbrain/spkrec-ecapa-voxceleb"

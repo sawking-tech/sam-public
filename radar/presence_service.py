@@ -13,7 +13,7 @@ import uvicorn
 from dotenv import load_dotenv
 
 from gateway import radar_switch, stand_watch_keeper
-from gateway.env import env_int
+from shared.env import env_int
 
 from . import presence_log
 from .presence_api import create_app

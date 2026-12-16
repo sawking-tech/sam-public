@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # gateway из корня
-from gateway.access import auth_headers  # noqa: E402
+from shared.access import auth_headers  # noqa: E402
 
 SERVER = os.getenv("SAM_SERVER", "http://localhost:8000").rstrip("/")
 TIMEOUT_S = 10

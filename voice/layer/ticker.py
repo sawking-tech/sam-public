@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 
 from .bus import LEAD_INBOX, MIC_EVENTS, SAID, TICKS, VOICE_IN, append_jsonl, bus_dir, now_iso
-from gateway.env import env_float
+from shared.env import env_float
 from .turns import speaker_label
 
 POLL_SECS = env_float("SAM_TICKER_POLL_S", 0.5)   # опрос файлов шины; 0,5 с - задержка тика не больше полсекунды

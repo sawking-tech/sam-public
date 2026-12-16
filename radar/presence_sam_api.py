@@ -20,7 +20,7 @@ from fastapi import FastAPI, Query
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
-from gateway.app_tools import TOOL_MARK
+from shared.app_tools import TOOL_MARK
 
 from . import presence_answers as pa
 from . import presence_names as pnames

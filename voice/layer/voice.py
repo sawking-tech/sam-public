@@ -22,7 +22,7 @@ from .hearing import STT, Listener, pick_device
 from .say_out import serve
 from .vmic import FramePublisher
 from gateway import stand_watch_keeper
-from gateway.env import env_bool
+from shared.env import env_bool
 
 DEBUG_AEC = env_bool("SAM_VOICE_DEBUG_AEC", False)  # печатать замер эха, пока я говорю
 

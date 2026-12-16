@@ -48,8 +48,8 @@ import sys
 
 # Ключ SAM_API_KEY для запросов к gateway (SAM-79): модуль доступа общий с gateway, корень репозитория в пути
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from gateway.access import auth_headers  # noqa: E402
-from gateway.env import env_float, env_int  # noqa: E402
+from shared.access import auth_headers  # noqa: E402
+from shared.env import env_float, env_int  # noqa: E402
 from gateway.stt_dedup import INPUT_HEADER, SPEECH_INPUT  # noqa: E402
 AUTH_HEADERS = auth_headers()
 try:

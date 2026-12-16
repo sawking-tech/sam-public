@@ -29,7 +29,7 @@ from .bus import SESSION_JSON, read_json, bus_dir
 from .lexicon import Live as LiveLexicon
 from ..tts_normalize import normalize_for_tts
 from .voice_registry import Live, Registry
-from gateway.env import env_float, env_int
+from shared.env import env_float, env_int
 
 # Адрес - 127.0.0.1, а не localhost: на Windows localhost сначала пробует IPv6 ::1, серверы слушают только
 # IPv4, и каждое соединение ждало 2,05 с (замер 8 окт 23:49: каждая реплика теряла 2 с до первого звука)

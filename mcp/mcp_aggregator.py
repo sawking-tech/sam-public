@@ -66,8 +66,8 @@ log = logging.getLogger(__name__)
 # Доступ по ключу - тот же модуль, что у gateway (корень репозитория в пути: агрегатор запускают
 # как mcp/mcp_aggregator.py). Пакет mcp из pip не затеняется: локальная папка mcp/ без __init__.py.
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from gateway.access import AccessMiddleware, startup_warning  # noqa: E402
-from gateway.env import env_float, env_int  # noqa: E402
+from shared.access import AccessMiddleware, startup_warning  # noqa: E402
+from shared.env import env_float, env_int  # noqa: E402
 from gateway import radar_switch, stand_watch_keeper  # noqa: E402
 
 # Срок выполнения одного вызова инструмента (30 с) и отдельный срок ожидания очереди

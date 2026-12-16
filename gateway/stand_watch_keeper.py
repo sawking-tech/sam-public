@@ -27,8 +27,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from voice.layer import health as voice_health
-from voice.layer.config import BUS_DIR
+from shared import bus_health as voice_health
+from shared.bus_health import BUS_DIR
 
 from .core_paths import REPO
 from .env import env_float

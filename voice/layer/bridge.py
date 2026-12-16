@@ -31,8 +31,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from gateway.access import auth_headers  # ключ SAM_API_KEY (SAM-79)
-from gateway.env import env_float
+from shared.access import auth_headers  # ключ SAM_API_KEY (SAM-79)
+from shared.env import env_float
 from gateway import quiet_mode, stand_watch_keeper
 
 from . import agenda, health, radar_feed

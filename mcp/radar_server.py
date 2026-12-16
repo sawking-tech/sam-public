@@ -26,9 +26,9 @@ import urllib.request
 from mcp.server.fastmcp import FastMCP
 
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # как mcp_aggregator.py: gateway из корня
-from gateway import access, radar_switch  # noqa: E402
+from shared import access, radar_switch  # noqa: E402
 from radar import presence_sam_api as api  # noqa: E402
-from gateway.app_tools import answer  # noqa: E402
+from shared.app_tools import answer  # noqa: E402
 
 URL_ENV = "SAM_RADAR_URL"
 DEFAULT_URL = "http://127.0.0.1:8010"

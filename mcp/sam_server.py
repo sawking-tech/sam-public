@@ -26,7 +26,7 @@ from mcp.server.fastmcp import FastMCP
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # gateway из корня
 from sam_http import SamHttpError, request  # noqa: E402
-from gateway import privilege_key  # noqa: E402
+from shared import privilege_key  # noqa: E402
 UNAUTHORIZED = "шлюз ответил 401"   # начало ошибки sam_http на отказ в доступе
 
 mcp = FastMCP("sam")

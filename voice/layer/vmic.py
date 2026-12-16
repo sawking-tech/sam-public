@@ -21,7 +21,7 @@ from typing import Iterator
 
 import numpy as np
 
-from gateway.env import env_float, env_int
+from shared.env import env_float, env_int
 
 from .frames import Decoder, Fanout, Subscriber, encode
 

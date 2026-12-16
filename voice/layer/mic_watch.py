@@ -14,7 +14,7 @@ from __future__ import annotations
 import time
 from typing import Callable
 
-from gateway.env import env_float
+from shared.env import env_float
 
 # Колбэк входа приходит каждые 40 мс (audio_core.BLOCK). Самый долгий законный перерыв - переоткрытие
 # потоков при смене выхода (_reinit), но оно сбрасывает часы сторожа. 2 с - 50 пропущенных блоков

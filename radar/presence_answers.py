@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 
-from gateway.env import env_float
+from shared.env import env_float
 
 from . import presence_names as pnames
 

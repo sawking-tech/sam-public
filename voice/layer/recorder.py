@@ -16,7 +16,7 @@ import wave
 from pathlib import Path
 
 import numpy as np
-from gateway.env import env_bool
+from shared.env import env_bool
 
 SPEAKER_WAV = "speaker.wav"
 RECORD_FLAG = "record-out"
