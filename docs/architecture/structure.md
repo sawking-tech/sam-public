@@ -5,15 +5,16 @@
 
 ## Крупные блоки
 
-| Блок | Роль | Процесс | Файлов |
-|---|---|---|---|
-| `gateway/` | шлюз: входы, ход, агенты, память, песочница, приложения, workflow | процесс `uvicorn gateway.main:app`, порт 8000 | 252 |
-| `voice/` | голосовой слой: слух, синтез, шина, мост, тикер | процессы `voice.layer.voice`, `.bridge`, `.ticker` | 39 |
-| `cortex/` | свой агент за ACP | подпроцесс шлюза, `python -m cortex.acp` | 12 |
-| `mcp/` | MCP-серверы и агрегатор | процесс `mcp/mcp_aggregator.py`, порт 3000; остальные - его дочерние | 12 |
-| `radar/` | радар присутствия, отдельное приложение | процесс `python -m radar.presence_service`, порт 8010 | 89 |
-| `scripts/` | служебные скрипты стенда и разовые инструменты | по вызову | 37 |
-| `tests/` | тесты | `pytest` | 286 |
+| Блок | Роль | Процесс |
+|---|---|---|
+| `common/` | чистый leaf-слой без зависимостей: `env`, `access`, `privilege_key`, `secret_mask`, `app_tools`, `bus_health`, `speech_meta`, `cli_utils` | библиотека (импортируется всеми пакетами) |
+| `cortex/` | автономное агентское ядро (`core/`), ACP-агент (`acp/`), надзор и детекция аномалий (`supervisor/`), карта системы (`SYSTEM_MAP.md`) | подпроцесс `python -m cortex.acp`, автономный надзор |
+| `gateway/` | шлюз: HTTP/WS входы, оркестрация, хранилище (`data/sam.db` + `data/qdrant`), песочница, приложения (`/apps`), workflow | процесс `uvicorn gateway.main:app`, порт 8000 |
+| `voice/` | голосовой слой: слух, синтез, шина, мост, тикер | процессы `voice.layer.voice`, `.bridge`, `.ticker` |
+| `mcp/` | MCP-серверы и агрегатор | процесс `mcp/mcp_aggregator.py`, порт 3000; остальные — его дочерние |
+| `radar/` | радар присутствия, отдельное приложение (на паузе, `SAM_RADAR=1`) | процесс `python -m radar.presence_service`, порт 8010 |
+| `scripts/` | служебные скрипты стенда и разовые инструменты | по вызову |
+| `tests/` | тесты, включая AST guard-тест границ (`tests/test_module_boundaries.py`) | `pytest` |
 
 Вне Python: `workflows/` (12 файлов - сценарии стенда), `docs/`, `docker/` (Dockerfile шлюза, песочницы, файрвола),
 `n8n-workflows/`, `data/` (вне git).
@@ -57,9 +58,15 @@
 
 ### cortex
 
-`agent.py` - серверная сторона ACP, `mcp_tools.py` - инструменты сессии, `rights.py` - права от создателя,
-`channels.py` - каналы к создателю, `tool_search.py` - поиск инструментов, `updates.py` - события клиенту,
-`stdio.py` - потоки протокола, `prompt.py` - сборка подсказки, `config.py` - настройка из окружения.
+- `core/` — доменное ядро без зависимостей от `gateway`: `agent_loop`, `llm_client`, `llm_router`, `llm_gate`,
+  `llm_monitor`, `provider_transform`, `cooldown_store`, `token_usage`, `reasoning`, `tool_policy`, `readonly_command`,
+  `tool_text_parse`, `agent_levels`, `text_utils`, `guard_scope`, `guard_patterns`, `runaway`, `image_utils`,
+  `acp_config`, `worker_ctx`.
+- `acp/` — серверная сторона ACP (`agent.py`, `mcp_tools.py`, `rights.py`, `channels.py`, `tool_search.py`,
+  `updates.py`, `stdio.py`, `prompt.py`, `config.py`).
+- `supervisor/` — автономный надзор, 3-уровневая эскалация, проактивная детекция аномалий и `BreakGlassLease`
+  ([ADR-030](../adr/030-autonomous-recovery-supervisor-and-cortex.md)).
+- `SYSTEM_MAP.md` — компактная карта системы для автономного восстановления.
 
 ### mcp
 
@@ -76,54 +83,59 @@
 
 ## Зависимости
 
-По импортам в коде: кто кого тянет.
+Стрелка направлена к пакету, который импортируется (инварианты закреплены в `tests/test_module_boundaries.py`):
 
 ```mermaid
-flowchart LR
-  CORTEX[cortex] --> GW[gateway]
-  MCP[mcp] --> GW
-  RADAR[radar] --> GW
-  VOICE[voice] --> GW
-  GW -->|только health и шина| VOICE
-  CORTEX -->|mcp-клиент| MCP
-  SCRIPTS[scripts] --> RADAR
-  SCRIPTS --> GW
-  SCRIPTS --> MCP
+flowchart BT
+    COMMON["common\n(leaf-утилиты, 0 зависимостей)"]
+
+    subgraph CORTEX["cortex (автономное ядро)"]
+        CORE["cortex.core"] --> COMMON
+        ACP["cortex.acp"] --> CORE
+        ACP --> COMMON
+        SUP["cortex.supervisor"] --> COMMON
+    end
+
+    GW["gateway"] --> COMMON
+    GW --> CORE
+    GW --> ACP
+    VOICE["voice"] --> COMMON
+    MCP["mcp"] --> COMMON
+    RADAR["radar"] --> COMMON
 ```
 
-| Откуда → куда | Импортов | Модули |
-|---|---|---|
-| `voice` → `gateway` | 26 | `access`, `env`, `secret_mask`, `speech_meta`, `quiet_mode`, `stand_watch_keeper` |
-| `cortex` → `gateway` | 10 | `llm_client`, `agent_loop`, `llm_router`, `tool_policy`, `readonly_command`, `text_utils` |
-| `mcp` → `gateway` | 12 | `access`, `env` и подобное |
-| `radar` → `gateway` | 8 | `env`, `access` |
-| `gateway` → `voice` | 4 | только `voice.layer.health` и `voice.layer.config` в `stand_checks` и `stand_watch_keeper` |
-
-Правило, которое из этого следует: `gateway` не импортирует модули радара, а говорит с ним по REST
-(`gateway/radar_client.py`). `voice` и `gateway` знают друг о друге только через шину и два модуля состояния,
-поэтому голос работает, когда шлюз лежит.
+Ключевые инварианты границ (`tests/test_module_boundaries.py` в CI):
+- `common/` не импортирует ни один пакет SAM (`0` зависимостей).
+- `cortex/` не импортирует `gateway/` (`0` импортов) и органы `voice/`, `radar/`, локальный `mcp/` (`0` импортов).
+- Цикл `gateway <-> voice` ликвидирован (`gateway -> voice = 0`): оба пакета читают и пишут единую шину через
+  `common.bus_health`.
+- Храповик (ratchet) запрещает добавлять новые импорты leaf-утилит через `sys.modules`-алиасы в `gateway/`.
 
 ## Дерево папок
 
 ```
-gateway/      шлюз и всё, что он делает
- tools/      инструменты модели
- repos/      хранилище (SQLite и MongoDB)
- prompts/     сборка промптов
- acp/       клиент ACP
- static/      монитор, каркас, страницы
-voice/layer/    голосовой слой
- data/voice/bus/  файловая шина (вне git)
-cortex/acp/     свой агент за ACP
-mcp/        MCP-серверы и агрегатор
-radar/       радар присутствия
- static/      страница радара
-scripts/      скрипты стенда и разовые инструменты
-tests/       тесты
-workflows/     сценарии стенда, файлом
-docker/       образы шлюза, песочницы, файрвола
-docs/        документация
-data/        данные стенда, вне git
+common/             чистый leaf-слой (env, access, privilege_key, secret_mask, app_tools, bus_health, speech_meta, cli_utils)
+cortex/             автономный мозг (0 импортов из gateway и органов)
+  core/             доменное ядро агента и LLM
+  acp/              ACP-агент
+  supervisor/       надзор, эскалация, детекция аномалий, break-glass
+  SYSTEM_MAP.md     компактная карта системы
+gateway/            HTTP/WS шлюз, хранилище, песочница, приложения, workflow
+  tools/            инструменты модели
+  repos/            хранилище (SQLite по умолчанию и MongoDB опционально)
+  prompts/          сборка промптов
+  acp/              клиент ACP
+  static/           монитор, каркас, страницы
+voice/layer/        голосовой слой
+mcp/                MCP-серверы и агрегатор
+radar/              радар присутствия (на паузе)
+  static/           страница радара
+scripts/            скрипты стенда и служебные проверки
+tests/              тесты и AST guard-тест границ
+workflows/          сценарии стенда, файлом
+docker/             образы шлюза, песочницы, файрвола
+docs/               документация
+data/               данные стенда (SQLite, Qdrant, apps, шина), вне git
 ```
 
 Новое кладётся по тому же правилу: логика, которая решает, отдельно от того, что трогает внешний мир; доступ к
