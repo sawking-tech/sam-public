@@ -8,7 +8,7 @@
 - битая шапка не роняет скилл: он идёт с именем папки и строкой в логе.
 
 Разбор шапки (parse_skill) отделён от чтения диска (load_index). Папка - SAM_SKILLS_DIR, по умолчанию проектная
-`.claude/skills` - скиллы стенда, их получает любая основная модель; `~/.claude/skills` - личные скиллы Claude Code,
+`.agents/skills` - скиллы стенда, их получает любая основная модель; `~/.claude/skills` - личные скиллы Claude Code,
 шлюз их не раздаёт (SAM-99), кроме перечисленных в SAM_SKILLS_SHARED: по умолчанию глобальные plan-and-iterate и
 code-review. Белый список имён - SAM_SKILLS_ALLOW через запятую (пусто - все). Скилл радара при выключенном радаре
 (`gateway/radar_switch.py`) модели не показывается.
@@ -23,7 +23,7 @@ import yaml
 
 from . import radar_switch
 
-PROJECT_SKILLS_DIR = Path(__file__).resolve().parents[1] / ".claude" / "skills"
+PROJECT_SKILLS_DIR = Path(__file__).resolve().parents[1] / ".agents" / "skills"
 # Пустая переменная в .env - умолчание, а не текущая папка
 SKILLS_DIR = Path(os.getenv("SAM_SKILLS_DIR", "").strip() or PROJECT_SKILLS_DIR)
 PERSONAL_SKILLS_DIR = Path(os.getenv("SAM_PERSONAL_SKILLS_DIR", "").strip() or Path.home() / ".claude" / "skills")

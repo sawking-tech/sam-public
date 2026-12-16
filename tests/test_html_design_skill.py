@@ -5,7 +5,7 @@ from pathlib import Path
 
 from gateway import skills
 
-SKILL_DIR = Path(__file__).resolve().parents[1] / ".claude" / "skills" / "html-design"
+SKILL_DIR = Path(__file__).resolve().parents[1] / ".agents" / "skills" / "html-design"
 EXAMPLE = SKILL_DIR / "example.html"
 URL_ATTRS = ("src", "href", "srcset", "poster", "action", "data")
 EXTERNAL = re.compile(r"^\s*(?:https?:)?//", re.IGNORECASE)        # http://, https:// и адрес без схемы «//host»

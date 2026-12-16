@@ -4,8 +4,8 @@
 # Срабатывает один раз за сессию (определяется по смене PPID Claude Code процесса).
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-CONTEXT_FILE="$REPO_ROOT/.claude/session-context/current.md"
-LOADED_FILE="$REPO_ROOT/.claude/session-context/.loaded-ts"
+CONTEXT_FILE="$REPO_ROOT/.agents/session-context/current.md"
+LOADED_FILE="$REPO_ROOT/.agents/session-context/.loaded-ts"
 
 # ─── Защита от повторного инжекта в той же сессии ─────────────────────────────
 # PPID не работает на Windows bash (всегда 1), используем time-based expiry (8 часов)

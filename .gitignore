@@ -58,3 +58,13 @@ data/
 # Скриншоты и логи Playwright MCP, замок кронов Claude Code
 .playwright-mcp/
 .claude/scheduled_tasks.lock
+
+# Harness-agnostic локальные данные и ссылки на .agents/skills/
+.agents/session-context/
+.agents/memory/
+.agents/.backup/
+.claude/skills
+.gemini/skills
+.opencode/skills
+.kimi/skills
+.codex/skills

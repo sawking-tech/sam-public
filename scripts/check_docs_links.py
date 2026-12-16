@@ -16,8 +16,8 @@ import re
 import sys
 from pathlib import Path
 
-# Где искать: корень README и весь docs/. Скиллы и CLAUDE.md тоже ссылаются на доки
-SOURCES = ("README.md", "CLAUDE.md", "docs", ".claude/skills")
+# Где искать: корень README, AGENTS/CLAUDE/GEMINI и весь docs/. Скиллы тоже ссылаются на доки
+SOURCES = ("README.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "docs", ".agents/skills")
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv"}
 # Ссылка на файл: в бэктиках или markdown-скобками. Ловим только пути с расширением - голый `docs/` не файл
 MD_LINK = re.compile(r"\]\(([^)\s]+)")
@@ -26,9 +26,10 @@ FILE_EXT = (".md", ".py", ".json", ".yml", ".yaml", ".ps1", ".sh", ".html", ".tx
 # Каталоги репозитория: имя в бэктиках проверяется, только если начинается с одного из них.
 # Иначе `agent_loop.py` в тексте читается как путь, хотя это имя модуля
 TRACKED_DIRS = ("docs/", "gateway/", "voice/", "radar/", "scripts/", "tests/", "mcp/", "cortex/",
-                "workflows/", "docker/", "n8n-workflows/", ".claude/")
+                "workflows/", "docker/", "n8n-workflows/", ".claude/", ".agents/")
 # data/ - данные стенда, вне git: ссылка на файл там правильна и на CI не проверяема
-UNCHECKED_PREFIXES = ("data/", "logs/", ".claude/session-context/")
+UNCHECKED_PREFIXES = ("data/", "logs/", ".claude/session-context/", ".agents/session-context/",
+                      ".agents/memory/", ".agents/.backup/")
 
 
 def _iter_docs(root: Path):
