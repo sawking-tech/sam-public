@@ -114,6 +114,62 @@ class MemoryRepo:
         except Exception:
             return False
 
+    # ── Развёрнутые именованные заметки (ADR-031, #49) ─────────────────────
+
+    def upsert_note(
+        self,
+        slug: str,
+        text: str,
+        tags: list[str] | None = None,
+        author: str | None = None,
+    ) -> str | None:
+        """Сохранить или обновить развёрнутую именованную заметку по уникальному `note_slug`.
+
+        Переживает автокомпрессию треда и не плодит дубликаты при повторном обновлении.
+        """
+        clean_slug = (slug or "").strip()
+        if self._db is None or not clean_slug or not (text or "").strip():
+            return None
+        try:
+            now = datetime.utcnow()
+            existing = self.col.find_one({"note_slug": clean_slug})
+            merged_tags = sorted(set(["note", *(tags or [])]))
+            if existing is not None:
+                self.col.update_one(
+                    {"_id": existing["_id"]},
+                    {"$set": {
+                        "text": text.strip(),
+                        "tags": merged_tags,
+                        "updated_at": now,
+                        **({"author": author} if author is not None else {}),
+                    }},
+                )
+                return str(existing["_id"])
+            doc = {
+                "note_slug": clean_slug,
+                "text": text.strip(),
+                "tags": merged_tags,
+                "created_at": now,
+                "updated_at": now,
+            }
+            if author is not None:
+                doc["author"] = author
+            result = self.col.insert_one(doc)
+            return str(result.inserted_id)
+        except Exception as e:
+            print(f"[MemoryRepo] upsert_note error: {e}")
+            return None
+
+    def get_note(self, slug: str) -> dict | None:
+        """Прочитать развёрнутую заметку по её `note_slug`."""
+        clean_slug = (slug or "").strip()
+        if self._db is None or not clean_slug:
+            return None
+        try:
+            return self.col.find_one({"note_slug": clean_slug})
+        except Exception:
+            return None
+
     # ── Эволюционный каркас (SAM-45 self-organizing knowledge base) ─────────
     # Поля Mongo doc которые могут появляться по мере жизни:
     #   archived: bool         — soft delete (для librarian-операций)

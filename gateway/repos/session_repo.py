@@ -312,3 +312,84 @@ class SessionRepo:
             return result.deleted_count or 0
         except Exception:
             return 0
+
+    # ── Tail inspection & CAS rollback (ADR-031, #49) ──────────────────
+
+    @staticmethod
+    def _tail_id(doc: dict) -> str:
+        """Устойчивый идентификатор записи для оптимистичного CAS-отката хвоста."""
+        raw = doc.get("msg_id") or doc.get("_id")
+        return str(raw) if raw is not None else ""
+
+    def peek_tail(self, session_id: str, count: int = 5) -> list[dict]:
+        """Последние `count` видимых не-summary записей сессии в хронологическом порядке.
+
+        Каждая возвращаемая копия содержит нормализованный строковый `tail_id` для передачи в `pop_tail`.
+        """
+        if self._db is None or count <= 0:
+            return []
+        try:
+            docs = list(
+                self.col.find(
+                    {"session_id": session_id, "is_summary": {"$ne": True}, **_VISIBLE},
+                    sort=[("timestamp", -1), ("_id", -1)],
+                    limit=count,
+                )
+            )
+            docs.reverse()
+            out: list[dict] = []
+            for d in docs:
+                item = dict(d)
+                item["tail_id"] = self._tail_id(d)
+                out.append(item)
+            return out
+        except Exception:
+            return []
+
+    def pop_tail(
+        self,
+        session_id: str,
+        count: int,
+        expected_last_id: str,
+        *,
+        reason: str = "pop_tail",
+        hard_delete: bool = False,
+    ) -> tuple[bool, list[str], str]:
+        """Оптимистичный CAS-откат последних `count` видимых не-summary записей треда.
+
+        Если последняя запись уже изменилась (`tail_id != expected_last_id`), ничего не трогает и
+        возвращает `(False, [], "conflict: ...")`. По умолчанию скрывает записи флагом `ignore`
+        (сохраняя аудит в БД/мониторе), при `hard_delete=True` удаляет их физически.
+        """
+        if self._db is None:
+            return False, [], "db unavailable"
+        if count <= 0:
+            return False, [], "count must be positive"
+        if not expected_last_id:
+            return False, [], "expected_last_id is required"
+        try:
+            tail = list(
+                self.col.find(
+                    {"session_id": session_id, "is_summary": {"$ne": True}, **_VISIBLE},
+                    sort=[("timestamp", -1), ("_id", -1)],
+                    limit=count,
+                )
+            )
+            if not tail:
+                return False, [], "session tail is empty"
+            actual_last_id = self._tail_id(tail[0])
+            if actual_last_id != str(expected_last_id):
+                return (
+                    False,
+                    [],
+                    f"conflict: expected last_id={expected_last_id!r}, actual={actual_last_id!r}",
+                )
+            target_ids = [d["_id"] for d in tail]
+            popped_tail_ids = [self._tail_id(d) for d in reversed(tail)]
+            if hard_delete:
+                self.col.delete_many({"_id": {"$in": target_ids}})
+            else:
+                self.col.update_many({"_id": {"$in": target_ids}}, {"$set": {IGNORE: reason}})
+            return True, popped_tail_ids, ""
+        except Exception as e:
+            return False, [], str(e)

@@ -382,9 +382,21 @@ def cli_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-chars", type=int, default=DEFAULT_BOARD_MAX_CHARS, help="Лимит символов борды")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_put = sub.add_parser("put", help="Добавить или обновить слот (контент из --content или stdin)")
+    p_put = sub.add_parser("put", help="Добавить или обновить слот (контент из --content, --from или stdin)")
     p_put.add_argument("id")
     p_put.add_argument("--content", default=None)
+    p_put.add_argument(
+        "--from",
+        dest="from_spec",
+        default=None,
+        help="Выборка сегментов контекста вида 'b1-4,stdin,b12-14,t8,a2'",
+    )
+    p_put.add_argument(
+        "--snapshot",
+        type=Path,
+        default=None,
+        help="Путь к JSON-сниму сегментов текущего хода (для --from)",
+    )
     p_put.add_argument("--pin", action="store_true", default=None)
     p_put.add_argument("--unpin", action="store_true")
     p_put.add_argument("--pos", default=None, help="top | bottom | индекс")
@@ -421,7 +433,18 @@ def cli_main(argv: list[str] | None = None) -> int:
         board = WorkingBoard.load(args.file, max_chars=args.max_chars)
         try:
             if args.cmd == "put":
-                text = cli_base.read_text_arg(args.content)
+                if args.from_spec:
+                    from memory.segments import SegmentIndex
+
+                    snap_path = args.snapshot or args.file.with_name("context-snapshot.json")
+                    needs_stdin = "stdin" in args.from_spec
+                    stdin_text = cli_base.read_text_arg(args.content) if (needs_stdin or args.content is not None) else ""
+                    try:
+                        text = SegmentIndex.load_snapshot(snap_path).resolve_spec(args.from_spec, stdin_text)
+                    except (ValueError, KeyError, FileNotFoundError) as e:
+                        raise cli_base.CliError(str(e), code=cli_base.EXIT_USAGE) from e
+                else:
+                    text = cli_base.read_text_arg(args.content)
                 pinned = False if args.unpin else args.pin
                 slot = board.put(args.id, text, pinned=pinned, position=args.pos)
                 board.save()

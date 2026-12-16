@@ -214,3 +214,31 @@ def build_context_messages(inp: ContextInput) -> list[dict[str, Any]]:
 def block_stats(blocks: Iterable[ContextBlock]) -> dict[str, int]:
     """Размер каждого именованного блока в символах (для отладки и монитора)."""
     return {b.name: len(b.content) for b in blocks}
+
+
+def build_context_with_segments(inp: ContextInput) -> tuple[list[dict[str, Any]], "SegmentIndex"]:
+    """Собрать `messages` и одновременно построить зональный `SegmentIndex` (`t`, `b`, `a`) текущего хода.
+
+    Зоны нумеруются независимо, поэтому изменения в `WorkingBoard Blob` (`b`) или системе ассоциаций (`a`)
+    не сдвигают номера треда (`t`) и не ломают KV-кэш.
+    """
+    from .segments import ZONE_ASSOCIATIONS, ZONE_BOARD, ZONE_THREAD, SegmentIndex
+
+    messages = build_context_messages(inp)
+    idx = SegmentIndex()
+
+    turns = (
+        inp.chat_turns
+        if inp.thread_mode == MODE_NORMAL
+        else inp.mirror_turns if inp.thread_mode == MODE_MIRROR_FALLBACK else ()
+    )
+    idx.add_zone_texts(ZONE_THREAD, [str(m.get("content") or "") for m in turns], split=False)
+
+    if inp.board is not None:
+        blob_texts = [s.content for s in inp.board.slots if not s.pinned]
+        idx.add_zone_texts(ZONE_BOARD, blob_texts, split=True)
+
+    assoc_texts = [t for t in (inp.rag, inp.archive, inp.tool_hints) if t and t.strip()]
+    idx.add_zone_texts(ZONE_ASSOCIATIONS, assoc_texts, split=True)
+
+    return messages, idx
