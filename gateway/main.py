@@ -36,7 +36,7 @@ import uvicorn
 from bson import ObjectId
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, field_validator
 
@@ -574,6 +574,41 @@ async def stand_restart(body: RestartBody):
     шлюзе."""
     from .agent import restarter
     return {"result": await restarter.restart(body.name, body.force)}
+
+
+@app.get("/sam/stand/logs")
+async def stand_logs_list():
+    """Список доступных логов компонентов для борды, кастомных приложений и Cortex (ADR-030)."""
+    from common import log_tail
+    return JSONResponse({"logs": log_tail.list_logs()}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/sam/stand/logs/{name}")
+async def stand_logs_tail(name: str, lines: int = 80):
+    """Хвост лога компонента с обязательной маскировкой секретов (ADR-030)."""
+    from common import log_tail
+    try:
+        clean = log_tail.sanitize_log_name(name)
+        clamped = max(1, min(int(lines), log_tail.MAX_TAIL_LINES))
+        content = log_tail.read_log_tail(clean, lines=clamped, mask_secrets=True)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if content is None:
+        raise HTTPException(status_code=404, detail=f"лог {clean!r} не найден")
+    return JSONResponse(
+        {"name": clean, "lines": clamped, "content": content},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/sam/stand/recovery")
+async def stand_recovery_status(audit_tail: int = 20):
+    """Снимок состояния конечного автомата самовосстановления и журнал аудита (ADR-030, Grafana/борда)."""
+    from cortex.supervisor import read_recovery_snapshot
+    return JSONResponse(
+        read_recovery_snapshot(audit_tail=max(1, min(int(audit_tail), 100))),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 SANDBOX_EXEC_BY = "mcp"     # кто внутри сессии в журнале тёплого контейнера

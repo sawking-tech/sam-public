@@ -17,20 +17,28 @@
    служб (`gateway`, `voice`, `bridge`, `mcp`, `tts`, `embedder`, `radar`, `cortex`) и перезапускает упавшее по
    простым правилам с лимитом попыток.
 2. **Уровень 2 — Эскалация, взаимная проактивность и детекция аномалий (`supervisor <-> cortex`):**
-   - если служба не поднимается после `N` рестартов или падает повторно, надзор эскалирует инцидент в автономный
-     `cortex` (`cortex/core/` + `cortex/acp/`) через ту же единую шину стенда (`common.bus_health.BUS_DIR`, без
-     создания отдельных дублирующих шин), передавая логи падения и состояние стенда;
-   - `cortex` проактивно следит за живостью надзора (`stand_watch.health`) и целостностью контура безопасности
-     (`gateway/tool_policy.json`, `config/features.json`, `common/access.py`, `privilege.key`, неожиданные изменения
-     критических файлов в `git status`). При подозрении на компрометацию или повреждение защит `cortex` фиксирует
-     аномалию, ограничивает опасные действия и сразу сигналит человеку.
-   Рядом с `cortex` (`cortex/SYSTEM_MAP.md`) лежит компактная карта системы: раскладка папок, ответственность
-   модулей, команды подъёма и точки проверки.
-3. **Уровень 3 — Полный крах (`break-glass` ровно на одну задачу):** если отказала сама единая шина стенда, упали
-   надзор, шлюз или контур ограничений и штатного канала связи с человеком нет, `cortex` получает `BreakGlassLease`
-   **ровно на одну задачу восстановления**: исследовать причину отказа, свериться с локальным git или внешним
-   репозиторием и любыми способами поднять службы и модули до возврата штатного канала взаимодействия с человеком.
-   После восстановления канала права снимаются автоматически, а все изменения выносятся на плановый аудит человеком.
+   - если служба не поднимается после `N` рестартов, надзор переводит **конкретный** сервис в беспомощный режим
+     (`helpless` в `BUS_DIR/control-ownership.json` — команды надзора по нему уходят в блэкхол) и эскалирует
+     инцидент с `incident_id` и срезом хвоста логов (`common/log_tail.py`) в единую шину `BUS_DIR/supervisor-events.jsonl`;
+   - надзор не выходит из `helpless` сам — обратно его явно взводит только `cortex` после подтверждённого
+     восстановления (`release_to_supervisor`). Если надзор не отвечает или буянит, `cortex` сам ставит
+     `cortex_override` (на компонент или `override_all`);
+   - `cortex` проактивно следит за живостью надзора (`stand_watch.health`), свободным местом на диске и целостностью
+     контура безопасности (`gateway/tool_policy.json`, `config/features.json`, `common/access.py`, `privilege.key`,
+     `cortex/supervisor/*`, `cortex/SYSTEM_MAP.md`, `scripts/stand_watch.py`). При саботаже/повреждении файлов
+     безопасности `BreakGlassLease` **не выдаётся** — автомат сразу переходит в липкий `HALTED` с алертом человеку.
+   Рядом с `cortex` (`cortex/SYSTEM_MAP.md`) лежит компактная карта системы, а порядок восстановления задан
+   декларативным реестром `cortex/supervisor/topology.py` (`P0` логи/шина/хранилище -> `P1` надзор/шлюз/cortex ->
+   `P2` embedder/mcp -> `P3` органы).
+3. **Уровень 3 — Полный крах и конечный автомат (`cortex/supervisor/fsm.py` + `runner.py`):**
+   - `python -m cortex.supervisor` (и `--once` для крона ослепшего Cortex, `--reset-halt` для явного сброса `HALTED`)
+     работает по fail-closed инварианту `proof-of-life`: любой исход, кроме доказанно зелёного критического контура
+     (`P0`/`P1`), ведёт в единый сценарий `RECOVERING` с одноразовым `BreakGlassLease` (TTL + лимит миссий + backoff).
+   - Состояния FSM: `STOPPED`, `GREEN`, `DEGRADED_SUPERVISOR`, `SUSPECT` (debounce), `RECOVERING` (гистерезис выхода
+     `green_streak >= 3`), `HALTED` (липкий). Состояние хранится атомарно в `BUS_DIR/recovery-state.json` (с fallback
+     в temp при мёртвой шине), а аудит пишется write-ahead в `BUS_DIR/recovery-audit.jsonl` с SHA-256 хэш-цепочкой и `fsync`.
+   - Для борды, кастомных приложений и внешней Grafana шлюз отдаёт `GET /sam/stand/logs`, `GET /sam/stand/logs/{name}`
+     (с маскировкой секретов и `Cache-Control: no-store`) и `GET /sam/stand/recovery` (`schema_version: 1`).
 
 ### Границы модулей и инвариант гардов
 
@@ -49,6 +57,7 @@
 - [x] P1: Доменное ядро перенесено в `cortex/core/`, достигнуто `cortex -> gateway = 0` и `cortex -> органы = 0` (`PR #33`).
 - [x] P2: Создан автономный `cortex/supervisor/` (3-уровневая эскалация, `BreakGlassLease`, взаимный контроль `stand_watch.health`, проактивная проверка контура безопасности) и компактная карта `cortex/SYSTEM_MAP.md`.
 - [x] P3: `scripts/stand_watch.py` подключён к `cortex.supervisor` (`SupervisorBridge`, эскалация и аномалии в единую шину `BUS_DIR`, тесты в `tests/test_cortex_supervisor.py`).
+- [x] P4: Замкнут контур самовосстановления: `common/log_tail.py`, `cortex/supervisor/topology.py`, `cortex/supervisor/fsm.py`, `cortex/supervisor/ownership.py`, `cortex/supervisor/runner.py`, `cortex/supervisor/__main__.py`, ручки `GET /sam/stand/logs` и `GET /sam/stand/recovery`, исчерпывающий перебор FSM и тесты аудита.
 
 ## Рассмотренные варианты
 

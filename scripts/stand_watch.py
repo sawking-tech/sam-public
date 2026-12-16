@@ -37,14 +37,19 @@ sys.path.insert(0, str(REPO_ROOT))
 from common.access import auth_headers                      # noqa: E402
 from common import bus_health as voice_health               # noqa: E402
 from common.env import env_float                            # noqa: E402
+from common.log_tail import component_log_tail as _component_log_tail  # noqa: E402
 from cortex.supervisor import (                             # noqa: E402
     Action as _SupAction,
     EscalationPolicy as _SupPolicy,
     RecoveryState as _SupState,
     check_security_perimeter as _check_perimeter,
     decide_recovery as _decide_recovery,
+    hand_off_to_cortex as _hand_off_to_cortex,
+    is_blackholed_for_supervisor as _is_blackholed,
+    is_recovery_lease_active as _is_recovery_lease_active,
 )
 from cortex.supervisor.escalation import emit_bus_event as _emit_bus_event  # noqa: E402
+from cortex.supervisor.runner import read_git_dirty_paths as _read_git_dirty_paths  # noqa: E402
 from gateway.stand_report import COMPRESS_PREFIX, GATEWAY, REPORT_PATH, UP   # noqa: E402
 from gateway import restart                                 # noqa: E402
 from gateway import stand_checks as sc                      # noqa: E402
@@ -254,12 +259,18 @@ class SupervisorBridge:
         *,
         policy: _SupPolicy = _SupPolicy(),
         emit: Callable[[dict], bool] = _emit_bus_event,
+        read_log: Callable[[str], str] = _component_log_tail,
+        hand_off: Callable[[str, str], bool] | None = None,
+        is_blackholed: Callable[[str], bool] = _is_blackholed,
         clock: Callable[[], float] = time.time,
         log: Callable[[str], None] = print,
     ) -> None:
         self._repo_root = repo_root
         self._policy = policy
         self._emit = emit
+        self._read_log = read_log
+        self._hand_off = hand_off or (lambda comp, reason: _hand_off_to_cortex(comp, reason))
+        self._is_blackholed = is_blackholed
         self._clock = clock
         self._log = log
         self.state = _SupState()
@@ -283,7 +294,7 @@ class SupervisorBridge:
 
         critical = next((a.code for a in anomalies if a.severity.value == "critical"), None)
         for comp, st in sorted(snap.items()):
-            if comp.startswith(COMPRESS_PREFIX):
+            if comp.startswith(COMPRESS_PREFIX) or self._is_blackholed(comp):
                 continue
             action = _decide_recovery(
                 comp,
@@ -296,17 +307,34 @@ class SupervisorBridge:
                 critical_anomaly=critical,
             )
             if action in (_SupAction.ESCALATE_CORTEX, _SupAction.BREAK_GLASS):
+                reason = self.state.lease.reason if self.state.lease else f"{comp} не поднялся"
+                # Надзор исчерпал попытки -> переводит конкретный компонент в helpless (блэкхол до взвода Cortex).
+                self._hand_off(comp, reason)
+                log_tail = self._read_log(comp)
                 ev = {
                     "type": action.value,
                     "component": comp,
                     "at": now,
+                    "incident_id": self.state.incident_id,
                     "mission_id": self.state.lease.mission_id if self.state.lease else None,
-                    "reason": self.state.lease.reason if self.state.lease else f"{comp} не поднялся",
+                    "reason": reason,
+                    "log_tail": log_tail,
                 }
                 self._emit(ev)
                 emitted.append(ev)
                 self._log(f"[стенд] эскалация {action.value}: {comp} ({ev['reason']})")
         return emitted
+
+
+def _bus_is_writable(bus_dir: Path = voice_health.BUS_DIR) -> bool:
+    try:
+        bus_dir.mkdir(parents=True, exist_ok=True)
+        probe = bus_dir / ".stand_watch_probe.tmp"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
 
 
 def main() -> None:
@@ -318,9 +346,12 @@ def main() -> None:
     start_health(mark)
     before: dict[str, str] = {}
     reporter = Reporter(post_report)
+    # По каждому сервису отдельно: пока сервис в helpless/override у Cortex, команды надзора уходят в блэкхол.
+    gw_paused = lambda: keeper.STOP_FLAG.exists() or _is_recovery_lease_active() or _is_blackholed(GATEWAY)
+    cx_paused = lambda: keeper.STOP_FLAG.exists() or _is_recovery_lease_active() or _is_blackholed(sc.CORTEX)
     gateway = GatewayKeeper(restart.cold_start_command(os.environ, sys.platform == "win32"), run_gateway_command,
-                            keeper.STOP_FLAG.exists, log=lambda line: print(line, flush=True))
-    cortex = CortexKeeper(post_cortex_restart, keeper.STOP_FLAG.exists, log=lambda line: print(line, flush=True))
+                            gw_paused, log=lambda line: print(line, flush=True))
+    cortex = CortexKeeper(post_cortex_restart, cx_paused, log=lambda line: print(line, flush=True))
     supervisor = SupervisorBridge(log=lambda line: print(line, flush=True))
     print(f"[стенд] надзор запущен, PID {os.getpid()}", flush=True)
     while True:
@@ -332,7 +363,7 @@ def main() -> None:
         reporter.tick(now)
         gateway.tick(now.get(GATEWAY))
         cortex.tick(now.get(sc.CORTEX) if now.get(GATEWAY) == UP else None)    # шлюз лежит - Cortex поднимет его старт
-        supervisor.tick(now)
+        supervisor.tick(now, bus_writable=_bus_is_writable(), dirty_paths=_read_git_dirty_paths(REPO_ROOT))
         time.sleep(POLL_S)
 
 
