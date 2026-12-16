@@ -86,18 +86,38 @@ def _extras(params: dict) -> tuple[dict, str | None]:
     return out, None
 
 
+def _apps_disabled_reason(browser: bool) -> str | None:
+    """Для серверных apps проверяем весь флаг (включая dep:docker); для browser Docker не нужен."""
+    from .. import features
+    if not browser:
+        return features.disabled_reason(features.FeatureKeys.APPS)
+    res = features.default_catalog().feature_state(features.FeatureKeys.APPS)
+    if res.enabled:
+        return None
+    non_docker_blockers = [b for b in res.blocked_by if b != f"dep:{features.DependencyKeys.DOCKER}"]
+    if res.blocked_by and not non_docker_blockers:
+        return None
+    return features.disabled_reason(features.FeatureKeys.APPS)
+
+
 def app_make_impl(params: dict, root: Path, emit: Emit, run: apps.Runner | None = None,
                   sandbox_root: Path | None = None, owner: sandbox.Owner | None = None) -> str:
-    from .. import features
-    if reason := features.disabled_reason(features.FeatureKeys.APPS):
-        return reason
     run = run or apps.docker_run          # в момент вызова: подмена в тесте и настройка видны
-    name, command = str(params.get("name") or "").strip(), str(params.get("command") or "").strip()
+    name = str(params.get("name") or "").strip()
+    command = str(params.get("command") or "").strip()
+    runtime = str(params.get("runtime") or "").strip().lower()
+    if not runtime:
+        runtime = apps.RUNTIME_BROWSER if not command else apps.RUNTIME_DOCKER
+    if runtime not in apps.VALID_RUNTIMES:
+        return f"Неизвестный runtime {runtime!r}: используй 'browser' или 'docker'"
+    is_browser = runtime == apps.RUNTIME_BROWSER
+    if reason := _apps_disabled_reason(is_browser):
+        return reason
     files = params.get("files") or {}
     from_job = str(params.get("from_job") or "").strip()
-    if not name or not command or not isinstance(files, dict) or not (files or from_job):
-        return ("Нужны name, command (например, python -m http.server 8000) и files {имя: текст} или from_job - "
-                "задача песочницы, где приложение собрано")
+    if not name or (not is_browser and not command) or not isinstance(files, dict) or not (files or from_job):
+        return ("Нужны name, files {имя: текст} (или from_job) и для серверного приложения command "
+                "(для браузерного HTML/JS command можно не указывать или задать runtime='browser')")
     extras, error = _extras(params)
     if error:
         return error
@@ -105,7 +125,7 @@ def app_make_impl(params: dict, root: Path, emit: Emit, run: apps.Runner | None 
                            by=str(params.get("by") or ""),
                            request=str(params.get("request") or ""), run=run, from_job=from_job,
                            from_path=str(params.get("from_path") or ""), sandbox_root=sandbox_root,
-                           owner=owner, extras=extras)
+                           owner=owner, extras=extras, runtime=runtime)
     if m is None:
         return error
     return _shown(m, error, emit, "создано")
@@ -113,13 +133,14 @@ def app_make_impl(params: dict, root: Path, emit: Emit, run: apps.Runner | None 
 
 def app_update_impl(params: dict, root: Path, emit: Emit, run: apps.Runner | None = None,
                     sandbox_root: Path | None = None, owner: sandbox.Owner | None = None) -> str:
-    from .. import features
-    if reason := features.disabled_reason(features.FeatureKeys.APPS):
-        return reason
     run = run or apps.docker_run          # в момент вызова: подмена в тесте и настройка видны
     m, error = _find(root, str(params.get("app") or ""))
     if m is None:
+        if reason := _apps_disabled_reason(browser=False):
+            return reason
         return error
+    if reason := _apps_disabled_reason(browser=apps.is_browser(m)):
+        return reason
     files = params.get("files") or {}
     if not isinstance(files, dict):
         return "files - объект {имя: текст}"
@@ -196,8 +217,10 @@ def _openapi_tools(key: str, base: str, http: Http, extra: dict) -> list[dict]:
 
 
 def _api_tools(m: apps.Manifest, http: Http) -> list[dict]:
-    """Ручки из OpenAPI запущенного приложения."""
-    return _openapi_tools(m.id, apps.local_base(m), http, {}) if m.wanted == apps.RUNNING else []
+    """Ручки из OpenAPI запущенного серверного приложения (у браузерного их нет)."""
+    if apps.is_browser(m) or m.wanted != apps.RUNNING:
+        return []
+    return _openapi_tools(m.id, apps.local_base(m), http, {})
 
 
 def tools_of(m: apps.Manifest, http: Http | None = None) -> list[dict]:
@@ -254,6 +277,8 @@ def app_call_impl(params: dict, root: Path, http: Http | None = None) -> str:
     m, error = _find(root, str(params.get("app") or ""))
     if m is None:
         return error
+    if apps.is_browser(m):
+        return f"Приложение {m.slug} браузерное (работает в браузере без серверных ручек)"
     if m.wanted != apps.RUNNING:
         return f"Приложение {m.slug} остановлено: запусти app_update(app={m.slug}) и повтори"
     tools = tools_of(m, http)

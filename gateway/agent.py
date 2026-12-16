@@ -1491,7 +1491,14 @@ class AppMakeTool(BaseTool):
          "description": "Файлы: {\"index.html\": \"текст\"}; пути относительные; нужны, если нет from_job"},
         {"name": "from_job", "type": "string", "description": "job задачи песочницы, из которой взять файлы и пакеты"},
         {"name": "from_path", "type": "string", "description": "Подпапка задачи для from_job; по умолчанию вся задача"},
-        {"name": "command", "type": "string", "description": "Команда запуска сервера на порту 8000", "required": True},
+        {"name": "runtime", "type": "string",
+         "description": "Среда исполнения: 'browser' (HTML/CSS/JS/SVG/WASM в браузерном CSP-sandbox без Docker, "
+                        "скачивание файлов allow-downloads, JSON-хранилище sam-state.json и универсальное хранилище "
+                        "файлов/бинарей sam-data/<path>) или 'docker' (серверный контейнер с command). "
+                        "Если command не указана - автоматически выбирается 'browser'"},
+        {"name": "command", "type": "string",
+         "description": "Команда запуска сервера на порту 8000 (только для runtime='docker'; для браузерного "
+                        "приложения не указывать)"},
         {"name": "request", "type": "string", "description": "Просьба человека, ради которой приложение"},
         {"name": "description", "type": "string", "description": "Что приложение делает, одной фразой"},
         {"name": "settings", "type": "array",

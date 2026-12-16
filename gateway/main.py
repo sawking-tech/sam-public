@@ -1154,6 +1154,11 @@ async def sandbox_file(job: str, name: str):
 
 
 SANDBOX_CSP = "sandbox allow-scripts"
+BROWSER_SANDBOX_CSP = (
+    "sandbox allow-scripts allow-downloads; "
+    "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; "
+    "connect-src 'self'"
+)
 APP_PROXY_TIMEOUT_S = 30           # весь ответ живого приложения странице; дольше - приложение зависло
 APP_PASS_HEADERS = ("content-type", "accept", "accept-language")
 # Потолки прокси: страница, график, небольшой JSON; больше - приложение льёт без конца, шлюз не держит это в памяти
@@ -1244,12 +1249,81 @@ async def app_proxy(app_ref: str, path: str, request: Request):
     if app_ref != m.slug:
         query = f"?{request.url.query}" if request.url.query else ""
         return RedirectResponse(f"{apps.page_path(m)}{path}{query}", status_code=APP_MOVED_STATUS)
-    base = apps.local_base(m)
     if path == app_settings.PAGE_PATH and request.method == "GET":     # настройки - из файла шлюза, не из контейнера
         values = await asyncio.to_thread(app_settings.load, apps.APPS_DIR, m)
         return Response(json.dumps(values, ensure_ascii=False), media_type="application/json",
                         headers={"Content-Security-Policy": SANDBOX_CSP, "X-Content-Type-Options": "nosniff",
                                  "Cache-Control": "no-store"})
+    if apps.is_browser(m):
+        import mimetypes
+        from . import app_state
+        data_headers = {"Content-Security-Policy": BROWSER_SANDBOX_CSP, "X-Content-Type-Options": "nosniff",
+                        "Cache-Control": "no-store"}
+        if path == app_state.PAGE_PATH:
+            if request.method == "GET":
+                state = await asyncio.to_thread(app_state.load, apps.APPS_DIR, m)
+                return Response(json.dumps(state, ensure_ascii=False), media_type="application/json",
+                                headers=data_headers)
+            if request.method in ("POST", "PUT"):
+                if int(request.headers.get("content-length") or 0) > app_state.MAX_BYTES:
+                    raise HTTPException(status_code=413, detail=f"состояние больше {app_state.MAX_BYTES} байт")
+                parts, size = [], 0
+                async for part in request.stream():
+                    size += len(part)
+                    if size > app_state.MAX_BYTES:
+                        raise HTTPException(status_code=413, detail=f"состояние больше {app_state.MAX_BYTES} байт")
+                    parts.append(part)
+                ok, err = await asyncio.to_thread(app_state.save_raw, apps.APPS_DIR, m, b"".join(parts))
+                if not ok:
+                    raise HTTPException(status_code=400, detail=err)
+                return Response(json.dumps({"status": "ok"}), media_type="application/json", headers=data_headers)
+            raise HTTPException(status_code=405, detail="sam-state.json принимает только GET, POST и PUT")
+        if path == app_state.DATA_INDEX or path == app_state.DATA_PREFIX:
+            if request.method != "GET":
+                raise HTTPException(status_code=405, detail="список sam-data/ принимает только GET")
+            files_list = await asyncio.to_thread(app_state.list_files, apps.APPS_DIR, m)
+            return Response(json.dumps({"files": files_list}, ensure_ascii=False),
+                            media_type="application/json", headers=data_headers)
+        if path.startswith(app_state.DATA_PREFIX):
+            rel = path[len(app_state.DATA_PREFIX):]
+            if request.method in ("GET", "HEAD"):
+                target = await asyncio.to_thread(app_state.read_file, apps.APPS_DIR, m, rel)
+                if target is None:
+                    raise HTTPException(status_code=404, detail="файл в sam-data/ не найден")
+                media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+                content = b"" if request.method == "HEAD" else await asyncio.to_thread(target.read_bytes)
+                return Response(content, media_type=media_type, headers=data_headers)
+            if request.method in ("PUT", "POST"):
+                if int(request.headers.get("content-length") or 0) > app_state.MAX_FILE_BYTES:
+                    raise HTTPException(status_code=413, detail=f"файл больше {app_state.MAX_FILE_BYTES} байт")
+                parts, size = [], 0
+                async for part in request.stream():
+                    size += len(part)
+                    if size > app_state.MAX_FILE_BYTES:
+                        raise HTTPException(status_code=413, detail=f"файл больше {app_state.MAX_FILE_BYTES} байт")
+                    parts.append(part)
+                raw = b"".join(parts)
+                ok, code, err = await asyncio.to_thread(app_state.write_file, apps.APPS_DIR, m, rel, raw)
+                if not ok:
+                    raise HTTPException(status_code=code, detail=err)
+                return Response(json.dumps({"status": "ok", "size": len(raw)}),
+                                media_type="application/json", headers=data_headers)
+            if request.method == "DELETE":
+                deleted = await asyncio.to_thread(app_state.delete_file, apps.APPS_DIR, m, rel)
+                if not deleted:
+                    raise HTTPException(status_code=404, detail="файл в sam-data/ не найден")
+                return Response(json.dumps({"status": "ok"}), media_type="application/json", headers=data_headers)
+            raise HTTPException(status_code=405, detail="sam-data/<path> принимает GET, HEAD, PUT, POST и DELETE")
+        if request.method not in ("GET", "HEAD"):
+            raise HTTPException(status_code=405, detail="браузерное приложение принимает только GET и HEAD")
+        target = await asyncio.to_thread(apps.browser_file, apps.APPS_DIR, m, path)
+        if target is None:
+            raise HTTPException(status_code=404, detail="файл браузерного приложения не найден")
+        media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        content = b"" if request.method == "HEAD" else await asyncio.to_thread(target.read_bytes)
+        return Response(content, media_type=media_type,
+                        headers={"Content-Security-Policy": BROWSER_SANDBOX_CSP, "X-Content-Type-Options": "nosniff"})
+    base = apps.local_base(m)
     too_big = HTTPException(status_code=413, detail=f"тело запроса больше {APP_PROXY_MAX_BODY} байт")
     if int(request.headers.get("content-length") or 0) > APP_PROXY_MAX_BODY:
         raise too_big

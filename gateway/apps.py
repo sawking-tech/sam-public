@@ -59,6 +59,9 @@ SUBNET_BASE_ENV, DEFAULT_SUBNET_BASE = "SAM_APPS_SUBNET_BASE", "10.231.0.0/16"
 APP_SUBNET_PREFIX = 28
 DOCKER_TIMEOUT_S = 60
 RUNNING, STOPPED = "running", "stopped"
+RUNTIME_DOCKER, RUNTIME_BROWSER = "docker", "browser"
+VALID_RUNTIMES = frozenset({RUNTIME_DOCKER, RUNTIME_BROWSER})
+BROWSER_INDEX = "index.html"
 TMP_SUFFIX = ".tmp"                 # манифест пишется рядом и встаёт на место одним os.replace
 # Windows не даёт заменить файл, пока его читают, и прочитать, пока его заменяют (PermissionError): чтение и замена
 # манифеста из соседних потоков (create под замком, start и scan вне его) повторяются; замена - доли миллисекунды
@@ -108,6 +111,30 @@ class Manifest:
     shell: bool | dict = True       # каркас страницы: true - весь, false - без него, {bar, panelw} - свои опции
     tools: list = field(default_factory=list)       # ручки для SAM (gateway/app_tools.py), вызов - app_call
     icon: str = ""                  # лого плитки: SVG строкой; пусто - миниатюра страницы
+    runtime: str = RUNTIME_DOCKER   # docker (контейнер + edge) или browser (отдача src/ шлюзом с CSP sandbox)
+
+
+def is_browser(m: Manifest) -> bool:
+    return m.runtime == RUNTIME_BROWSER
+
+
+def browser_file(root: Path, m: Manifest, rel_path: str = "") -> Path | None:
+    """Путь к файлу браузерного приложения внутри `src/`; пустой или `/` -> `index.html`; выход за `src/` -> None."""
+    base = app_dir(root, m.id)
+    if base is None:
+        return None
+    src_root = (base / SRC).resolve()
+    clean = (rel_path or "").lstrip("/")
+    if not clean or clean.endswith("/"):
+        clean = clean + BROWSER_INDEX
+    target = (src_root / clean).resolve()
+    if not target.is_relative_to(src_root):
+        return None
+    if target.is_dir():
+        target = (target / BROWSER_INDEX).resolve()
+        if not target.is_relative_to(src_root):
+            return None
+    return target if target.is_file() else None
 
 
 @dataclass(frozen=True)
@@ -228,7 +255,9 @@ def _read(root: Path, app_id: str) -> Manifest | None:
         m = Manifest(**json.loads(_shared(lambda: path.read_text(encoding="utf-8"))))
     except (ValueError, TypeError) as e:
         raise ManifestError(f"{app_id}: манифест не прочитан: {type(e).__name__}") from e
-    if m.id != app_id or m.host_port not in ports():
+    if m.runtime not in VALID_RUNTIMES:
+        raise ManifestError(f"{app_id}: неизвестный runtime {m.runtime!r}")
+    if m.id != app_id or (not is_browser(m) and m.host_port not in ports()) or (is_browser(m) and m.host_port != 0):
         raise ManifestError(f"{app_id}: в манифесте чужой id или порт вне {PORT_BASE_ENV}")
     if m.slug and (not SLUG_RE.match(m.slug) or m.slug in RESERVED_SLUGS):
         raise ManifestError(f"{app_id}: slug {m.slug!r} не годится: латиница, цифры, дефис, не "
@@ -335,6 +364,8 @@ def edge_argv(m: Manifest, limits: sandbox.Limits, docker: str = sandbox.DOCKER)
 # ─── жизненный цикл ────────────────────────────────────────────────────────────
 
 def is_running(m: Manifest, run: Runner = docker_run) -> bool:
+    if is_browser(m):
+        return m.wanted == RUNNING
     for name in (app_container(m.id), edge_container(m.id)):
         res = run([sandbox.DOCKER, "inspect", "-f", "{{.State.Running}}", name])
         if res.code != 0 or res.out.strip() != "true":
@@ -387,9 +418,12 @@ def start(root: Path, m: Manifest, limits: sandbox.Limits | None = None, run: Ru
 
 
 def _start(root: Path, m: Manifest, limits: sandbox.Limits | None, run: Runner) -> str | None:
-    limits = limits or sandbox.limits_from_env()
     base = app_dir(root, m.id)
     (base / DATA).mkdir(parents=True, exist_ok=True)   # папка данных до монтирования: иначе docker создаст её от root
+    if is_browser(m):
+        save(root, replace(m, wanted=RUNNING))
+        return None
+    limits = limits or sandbox.limits_from_env()
     _teardown(m, run)
     if run([sandbox.DOCKER, "network", "inspect", EDGE_NETWORK]).code != 0:
         res = run(network_argv(EDGE_NETWORK, internal=False))
@@ -414,7 +448,8 @@ def _start(root: Path, m: Manifest, limits: sandbox.Limits | None, run: Runner) 
 
 def stop(root: Path, m: Manifest, run: Runner = docker_run) -> None:
     with app_lock(m.id):
-        _teardown(m, run)
+        if not is_browser(m):
+            _teardown(m, run)
         save(root, replace(m, wanted=STOPPED))
 
 
@@ -429,11 +464,12 @@ def delete(root: Path, m: Manifest, run: Runner = docker_run) -> str | None:
 
 
 def _delete(root: Path, m: Manifest, run: Runner) -> str | None:
-    for argv in ([sandbox.DOCKER, "rm", "-f", app_container(m.id)], [sandbox.DOCKER, "rm", "-f", edge_container(m.id)],
-                 [sandbox.DOCKER, "network", "rm", app_network(m.id)]):   # по одному: общий stderr прятал ошибку
-        res = run(argv)
-        if res.code != 0 and not any(s in res.err.lower() for s in MISSING_MARKERS):
-            return f"{m.name}: docker не убрал приложение, папка оставлена: {_line(res.err)}"
+    if not is_browser(m):
+        for argv in ([sandbox.DOCKER, "rm", "-f", app_container(m.id)], [sandbox.DOCKER, "rm", "-f", edge_container(m.id)],
+                     [sandbox.DOCKER, "network", "rm", app_network(m.id)]):   # по одному: общий stderr прятал ошибку
+            res = run(argv)
+            if res.code != 0 and not any(s in res.err.lower() for s in MISSING_MARKERS):
+                return f"{m.name}: docker не убрал приложение, папка оставлена: {_line(res.err)}"
     base = app_dir(root, m.id)
     try:   # манифест последним: оборвалось посреди - приложение ещё видно и удаляется повторно
         if (base / SRC).exists():
@@ -448,20 +484,29 @@ def create(root: Path, name: str, command: str, files: dict, port: int = DEFAULT
            by: str = "", request: str = "", limits: sandbox.Limits | None = None, run: Runner = docker_run,
            new_id: Callable[[], str] = lambda: uuid.uuid4().hex[:12], from_job: str = "", from_path: str = "",
            sandbox_root: Path | None = None,
-           owner: sandbox.Owner | None = None, extras: dict | None = None) -> tuple[Manifest | None, str | None]:
+           owner: sandbox.Owner | None = None, extras: dict | None = None,
+           runtime: str = RUNTIME_DOCKER) -> tuple[Manifest | None, str | None]:
     """Новое приложение из задачи песочницы (from_job, from_path) и/или файлов: папка, копия задачи, files поверх,
-    манифест, запуск. Отказ копии или файлов - папки не остаётся. (манифест, ошибка одной строкой)."""
+    манифест, запуск. Для `runtime='browser'` Docker и порт не используются. (манифест, ошибка одной строкой)."""
+    if runtime not in VALID_RUNTIMES:
+        return None, f"Неизвестный runtime {runtime!r}: используй {RUNTIME_BROWSER!r} или {RUNTIME_DOCKER!r}"
     root = Path(root)
     with _CREATE_LOCK:      # до записи манифеста: после неё порт и slug видны следующему create
         existing = all_apps(root)
-        host_port = free_port({m.host_port for m in existing})
-        if host_port is None:
-            return None, ("Свободных портов под приложения нет: остановите и удалите лишние или расширьте "
-                          "SAM_APPS_PORT_SPAN")
+        if runtime == RUNTIME_BROWSER:
+            host_port = 0
+            app_port = 0
+        else:
+            host_port = free_port({m.host_port for m in existing if not is_browser(m)})
+            if host_port is None:
+                return None, ("Свободных портов под приложения нет: остановите и удалите лишние или расширьте "
+                              "SAM_APPS_PORT_SPAN")
+            app_port = port
         slug = unique_slug(slugify(name), {m.slug for m in existing} | {m.id for m in existing})
-        m = Manifest(id=new_id(), name=name, command=command, host_port=host_port, port=port,
+        m = Manifest(id=new_id(), name=name, command=command if runtime != RUNTIME_BROWSER else "",
+                     host_port=host_port, port=app_port,
                      description=description, created=time.strftime("%Y-%m-%d %H:%M"), by=by, request=request,
-                     slug=slug, **(extras or {}))
+                     slug=slug, runtime=runtime, **(extras or {}))
         src = root / m.id / SRC
         src.mkdir(parents=True, exist_ok=True)
         if error := _fill(src, m.id, files, from_job, from_path, sandbox_root, owner):
@@ -515,7 +560,8 @@ def rebuild(root: Path, m: Manifest, files: dict | None, command: str, limits: s
     if error := _fill(new, m.id, files, from_job, from_path, sandbox_root, owner):
         shutil.rmtree(new, ignore_errors=True)
         return m, error
-    _teardown(m, run)
+    if not is_browser(m):
+        _teardown(m, run)
     try:
         shutil.rmtree(old, ignore_errors=True)
         os.replace(src, old)
