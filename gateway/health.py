@@ -9,7 +9,7 @@ import asyncio
 from typing import Callable
 from .env import env_float
 
-OK, DOWN, TIMEOUT = "ok", "down", "timeout"
+OK, DOWN, TIMEOUT, DISABLED = "ok", "down", "timeout", "disabled"
 # /health зовут часто и ждут быстро; компонент, не ответивший за секунду, для человека «лежит». Не замерено.
 PROBE_TIMEOUT_S = env_float("SAM_HEALTH_PROBE_TIMEOUT_S", 1.0)
 ERROR_MAX_CHARS = 120   # строка ошибки в ответе /health

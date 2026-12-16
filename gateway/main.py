@@ -1112,7 +1112,14 @@ async def health():
         body["llm_error"] = NO_LLM
     if err := lmstudio_error():  # SAM-57: почему LM Studio пропущена
         body["lmstudio_error"] = err
-    body["components"] = await health_check(_health_probes())  # SAM-80
+    components = await health_check(_health_probes())  # SAM-80
+    from . import features as _features_mod
+    disabled_map = _features_mod.disabled_components()
+    for _name, _st in disabled_map.items():
+        components.setdefault(_name, _st)
+    body["components"] = components
+    if disabled_map:
+        body["disabled_modules"] = sorted(disabled_map)
     # SAM-97: несжатый хвост, последнее сжатие, ожидание паузы, ошибка; Mongo синхронна - в потоке
     body["compression"] = await asyncio.to_thread(compression_watch.status)
     from .agent import _decisions

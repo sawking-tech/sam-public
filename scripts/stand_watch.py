@@ -31,9 +31,14 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
-# Запуск из любой папки: корень репозитория на пути импорта
+# Запуск из любой папки: корень репозитория на пути импорта и загрузка .env (#64)
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
+try:
+    from dotenv import load_dotenv as _load_dotenv
+    _load_dotenv(REPO_ROOT / ".env")
+except Exception:
+    pass
 from common.access import auth_headers                      # noqa: E402
 from common import bus_health as voice_health               # noqa: E402
 from common.env import env_float                            # noqa: E402

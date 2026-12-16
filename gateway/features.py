@@ -56,6 +56,7 @@ class DependencyKeys:
     QDRANT = "qdrant"
     DOCKER = "docker"
     VOICE = "voice"
+    TTS = "tts"
     MCP = "mcp"
     EMBEDDER = "embedder"
 
@@ -337,3 +338,43 @@ def disabled_reason(key: str, catalog: FeatureCatalog | None = None) -> str | No
     if state.blocked_by:
         return f"фича {state.key} выключена ({state.source}: {', '.join(state.blocked_by)})"
     return f"фича {state.key} выключена ({state.source})"
+
+
+def disabled_components(catalog: FeatureCatalog | None = None) -> dict[str, str]:
+    """Словарь `{имя: 'disabled'}` для выключенных зависимостей и каскадно отключённых модулей (для /health, #64).
+
+    Радар (`SAM-198`) и `workflows` сюда не добавляются: выключенный радар невидим по контракту `test_radar_switch`.
+    """
+    cat = catalog or _default_catalog
+    out: dict[str, str] = {}
+    for dep in cat.all_dependencies():
+        if not dep.enabled:
+            out[dep.key] = "disabled"
+    for feat_key in (FeatureKeys.SANDBOX, FeatureKeys.APPS):
+        st = cat.feature_state(feat_key)
+        if not st.enabled:
+            out[feat_key] = "disabled"
+    return out
+
+
+def _cli_main(argv: list[str] | None = None) -> int:
+    """Проверка флага для скриптов старта: `python -m gateway.features check dep|feature <key>` (exit 0/1)."""
+    import sys
+    from dotenv import load_dotenv
+    from .core_paths import REPO
+
+    load_dotenv(REPO / ".env")
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) == 3 and args[0] == "check":
+        kind, key = args[1].lower(), args[2]
+        cat = FeatureCatalog()
+        if kind in ("dep", "dependency"):
+            return 0 if cat.is_dependency_enabled(key) else 1
+        if kind in ("feat", "feature"):
+            return 0 if cat.is_enabled(key) else 1
+    return 2
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(_cli_main())

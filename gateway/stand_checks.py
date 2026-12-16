@@ -20,7 +20,7 @@ import urllib.request
 from common import bus_health as voice_health
 from common.bus_health import BUS_DIR
 
-from . import radar_client, radar_switch
+from . import features, radar_client, radar_switch
 from .stand_report import GATEWAY, UP
 
 DOWN = "down"
@@ -107,9 +107,21 @@ def combine(name: str, lines: list[str] | None, bodies: dict[str, dict | None], 
     return worst(proc, http, file)
 
 
-def switched_off() -> set[str]:
-    """Компоненты, которых на этой машине нет: SAM_STAND_WATCH_OFF и выключенный радар."""
-    return set(OFF) if radar_switch.enabled() else {*OFF, radar_switch.COMPONENT}
+def switched_off(catalog: features.FeatureCatalog | None = None) -> set[str]:
+    """Компоненты, законно выключенные на этой машине: SAM_STAND_WATCH_OFF, радар и фичефлаги (#64)."""
+    cat = catalog or features.default_catalog()
+    off = set(OFF)
+    if not radar_switch.enabled():
+        off.add(radar_switch.COMPONENT)
+    if not cat.is_dependency_enabled(features.DependencyKeys.VOICE):
+        off.update({"voice", "bridge", "tts"})
+    if not cat.is_dependency_enabled(features.DependencyKeys.TTS):
+        off.add("tts")
+    if not cat.is_dependency_enabled(features.DependencyKeys.MCP):
+        off.add("mcp")
+    if not cat.is_dependency_enabled(features.DependencyKeys.EMBEDDER):
+        off.add("embedder")
+    return off
 
 
 def component_states(names: list[str] | None = None, now: float | None = None) -> tuple[dict[str, str], dict]:

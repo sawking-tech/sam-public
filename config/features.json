@@ -22,14 +22,21 @@
       "description": "Демон Docker для изолированной песочницы и живых приложений.",
       "owner": "execution",
       "legacyEnv": "",
-      "_comment_legacyEnv": "При выключении каскадно отключаются фичи sandbox и apps"
+      "_comment_legacyEnv": "Управляется через SAM_DEP__DOCKER__ENABLED; при выключении каскадно отключаются фичи sandbox и apps"
     },
     "voice": {
       "enabled": true,
-      "description": "Голосовой слой: микрофон, синтез речи, шина и мост.",
+      "description": "Голосовой слой: микрофон, Whisper, шина и мост.",
       "owner": "voice",
       "legacyEnv": "",
-      "_comment_legacyEnv": "При выключении каскадно отключается voice.fast-boundary"
+      "_comment_legacyEnv": "Управляется через SAM_DEP__VOICE__ENABLED; при выключении каскадно отключаются voice.fast-boundary, voice и bridge"
+    },
+    "tts": {
+      "enabled": true,
+      "description": "Синтез речи (Silero / CosyVoice).",
+      "owner": "voice",
+      "legacyEnv": "",
+      "_comment_legacyEnv": "Управляется через SAM_DEP__TTS__ENABLED"
     },
     "mcp": {
       "enabled": true,

@@ -368,7 +368,23 @@ Write-Host "[SAM] Starting all components (store=$STORE_KIND)..." -ForegroundCol
 Remove-Item $STOPFLAG -ErrorAction SilentlyContinue
 $pids = @()
 
-# 1. Инфраструктура (MongoDB только при SAM_STORE=mongo; образы песочницы если доступен Docker)
+function Test-SamFeature([string]$Kind, [string]$Key) {
+    Push-Location $ROOT
+    try {
+        & $PYTHON -m gateway.features check $Kind $Key *> $null
+        return ($LASTEXITCODE -eq 0)
+    } finally {
+        Pop-Location
+    }
+}
+
+$FEAT_SANDBOX  = Test-SamFeature "feature" "sandbox"
+$FEAT_VOICE    = Test-SamFeature "dep" "voice"
+$FEAT_TTS      = $FEAT_VOICE -and (Test-SamFeature "dep" "tts")
+$FEAT_EMBEDDER = Test-SamFeature "dep" "embedder"
+$FEAT_MCP      = Test-SamFeature "dep" "mcp"
+
+# 1. Инфраструктура (MongoDB только при SAM_STORE=mongo; образы песочницы если доступен Docker и включён sandbox)
 if ($STORE_KIND -eq "mongo") {
     Write-Host "[1/6] MongoDB (SAM_STORE=mongo)..." -ForegroundColor Yellow
     docker compose --profile mongo -f $COMPOSE_DEV up -d --remove-orphans
@@ -383,7 +399,7 @@ if ($STORE_KIND -eq "mongo") {
 } else {
     Write-Host "[1/6] Локальное хранилище SQLite + файловый Qdrant (без Docker)..." -ForegroundColor Yellow
 }
-if ($HAS_DOCKER) {
+if ($HAS_DOCKER -and $FEAT_SANDBOX) {
     # Образ песочницы (SAM-83): нет - собрать; не собрался - стенд работает, sandbox_run ответит строкой о сборке
     docker image inspect $SANDBOX_IMAGE *> $null
     if ($LASTEXITCODE -ne 0 -and $SANDBOX_IMAGE -eq $SANDBOX_OWN_IMAGE) {
@@ -398,50 +414,74 @@ if ($HAS_DOCKER) {
         docker build -f $NETGUARD_DOCKERFILE -t $NETGUARD_IMAGE "$ROOT\docker"
         if ($LASTEXITCODE -ne 0) { Write-Host "[SAM] Network guard build failed: sandbox network unavailable" -ForegroundColor Red }
     }
+} elseif (-not $FEAT_SANDBOX) {
+    Write-Host "  [disabled] sandbox/docker выключены в настройках" -ForegroundColor DarkGray
 }
 
-# 2. Синтез речи: Silero всегда, CosyVoice по -Cosy (без venv лаборатории - голос идёт через Silero)
-Write-Host "[2/6] TTS: Silero$(if ($Cosy) { ' + CosyVoice' })..." -ForegroundColor Yellow
-Queue-Component "SAM: Silero" "$PYTHON -m voice.layer.tts_silero_server --port $SILERO_PORT"
-if ($Cosy) {
-    if (Test-Path $COSY_PYTHON) { Queue-Component "SAM: Cosy" "$COSY_PYTHON -m voice.layer.tts_cosy_server --port $COSY_PORT" }
-    else { Write-Host "[SAM] CosyVoice не поднят: нет $COSY_PYTHON (COSY_PYTHON); голос пойдёт через Silero" -ForegroundColor Red }
-}
-Queue-Component "SAM: Embedder" "$PYTHON -m gateway.embedder_service --port $EMBEDDER_PORT"   # SAM-172: рестарт шлюза модель не грузит
-$pids += Launch-WT "SAM: Silero"
-if (-not (Wait-WyomingService "127.0.0.1" $SILERO_PORT "Silero" 120)) {
-    Write-Host "[SAM] Silero not ready. Aborting." -ForegroundColor Red
-    Stop-SAM; exit 1
-}
-if (-not (Wait-ForService "http://127.0.0.1:$EMBEDDER_PORT/health" "Embedder" $EMBEDDER_WAIT_S)) {
-    Write-Host "[SAM] эмбеддер не ответил за $EMBEDDER_WAIT_S с; шлюз загрузит модель сам" -ForegroundColor Red
-}
-if ($Cosy -and (Test-Path $COSY_PYTHON) -and -not (Wait-WyomingService "127.0.0.1" $COSY_PORT "CosyVoice" $COSY_WAIT_S)) {
-    Write-Host "[SAM] CosyVoice не ответил за $COSY_WAIT_S с; голос пойдёт через Silero" -ForegroundColor Red
+# 2. Синтез речи и эмбеддер (с учётом фичефлагов SAM_TTS / SAM_VOICE / SAM_EMBEDDER)
+if ($FEAT_TTS -or $FEAT_EMBEDDER) {
+    Write-Host "[2/6] TTS/Embedder..." -ForegroundColor Yellow
+    if ($FEAT_TTS) {
+        Queue-Component "SAM: Silero" "$PYTHON -m voice.layer.tts_silero_server --port $SILERO_PORT"
+        if ($Cosy) {
+            if (Test-Path $COSY_PYTHON) { Queue-Component "SAM: Cosy" "$COSY_PYTHON -m voice.layer.tts_cosy_server --port $COSY_PORT" }
+            else { Write-Host "[SAM] CosyVoice не поднят: нет $COSY_PYTHON (COSY_PYTHON); голос пойдёт через Silero" -ForegroundColor Red }
+        }
+    } else {
+        Write-Host "  [disabled] TTS (Silero/CosyVoice) выключен в настройках" -ForegroundColor DarkGray
+    }
+    if ($FEAT_EMBEDDER) {
+        Queue-Component "SAM: Embedder" "$PYTHON -m gateway.embedder_service --port $EMBEDDER_PORT"
+    } else {
+        Write-Host "  [disabled] Embedder выключен в настройках" -ForegroundColor DarkGray
+    }
+    $pids += Launch-WT "SAM: Step2"
+    if ($FEAT_TTS -and -not (Wait-WyomingService "127.0.0.1" $SILERO_PORT "Silero" 120)) {
+        Write-Host "[SAM] Silero not ready. Aborting." -ForegroundColor Red
+        Stop-SAM; exit 1
+    }
+    if ($FEAT_EMBEDDER -and -not (Wait-ForService "http://127.0.0.1:$EMBEDDER_PORT/health" "Embedder" $EMBEDDER_WAIT_S)) {
+        Write-Host "[SAM] эмбеддер не ответил за $EMBEDDER_WAIT_S с; шлюз загрузит модель сам" -ForegroundColor Red
+    }
+    if ($FEAT_TTS -and $Cosy -and (Test-Path $COSY_PYTHON) -and -not (Wait-WyomingService "127.0.0.1" $COSY_PORT "CosyVoice" $COSY_WAIT_S)) {
+        Write-Host "[SAM] CosyVoice не ответил за $COSY_WAIT_S с; голос пойдёт через Silero" -ForegroundColor Red
+    }
+} else {
+    Write-Host "[2/6] TTS и Embedder выключены в настройках (пропуск)" -ForegroundColor DarkGray
 }
 
 # 3. MCP aggregator — запускаем отдельно, ждём health
-Write-Host "[3/6] MCP :$MCP_PORT..." -ForegroundColor Yellow
-Queue-Component "SAM: MCP" "$PYTHON mcp/mcp_aggregator.py --port $MCP_PORT"
-$pids += Launch-WT "SAM: MCP"
-if (-not (Wait-ForService "http://127.0.0.1:$MCP_PORT/health" "MCP" 60)) {
-    Write-Host "[SAM] MCP timeout. Aborting." -ForegroundColor Red
-    Stop-SAM; exit 1
+if ($FEAT_MCP) {
+    Write-Host "[3/6] MCP :$MCP_PORT..." -ForegroundColor Yellow
+    Queue-Component "SAM: MCP" "$PYTHON mcp/mcp_aggregator.py --port $MCP_PORT"
+    $pids += Launch-WT "SAM: MCP"
+    if (-not (Wait-ForService "http://127.0.0.1:$MCP_PORT/health" "MCP" 60)) {
+        Write-Host "[SAM] MCP timeout. Aborting." -ForegroundColor Red
+        Stop-SAM; exit 1
+    }
+} else {
+    Write-Host "[3/6] MCP выключен в настройках (пропуск)" -ForegroundColor DarkGray
 }
 
-# 4+5. Client + Voice + Gateway — одним вызовом wt (три вкладки)
-Write-Host "[4/6] Client agent + Voice layer..." -ForegroundColor Yellow
+# 4+5. Client + Voice (если включён) + Gateway
+Write-Host "[4/6] Client agent$(if ($FEAT_VOICE) { ' + Voice layer' } else { ' (Voice disabled)' })..." -ForegroundColor Yellow
 Write-Host "[5/6] Gateway :$GATEWAY_PORT..." -ForegroundColor Yellow
 Queue-Component "SAM: Client"  "$PYTHON mcp/client_agent.py"
-Queue-Component "SAM: Voice"   "$PYTHON -m voice.layer.voice"
+if ($FEAT_VOICE) {
+    Queue-Component "SAM: Voice" "$PYTHON -m voice.layer.voice"
+}
 Queue-Component "SAM: Gateway" "$PYTHON -m uvicorn gateway.main:app --host 0.0.0.0 --port $GATEWAY_PORT"
 $pids += Launch-WT "SAM: Client"
 
 $pids | Set-Content $PIDFILE
 
-# 6. Мост голоса к шлюзу и сессия Claude Code - основная модель (SAM-91); мост переподключается сам, шлюз не ждём
-Write-Host "[6/6] Bridge$(if (-not $NoLead) { ' + Claude Code session' })..." -ForegroundColor Yellow
-Start-Bridge $ROOT $PYTHON
+# 6. Мост голоса к шлюзу (только если включён Voice) и сессия Claude Code
+if ($FEAT_VOICE) {
+    Write-Host "[6/6] Bridge$(if (-not $NoLead) { ' + Claude Code session' })..." -ForegroundColor Yellow
+    Start-Bridge $ROOT $PYTHON
+} else {
+    Write-Host "[6/6] Bridge пропущен (SAM_VOICE=0)" -ForegroundColor DarkGray
+}
 # Надзор - той же проверкой, что у модулей (SAM-195): скрытый процесс, отвязанный от этого скрипта, лог logs/stand_watch.log
 Push-Location $ROOT
 & $PYTHON -m gateway.stand_watch_keeper

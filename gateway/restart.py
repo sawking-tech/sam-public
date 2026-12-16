@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable, Mapping
 
-from . import radar_switch
+from . import features, radar_switch
 from .core_paths import REPO
 from .env import env_float
 from .proc_tree import NEW_GROUP
@@ -83,8 +83,20 @@ class Plan:
 
 
 def names(environ: Mapping[str, str] = os.environ) -> tuple[str, ...]:
-    """Компоненты, которые можно перезапустить на этой машине: выключенного радара среди них нет."""
-    return NAMES if radar_switch.enabled(environ) else tuple(n for n in NAMES if n != RADAR)
+    """Компоненты, которые можно перезапустить на этой машине: выключенные фичефлагами исключены (#64)."""
+    cat = features.FeatureCatalog(environ=environ)
+    excluded: set[str] = set()
+    if not radar_switch.enabled(environ):
+        excluded.add(RADAR)
+    if not cat.is_dependency_enabled(features.DependencyKeys.VOICE):
+        excluded.update({"voice", "bridge", "tts", "cosy"})
+    if not cat.is_dependency_enabled(features.DependencyKeys.TTS):
+        excluded.update({"tts", "cosy"})
+    if not cat.is_dependency_enabled(features.DependencyKeys.MCP):
+        excluded.add("mcp")
+    if not cat.is_dependency_enabled(features.DependencyKeys.EMBEDDER):
+        excluded.add("embedder")
+    return tuple(n for n in NAMES if n not in excluded)
 
 
 def cmd_env(name: str) -> str:

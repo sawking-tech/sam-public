@@ -14,6 +14,11 @@ os.environ["SAM_ALLOWED_HOSTS"] = "testserver"   # Host запросов TestCli
 os.environ["SAM_WORKFLOWS"] = "0"
 # Радар выключен, как в поставке, и не зависит от .env машины; тесты радара включают флаг фикстурой radar_on
 os.environ["SAM_RADAR"] = "0"
+os.environ["SAM_DEP__VOICE__ENABLED"] = "true"
+os.environ["SAM_DEP__TTS__ENABLED"] = "true"
+os.environ["SAM_DEP__MCP__ENABLED"] = "true"
+os.environ["SAM_DEP__EMBEDDER__ENABLED"] = "true"
+os.environ["SAM_DEP__DOCKER__ENABLED"] = "true"
 os.environ["SAM_RADAR_FIGURE_JOKE"] = "0"
 os.environ["SAM_STAND_WATCH_KEEP_S"] = "0"   # шлюз и модули в тестах надзор стенда не поднимают (SAM-195)
 os.environ["SAM_CORTEX_WARM"] = "0"   # шлюз в тестах не поднимает процесс Cortex при старте (SAM-195)
