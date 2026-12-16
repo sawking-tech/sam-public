@@ -26,7 +26,8 @@ import urllib.request
 from mcp.server.fastmcp import FastMCP
 
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # как mcp_aggregator.py: gateway из корня
-from common import access, radar_switch  # noqa: E402
+from common import access  # noqa: E402
+from gateway import radar_switch  # noqa: E402
 from radar import presence_sam_api as api  # noqa: E402
 from common.app_tools import answer  # noqa: E402
 

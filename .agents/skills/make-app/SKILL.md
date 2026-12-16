@@ -97,6 +97,8 @@ description: Как я делаю приложение или страницу �
 - В итоге называю slug и адрес приложения из ответа `app_make`.
 - Доработку отдаю агенту одной задачей на приложение: в описании slug и «правь через `app_update(slug, ...)`»,
   иначе агент ищет исходники по диску. Идёт задача на это приложение - дополняю её `send_to_agent`, вторую не ставлю.
-- Приложение открывается в каркасе SAM: навигация, тема и панели есть по умолчанию. Панель из страницы - `<script src="/static/shell/app-client.js">` и `SAMApp.openPanel({title, path или html})`; свой каркас (`shell` в `app_make`) - только когда странице нужен весь экран. Настройки, которые человек меняет сам, - `settings`, страница читает их из `sam-settings.json`.
+- Приложение открывается в каркасе SAM: навигация, тема и панели есть по умолчанию. Подключи `<script src="/static/shell/app-client.js"></script>`:
+  - панели: `SAMApp.openPanel({title, path или html})`, `SAMApp.closePanel()`; свой каркас (`shell` в `app_make`) - только когда странице нужен весь экран;
+  - в `runtime="browser"` API хранилища и настроек **асинхронное (Promise / `await`)** через `postMessage`-мост (прямой `fetch()` к шлюзу в `CSP sandbox` заблокирован): `const cfg = await SAMApp.settings.get()`, `const st = await SAMApp.state.get()`, `await SAMApp.state.set(st)`, `const files = await SAMApp.data.list()`, `const {bytes, contentType} = await SAMApp.data.get("doc.pdf")`, `await SAMApp.data.put("doc.pdf", fileOrText)`, `await SAMApp.data.delete("doc.pdf")`.
 - Одной фразой говорю, что сделала и на чём оно стоит («на основе todo из TodoMVC, с повторением по дням»).
 - Правка по ходу разговора - тот же порядок: сначала `app_update` с правкой, потом проверка.
