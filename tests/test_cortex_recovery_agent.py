@@ -228,3 +228,46 @@ async def test_recovery_agent_runs_multistep_loop_and_keeps_own_voice_across_att
         m.get("role") == "assistant" and "Попытка 1" in str(m.get("content") or "")
         for m in second_attempt_msgs
     )
+
+
+@pytest.mark.asyncio
+async def test_recovery_agent_resolves_llm_via_get_best_llm_when_config_omitted(tmp_path: Path, monkeypatch):
+    """Регрессия с живого стенда: без явного llm_config recovery_agent зовёт llm_router.get_best_llm('task')."""
+    from types import SimpleNamespace
+    from cortex.core import llm_router
+
+    repo = tmp_path / "repo"
+    logs = tmp_path / "logs"
+    repo.mkdir()
+    logs.mkdir()
+    called_with: list[str] = []
+
+    async def _fake_best(task: str = "default", skip_sources=None):
+        called_with.append(task)
+        return {"source": "zai", "model": "glm-5.3", "prompt_format": "standard"}
+
+    class _FakeLLMClient:
+        @staticmethod
+        def _effective_adapter(cfg):
+            return "native"
+
+        @staticmethod
+        async def make_llm_call(cfg, messages=None, tools=None, **kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="OK", tool_calls=None))]
+            )
+
+    monkeypatch.setattr(llm_router, "get_best_llm", _fake_best)
+    mission = _make_mission(incident_id="inc-router", reason="probe")
+    out = await run_recovery_agent_async(
+        mission,
+        state_dir=tmp_path,
+        repo_root=repo,
+        logs_dir=logs,
+        probe_gateway=lambda: {"status": "ok"},
+        llm_config=None,
+        llm_client_mod=_FakeLLMClient,
+        max_turns=2,
+    )
+    assert called_with == ["task"]
+    assert "OK" in out

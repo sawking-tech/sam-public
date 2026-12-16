@@ -387,7 +387,7 @@ async def run_recovery_agent_async(
     window_chars: int = DEFAULT_WINDOW_CHARS,
 ) -> str:
     """Выполнить многошаговую миссию восстановления через `agent_loop` с независимой JSONL-памятью."""
-    cfg = llm_config if llm_config is not None else await llm_router.get_llm("task")
+    cfg = llm_config if llm_config is not None else await llm_router.get_best_llm("task")
     if not cfg:
         raise RuntimeError("нет доступной LLM для автономного восстановления")
 
