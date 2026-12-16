@@ -106,3 +106,6 @@ jobs:
       # внешние не трогаем: сеть на CI не наша забота.
       - name: Файлы, на которые ссылаются README и docs, существуют
         run: python scripts/check_docs_links.py
+
+      - name: Ключи метаданных в JSON-конфигах (ADR-028)
+        run: python scripts/check_json_metadata.py
