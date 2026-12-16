@@ -56,7 +56,74 @@ addEventListener("DOMContentLoaded", () => {
   gear.hidden = !SAMShell.enabled;
   gear.addEventListener("click", () => SAMShell.openPanel({ title: info.name, node: about() }));
   SAMShell.setDefaultPanel(info.name, about());
-  SAMShell.connectApp(document.getElementById("app"), info.slug);
+  const frame = document.getElementById("app");
+  SAMShell.connectApp(frame, info.slug);
+  // postMessage-мост хранилища (работает и при data-shell="off"): parent same-origin со шлюзом и несёт cookie
+  const base = `/sam/apps/${encodeURIComponent(info.slug)}`;
+  const dataUrl = (p) => {
+    const raw = String(p || "");
+    const segs = raw.split("/");
+    if (!segs.length || segs.some((s) => !s || s === "." || s === ".." || s.includes("\\") || /[\x00-\x1f\x7f]/.test(s))) {
+      throw new Error("некорректный путь в sam-data");
+    }
+    const url = `${base}/data/${segs.map(encodeURIComponent).join("/")}`;
+    if (!new URL(url, window.location.origin).pathname.startsWith(`${base}/data/`)) {
+      throw new Error("выход за пределы sam-data запрещён");
+    }
+    return url;
+  };
+  window.addEventListener("message", async (e) => {
+    if (e.source !== frame.contentWindow) return;
+    if (e.origin !== "null" && e.origin !== window.location.origin) return;
+    const d = e.data;
+    if (!d || d.type !== "sam:rpc" || typeof d.id !== "number") return;
+    const reply = (ok, value, error, transfer) =>
+      frame.contentWindow.postMessage({ type: "sam:rpc:result", id: d.id, ok, value, error }, "*", transfer || []);
+    const p = d.payload || {};
+    try {
+      if (d.op === "settings.get") {
+        const r = await fetch(`${base}/settings`, { credentials: "same-origin" });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const j = await r.json();
+        reply(true, j.values || {});
+      } else if (d.op === "state.get") {
+        const r = await fetch(`${base}/state`, { credentials: "same-origin" });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        reply(true, await r.json());
+      } else if (d.op === "state.set") {
+        const r = await fetch(`${base}/state`, {
+          method: "PUT", credentials: "same-origin",
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify(p.value),
+        });
+        if (!r.ok) throw new Error((await r.text()) || `HTTP ${r.status}`);
+        reply(true, await r.json());
+      } else if (d.op === "data.list") {
+        const r = await fetch(`${base}/data`, { credentials: "same-origin" });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        reply(true, (await r.json()).files || []);
+      } else if (d.op === "data.get") {
+        const r = await fetch(dataUrl(p.path), { credentials: "same-origin" });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const buf = await r.arrayBuffer();
+        reply(true, { bytes: buf, contentType: r.headers.get("content-type") || "application/octet-stream" }, null, [buf]);
+      } else if (d.op === "data.put") {
+        const r = await fetch(dataUrl(p.path), {
+          method: "PUT", credentials: "same-origin",
+          headers: { "Content-Type": "application/octet-stream" }, body: p.bytes,
+        });
+        if (!r.ok) throw new Error((await r.text()) || `HTTP ${r.status}`);
+        reply(true, await r.json());
+      } else if (d.op === "data.delete") {
+        const r = await fetch(dataUrl(p.path), { method: "DELETE", credentials: "same-origin" });
+        if (!r.ok) throw new Error((await r.text()) || `HTTP ${r.status}`);
+        reply(true, await r.json());
+      } else {
+        reply(false, null, `unknown op: ${d.op}`);
+      }
+    } catch (err) {
+      reply(false, null, String(err && err.message || err));
+    }
+  });
 });
 </script>
 </body>

@@ -121,6 +121,8 @@ def app_make_impl(params: dict, root: Path, emit: Emit, run: apps.Runner | None 
     extras, error = _extras(params)
     if error:
         return error
+    if is_browser and extras.get("tools"):
+        return "Для runtime='browser' серверные ручки tools не поддерживаются"
     m, error = apps.create(root, name, command, files, description=str(params.get("description") or ""),
                            by=str(params.get("by") or ""),
                            request=str(params.get("request") or ""), run=run, from_job=from_job,
@@ -148,6 +150,8 @@ def app_update_impl(params: dict, root: Path, emit: Emit, run: apps.Runner | Non
     extras, error = _extras(params)
     if error:
         return error
+    if apps.is_browser(m) and extras.get("tools"):
+        return "Для runtime='browser' серверные ручки tools не поддерживаются"
     if extras:
         m = replace(m, **extras)
         apps.save(root, m)
@@ -224,7 +228,9 @@ def _api_tools(m: apps.Manifest, http: Http) -> list[dict]:
 
 
 def tools_of(m: apps.Manifest, http: Http | None = None) -> list[dict]:
-    """Все ручки приложения: объявленные в манифесте и из его OpenAPI."""
+    """Все ручки приложения: объявленные в манифесте и из его OpenAPI (у браузерного их нет)."""
+    if apps.is_browser(m):
+        return []
     return app_tools.merged(m.tools, _api_tools(m, http or http_request))
 
 

@@ -448,6 +448,9 @@ def _start(root: Path, m: Manifest, limits: sandbox.Limits | None, run: Runner) 
 
 def stop(root: Path, m: Manifest, run: Runner = docker_run) -> None:
     with app_lock(m.id):
+        base = app_dir(root, m.id)
+        if base is None or not (base / MANIFEST).is_file():
+            return
         if not is_browser(m):
             _teardown(m, run)
         save(root, replace(m, wanted=STOPPED))
@@ -533,13 +536,17 @@ def update(root: Path, m: Manifest, files: dict | None = None, command: str = ""
     """Правка по ходу разговора: файлы дописываются или заменяются в `src/`, команда - если дана, приложение
     перезапускается. С from_job - сборка из задачи песочницы поверх текущего кода, clean - только из задачи (rebuild).
     (манифест, ошибка одной строкой)."""
-    if from_job:
-        return rebuild(root, m, files, command, limits, run, from_job, from_path, sandbox_root, owner, clean)
-    if error := sandbox.write_files(Path(root) / m.id / SRC, files or {}):
-        return m, error
-    m = replace(m, command=command or m.command)
-    save(root, m)
-    return m, start(root, m, limits, run)
+    with app_lock(m.id):
+        if from_job:
+            return rebuild(root, m, files, command, limits, run, from_job, from_path, sandbox_root, owner, clean)
+        base = app_dir(root, m.id)
+        if base is None or not (base / MANIFEST).is_file():
+            return m, f"Приложение {m.id} удалено"
+        if error := sandbox.write_files(Path(root) / m.id / SRC, files or {}):
+            return m, error
+        m = replace(m, command="" if is_browser(m) else (command or m.command))
+        save(root, m)
+        return m, start(root, m, limits, run)
 
 
 def rebuild(root: Path, m: Manifest, files: dict | None, command: str, limits: sandbox.Limits | None, run: Runner,
@@ -550,39 +557,42 @@ def rebuild(root: Path, m: Manifest, files: dict | None, command: str, limits: s
     прежнего. Сборка - в соседней `src.new` (вне монтирования): сбой до обмена её удаляет, работающее приложение и его
     `src/` не трогаются. Обмен - при остановленных контейнерах: `src` -> `src.old`, `src.new` -> `src`, запуск; не
     запустилось - прежний `src` возвращается и поднимается (откат); запустилось - прежний становится `src.prev`."""
-    base = Path(root) / m.id
-    new, old, src = base / SRC_NEW, base / SRC_OLD, base / SRC
-    shutil.rmtree(new, ignore_errors=True)          # остаток прошлой оборванной сборки
-    if clean or not src.is_dir():
-        new.mkdir()
-    else:
-        shutil.copytree(src, new, symlinks=True)    # ссылки как есть: копия не идёт по ним за пределы приложения
-    if error := _fill(new, m.id, files, from_job, from_path, sandbox_root, owner):
-        shutil.rmtree(new, ignore_errors=True)
-        return m, error
-    if not is_browser(m):
-        _teardown(m, run)
-    try:
-        shutil.rmtree(old, ignore_errors=True)
-        os.replace(src, old)
-        os.replace(new, src)
-    except OSError as e:
-        if not src.exists() and old.exists():
+    with app_lock(m.id):
+        base = Path(root) / m.id
+        if not (base / MANIFEST).is_file():
+            return m, f"Приложение {m.id} удалено"
+        new, old, src = base / SRC_NEW, base / SRC_OLD, base / SRC
+        shutil.rmtree(new, ignore_errors=True)          # остаток прошлой оборванной сборки
+        if clean or not src.is_dir():
+            new.mkdir()
+        else:
+            shutil.copytree(src, new, symlinks=True)    # ссылки как есть: копия не идёт по ним за пределы приложения
+        if error := _fill(new, m.id, files, from_job, from_path, sandbox_root, owner):
+            shutil.rmtree(new, ignore_errors=True)
+            return m, error
+        if not is_browser(m):
+            _teardown(m, run)
+        try:
+            shutil.rmtree(old, ignore_errors=True)
+            os.replace(src, old)
+            os.replace(new, src)
+        except OSError as e:
+            if not src.exists() and old.exists():
+                os.replace(old, src)
+            shutil.rmtree(new, ignore_errors=True)
+            restarted = start(root, m, limits, run)
+            return m, f"{m.name}: новая сборка не встала на место ({e.strerror or e}), работает прежняя" + (
+                f"; прежняя тоже не поднялась: {restarted}" if restarted else "")
+        fresh = replace(m, command="" if is_browser(m) else (command or m.command))
+        if error := start(root, fresh, limits, run):
+            shutil.rmtree(src, ignore_errors=True)
             os.replace(old, src)
-        shutil.rmtree(new, ignore_errors=True)
-        restarted = start(root, m, limits, run)
-        return m, f"{m.name}: новая сборка не встала на место ({e.strerror or e}), работает прежняя" + (
-            f"; прежняя тоже не поднялась: {restarted}" if restarted else "")
-    fresh = replace(m, command=command or m.command)
-    if error := start(root, fresh, limits, run):
-        shutil.rmtree(src, ignore_errors=True)
-        os.replace(old, src)
-        restarted = start(root, m, limits, run)
-        return m, f"{error}; вернула прежнюю версию" + (f", но и она не поднялась: {restarted}" if restarted else "")
-    prev = base / SRC_PREV
-    shutil.rmtree(prev, ignore_errors=True)
-    os.replace(old, prev)
-    return fresh, None
+            restarted = start(root, m, limits, run)
+            return m, f"{error}; вернула прежнюю версию" + (f", но и она не поднялась: {restarted}" if restarted else "")
+        prev = base / SRC_PREV
+        shutil.rmtree(prev, ignore_errors=True)
+        os.replace(old, prev)
+        return fresh, None
 
 
 def revive(root: Path, limits: sandbox.Limits | None = None, run: Runner = docker_run) -> list[str]:

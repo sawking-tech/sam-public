@@ -61,7 +61,7 @@ class SqliteDreamLock:
     def acquire(self, now: datetime) -> bool:
         now_iso = dt_to_iso(now)
         until_iso = dt_to_iso(now + self._ttl)
-        with self._store.transaction() as conn:
+        with self._store.transaction(immediate=True) as conn:
             row = conn.execute("SELECT until FROM dream_lock WHERE id = ?", (self.LOCK_ID,)).fetchone()
             if row is None:
                 conn.execute(
@@ -107,7 +107,7 @@ class SqliteWorkflowStore:
     def acquire_lease(self, owner: str, now: datetime, ttl_s: float) -> bool:
         now_iso = dt_to_iso(now)
         until_iso = dt_to_iso(now + timedelta(seconds=ttl_s))
-        with self._store.transaction() as conn:
+        with self._store.transaction(immediate=True) as conn:
             row = conn.execute("SELECT doc FROM workflows_state WHERE id = ?", (self.LEASE_ID,)).fetchone()
             if row is not None:
                 doc = loads_doc(row["doc"])
@@ -127,7 +127,7 @@ class SqliteWorkflowStore:
         return {k: _aware(v) for k, v in loads_doc(row["doc"]).items()}
 
     def advance(self, name: str, next_run: datetime | None, last_run: datetime | None) -> None:
-        with self._store.transaction() as conn:
+        with self._store.transaction(immediate=True) as conn:
             row = conn.execute("SELECT doc FROM workflows_state WHERE id = ?", (name,)).fetchone()
             doc = loads_doc(row["doc"]) if row else {"_id": name}
             doc["next_run"] = next_run
@@ -138,7 +138,7 @@ class SqliteWorkflowStore:
             )
 
     def set_gate(self, name: str, digest: str) -> None:
-        with self._store.transaction() as conn:
+        with self._store.transaction(immediate=True) as conn:
             row = conn.execute("SELECT doc FROM workflows_state WHERE id = ?", (name,)).fetchone()
             doc = loads_doc(row["doc"]) if row else {"_id": name}
             doc["gate"] = digest
@@ -157,7 +157,7 @@ class SqliteWorkflowStore:
     def advance_many(self, items: list[tuple[str, Any, Any]]) -> None:
         if not items:
             return
-        with self._store.transaction() as conn:
+        with self._store.transaction(immediate=True) as conn:
             for name, next_run, last_run in items:
                 row = conn.execute("SELECT doc FROM workflows_state WHERE id = ?", (name,)).fetchone()
                 doc = loads_doc(row["doc"]) if row else {"_id": name}

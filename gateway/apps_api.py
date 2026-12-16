@@ -24,10 +24,43 @@ from pathlib import Path
 from typing import Callable
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 
-from . import access, app_settings, app_view, apps, builtin_apps
+from . import access, app_settings, app_state, app_view, apps, builtin_apps
 from .tools import apps as apps_tool
+
+DATA_SANDBOX_CSP = "sandbox; default-src 'none'"
+
+
+def _parse_content_length(request: Request) -> int:
+    raw = request.headers.get("content-length")
+    if not raw:
+        return 0
+    try:
+        val = int(raw)
+    except ValueError:
+        raise HTTPException(status_code=BAD_REQUEST, detail="некорректный заголовок Content-Length")
+    if val < 0:
+        raise HTTPException(status_code=BAD_REQUEST, detail="некорректный заголовок Content-Length")
+    return val
+
+
+async def _read_bounded(request: Request, limit: int, label: str) -> bytes:
+    if _parse_content_length(request) > limit:
+        raise HTTPException(status_code=413, detail=f"{label} больше {limit} байт")
+    parts, size = [], 0
+    async for part in request.stream():
+        size += len(part)
+        if size > limit:
+            raise HTTPException(status_code=413, detail=f"{label} больше {limit} байт")
+        parts.append(part)
+    return b"".join(parts)
+
+
+def _check_same_origin(request: Request) -> None:
+    origin = request.headers.get("origin")
+    if origin and access.origin_reason(origin, request.headers.get("host", ""), access.allowed_origins()):
+        raise HTTPException(status_code=BAD_REQUEST, detail=FOREIGN_PAGE)
 
 API = "/sam/apps"
 PAGE_PATH = builtin_apps.APPS_PATH
@@ -195,6 +228,63 @@ def make_router(root: Root, run: apps.Runner | None = None, builtin_run: builtin
     async def get_settings(app_ref: str):
         m = await asyncio.to_thread(find, root(), app_ref)
         return {"fields": app_settings.fields(m.settings), "values": app_settings.load(root(), m)}
+
+    @router.get(API + "/{app_ref}/state")
+    async def get_state(app_ref: str):
+        m = await asyncio.to_thread(find, root(), app_ref)
+        return await asyncio.to_thread(app_state.load, root(), m)
+
+    @router.put(API + "/{app_ref}/state")
+    async def put_state(app_ref: str, request: Request):
+        _check_same_origin(request)
+        m = await asyncio.to_thread(find, root(), app_ref)
+        raw = await _read_bounded(request, app_state.MAX_BYTES, "состояние")
+        ok, code, err = await asyncio.to_thread(app_state.save_raw, root(), m, raw)
+        if not ok:
+            raise HTTPException(status_code=code, detail=err)
+        return {"status": "ok"}
+
+    @router.get(API + "/{app_ref}/data")
+    async def list_data(app_ref: str):
+        m = await asyncio.to_thread(find, root(), app_ref)
+        files_list = await asyncio.to_thread(app_state.list_files, root(), m)
+        return {"files": files_list}
+
+    @router.get(API + "/{app_ref}/data/{path:path}")
+    async def get_data_file(app_ref: str, path: str):
+        import mimetypes
+        m = await asyncio.to_thread(find, root(), app_ref)
+        target, content = await asyncio.to_thread(app_state.read_file_bytes, root(), m, path)
+        if target is None or content is None:
+            raise HTTPException(status_code=NOT_FOUND, detail="файл в sam-data/ не найден")
+        media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        headers = {
+            "Content-Security-Policy": DATA_SANDBOX_CSP,
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        }
+        if not app_state.is_safe_inline_mime(media_type):
+            headers["Content-Disposition"] = app_state.content_disposition_attachment(target.name)
+        return Response(content, media_type=media_type, headers=headers)
+
+    @router.put(API + "/{app_ref}/data/{path:path}")
+    async def put_data_file(app_ref: str, path: str, request: Request):
+        _check_same_origin(request)
+        m = await asyncio.to_thread(find, root(), app_ref)
+        raw = await _read_bounded(request, app_state.MAX_FILE_BYTES, "файл")
+        ok, code, err = await asyncio.to_thread(app_state.write_file, root(), m, path, raw)
+        if not ok:
+            raise HTTPException(status_code=code, detail=err)
+        return {"status": "ok", "size": len(raw)}
+
+    @router.delete(API + "/{app_ref}/data/{path:path}")
+    async def delete_data_file(app_ref: str, path: str, request: Request):
+        _check_same_origin(request)
+        m = await asyncio.to_thread(find, root(), app_ref)
+        deleted = await asyncio.to_thread(app_state.delete_file, root(), m, path)
+        if not deleted:
+            raise HTTPException(status_code=NOT_FOUND, detail="файл в sam-data/ не найден")
+        return {"status": "ok"}
 
     @router.post(API + "/{app_ref}/{action}")
     async def post_action(app_ref: str, action: str, request: Request):

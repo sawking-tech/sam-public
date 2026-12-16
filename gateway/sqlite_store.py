@@ -84,9 +84,11 @@ class SqliteStore:
     def __init__(self, path: Path | str = DEFAULT_DB_PATH) -> None:
         self._path = str(path)
         self._lock = threading.RLock()
+        self._tx_depth = 0
         if self._path != ":memory:":
             Path(self._path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self._path, check_same_thread=False)
+        # isolation_level=None: сами управляем BEGIN [IMMEDIATE] / SAVEPOINT / COMMIT / ROLLBACK
+        self._conn = sqlite3.connect(self._path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._configure()
 
@@ -103,20 +105,35 @@ class SqliteStore:
         return self._path
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         with self._lock:
+            nested = self._tx_depth > 0
+            sp_name = f"sp_{self._tx_depth}"
+            if nested:
+                self._conn.execute(f"SAVEPOINT {sp_name}")
+            else:
+                self._conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            self._tx_depth += 1
             try:
                 yield self._conn
-                self._conn.commit()
-            except Exception:
-                self._conn.rollback()
+            except BaseException:
+                self._tx_depth -= 1
+                if nested:
+                    self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                else:
+                    self._conn.execute("ROLLBACK")
                 raise
+            else:
+                self._tx_depth -= 1
+                if nested:
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                else:
+                    self._conn.execute("COMMIT")
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Cursor:
         with self._lock:
-            cur = self._conn.execute(sql, params)
-            self._conn.commit()
-            return cur
+            return self._conn.execute(sql, params)
 
     def fetchone(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Row | None:
         with self._lock:
@@ -128,8 +145,9 @@ class SqliteStore:
 
     def executescript(self, script: str) -> None:
         with self._lock:
+            if self._tx_depth > 0:
+                raise RuntimeError("executescript нельзя вызывать внутри активной транзакции")
             self._conn.executescript(script)
-            self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
