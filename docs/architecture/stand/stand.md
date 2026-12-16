@@ -63,10 +63,12 @@ dropped, stale), `lead-in.jsonl` со входом основной модели
 ## Шлюз
 
 `uvicorn gateway.main:app` на `:8000` держит основную модель, историю, агентов, память, монитор и страницу приложений
-`/apps`. Ручка `/health` отдаёт `status`, `main_model`, `llm`, `model`, `devices_online`, `components` (mongo, qdrant,
-mcp, cortex), `compression` со сжатием по сессиям, `stand_watch` с полями `last_beat` и `age_s`, `workflows`,
-`workflow_tick`, `quiet` и `fast_backoff`. Входы хода — `/voice/turn`, `/v1/chat/completions` и `/ws/monitor`; остальные
-ручки перечислены в [REST API](../../api/rest.md).
+`/apps`. Ручка `/health` отдаёт `status`, `main_model`, `llm`, `model`, `devices_online`, `components` (`sqlite` или
+`mongo`, `qdrant`, `mcp`, `cortex`), `compression` со сжатием по сессиям, `stand_watch` с полями `last_beat` и
+`age_s`, `workflows`, `workflow_tick`, `quiet` и `fast_backoff`. Для борды и внешней визуализации работают
+`GET /sam/stand/logs`, `GET /sam/stand/logs/{name}?lines=80` (с маскировкой секретов) и `GET /sam/stand/recovery`
+(`schema_version: 1`). Входы хода — `/voice/turn`, `/v1/chat/completions` и `/ws/monitor`; остальные ручки перечислены
+в [REST API](../../api/rest.md).
 
 Если шлюз лёг, вкладка поднимает его через 3 с, а без вкладки это делает надзор через 90 с. Слух, озвучка, тикер и
 сессия в это время работают на шине; `say` пишет реплику в `say-out.jsonl` и одной строкой сообщает, что в монитор и
@@ -216,9 +218,16 @@ Cortex от 30 с до 4 мин. Компонент встал — срок сн
 Молчание надзора видно по `/health` → `stand_watch` с полями `last_beat` и `age_s`. Workflow `stand-silence` раз в
 минуту зовёт условие вызова модели `python -m gateway.stand_silence`: если отбивок нет дольше `SAM_STAND_WATCH_SILENT_S`
 (90 с) от последней отбивки или от старта шлюза (`SAM_GATEWAY_STARTED_AT`), условие печатает причину, и модель
-проверяет `/health`
-шлюза, MCP, эмбеддера и радара, поднимает упавшее и говорит человеку, что надзор молчит. Один и тот же вывод второй раз
-модель не будит.
+проверяет `/health` шлюза, MCP, эмбеддера и радара, поднимает упавшее и говорит человеку, что надзор молчит. Один и тот
+же вывод второй раз модель не будит.
+
+Взаимный контроль и автономное восстановление при отказе шлюза описаны в
+[ADR-030](../../adr/030-autonomous-recovery-supervisor-and-cortex.md): исчерпав попытки рестарта по конкретному сервису,
+надзор переводит его в `helpless` (`BUS_DIR/control-ownership.json`, команды надзора по сервису не идут) и шлёт
+эскалацию с хвостом лога в `BUS_DIR/supervisor-events.jsonl`. Автономный `python -m cortex.supervisor` (демон, `--once`
+или `--deadman` в `workflows/cortex-deadman.yml`) ведёт конечный автомат (`fsm.py`), восстанавливает службы по порядку
+`P0 -> P3` (`topology.py`) через встроенный `recovery_agent.py` и явно возвращает владение надзору после подтверждённого
+восстановления.
 
 ## Перезапуск компонента
 

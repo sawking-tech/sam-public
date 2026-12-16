@@ -7,9 +7,9 @@
 
 | Блок | Роль | Процесс |
 |---|---|---|
-| `common/` | чистый leaf-слой без зависимостей: `env`, `access`, `privilege_key`, `secret_mask`, `app_tools`, `bus_health`, `speech_meta`, `cli_utils` | библиотека (импортируется всеми пакетами) |
-| `cortex/` | автономное агентское ядро (`core/`), ACP-агент (`acp/`), надзор и детекция аномалий (`supervisor/`), карта системы (`SYSTEM_MAP.md`) | подпроцесс `python -m cortex.acp`, автономный надзор |
-| `gateway/` | шлюз: HTTP/WS входы, оркестрация, хранилище (`data/sam.db` + `data/qdrant`), песочница, приложения (`/apps`), workflow | процесс `uvicorn gateway.main:app`, порт 8000 |
+| `common/` | чистый leaf-слой без зависимостей: `env`, `access`, `privilege_key`, `secret_mask`, `app_tools`, `bus_health`, `speech_meta`, `cli_utils`, `log_tail` | библиотека (импортируется всеми пакетами) |
+| `cortex/` | **Слой 1 (базовый харнес):** агентское ядро (`core/`), ACP-агент (`acp/`), автономный надзор, кратковременная память, буфер, пульс и восстановительный агент (`supervisor/`), карта (`SYSTEM_MAP.md`) | `python -m cortex.acp`, `python -m cortex.supervisor` |
+| `gateway/` | **Слой 2 (SAM-харнес):** HTTP/WS шлюз, оркестрация, большая память (`data/sam.db` + `data/qdrant`), песочница, приложения (`/apps`), workflow | процесс `uvicorn gateway.main:app`, порт 8000 |
 | `voice/` | голосовой слой: слух, синтез, шина, мост, тикер | процессы `voice.layer.voice`, `.bridge`, `.ticker` |
 | `mcp/` | MCP-серверы и агрегатор | процесс `mcp/mcp_aggregator.py`, порт 3000; остальные — его дочерние |
 | `radar/` | радар присутствия, отдельное приложение (на паузе, `SAM_RADAR=1`) | процесс `python -m radar.presence_service`, порт 8010 |
@@ -64,9 +64,25 @@
   `acp_config`, `worker_ctx`.
 - `acp/` — серверная сторона ACP (`agent.py`, `mcp_tools.py`, `rights.py`, `channels.py`, `tool_search.py`,
   `updates.py`, `stdio.py`, `prompt.py`, `config.py`).
-- `supervisor/` — автономный надзор, 3-уровневая эскалация, проактивная детекция аномалий и `BreakGlassLease`
+- `supervisor/` — базовый восстановительный харнес без зависимостей от `gateway` и БД: конечный автомат (`fsm.py`),
+  реестр приоритетов `P0 -> P3` (`topology.py`), передача владения по сервисам (`ownership.py`), раннер с пульсом и
+  кроном (`runner.py`, `__main__.py`), автономный агент с единой кратковременной памятью (`32K -> 240K`),
+  выравнивающим буфером и встроенным тулколлингом (`recovery_agent.py`), эскалация и детекция аномалий
   ([ADR-030](../adr/030-autonomous-recovery-supervisor-and-cortex.md)).
 - `SYSTEM_MAP.md` — компактная карта системы для автономного восстановления.
+
+## Двухслойная модель харнесов
+
+Архитектура строится как двухслойная матрёшка (Microkernel + Rich Harness):
+
+- **Слой 1 — базовый харнес (`cortex/`):** `agent_loop`, неотключаемые гарды, единая кратковременная память
+  (`cortex-short-memory.jsonl` с плавающим окном без компрессии: `32K` в норме, расширение до `240K` при аварии),
+  выравнивающий буфер (`cortex-inbox.jsonl`), встроенные локальные инструменты, скиллы с диска (`self-recovery`),
+  собственный пульс и вечный крон (`--deadman`). Живёт автономно без `gateway`, БД и MCP.
+- **Слой 2 — SAM-харнес (`gateway/` + органы):** обогащает тот же линейный поток сознания большой памятью
+  (SQLite WAL + FTS5 + Qdrant RAG + компрессия + архив + `DialogueNotes`), быстрой/основной моделью, голосом,
+  workflow, `/apps` и инструментами ПК. При отказе верхнего слоя `cortex` не расщепляется на клон, а мягко
+  деградирует до базового харнеса и сам поднимает верхний слой обратно.
 
 ### mcp
 
@@ -89,19 +105,23 @@
 flowchart BT
     COMMON["common\n(leaf-утилиты, 0 зависимостей)"]
 
-    subgraph CORTEX["cortex (автономное ядро)"]
+    subgraph CORTEX["Слой 1: базовый харнес (cortex)"]
         CORE["cortex.core"] --> COMMON
         ACP["cortex.acp"] --> CORE
         ACP --> COMMON
-        SUP["cortex.supervisor"] --> COMMON
+        SUP["cortex.supervisor"] --> CORE
+        SUP --> COMMON
     end
 
-    GW["gateway"] --> COMMON
-    GW --> CORE
-    GW --> ACP
-    VOICE["voice"] --> COMMON
-    MCP["mcp"] --> COMMON
-    RADAR["radar"] --> COMMON
+    subgraph SAM["Слой 2: SAM-харнес (gateway + органы)"]
+        GW["gateway"] --> COMMON
+        GW --> CORE
+        GW --> ACP
+        GW --> SUP
+        VOICE["voice"] --> COMMON
+        MCP["mcp"] --> COMMON
+        RADAR["radar"] --> COMMON
+    end
 ```
 
 Ключевые инварианты границ (`tests/test_module_boundaries.py` в CI):
@@ -114,11 +134,11 @@ flowchart BT
 ## Дерево папок
 
 ```
-common/             чистый leaf-слой (env, access, privilege_key, secret_mask, app_tools, bus_health, speech_meta, cli_utils)
-cortex/             автономный мозг (0 импортов из gateway и органов)
-  core/             доменное ядро агента и LLM
+common/             чистый leaf-слой (env, access, privilege_key, secret_mask, app_tools, bus_health, speech_meta, cli_utils, log_tail)
+cortex/             Слой 1: базовый харнес (0 импортов из gateway и органов)
+  core/             доменное ядро агента, LLM и неотключаемые гарды
   acp/              ACP-агент
-  supervisor/       надзор, эскалация, детекция аномалий, break-glass
+  supervisor/       FSM, приоритеты P0-P3, ownership, пульс/крон, кратковременная память, буфер, recovery_agent
   SYSTEM_MAP.md     компактная карта системы
 gateway/            HTTP/WS шлюз, хранилище, песочница, приложения, workflow
   tools/            инструменты модели

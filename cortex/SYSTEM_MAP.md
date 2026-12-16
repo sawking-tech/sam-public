@@ -9,7 +9,7 @@
 | `common/` | Чистый leaf-слой: `env`, `access`, `privilege_key`, `secret_mask`, `app_tools`, `bus_health`, `speech_meta`, `cli_utils`, `log_tail` | нет |
 | `cortex/core/` | Доменное ядро агента: `agent_loop`, `llm_client`, `llm_router`, `tool_policy`, `provider_transform`, `guard_patterns` | `common/` |
 | `cortex/acp/` | Автономный ACP-агент (`python -m cortex.acp`): сессии, каналы, права | `common/`, `cortex/core/` |
-| `cortex/supervisor/` | Автономный надзор (`python -m cortex.supervisor [--once|--reset-halt]`): FSM, `topology.py` (P0..P3), `ownership.py` (`helpless`/блэкхол), `BreakGlassLease`, tamper-evident аудит | `common/` |
+| `cortex/supervisor/` | Базовый восстановительный харнес (`python -m cortex.supervisor [--once|--deadman|--reset-halt]`): FSM, `topology.py` (P0..P3), `ownership.py` (`helpless`/блэкхол), `recovery_agent.py` (кратковременная память `32K -> 240K`, буфер, локальные tools), `BreakGlassLease`, tamper-evident аудит | `common/`, `cortex/core/` |
 | `gateway/` | HTTP/WS шлюз (`:8000`), хранилище (`data/sam.db` + `data/qdrant`), приложения (`/apps`), планировщик `workflows` | `common/`, `cortex/` |
 | `voice/` | Слух, синтез Silero/Cosy, узел звука (`:10210`), мост к шлюзу | `common/` |
 | `mcp/` | Агрегатор MCP (`:3000`) и серверы инструментов ПК | `common/` |
@@ -24,8 +24,9 @@
   - Логи и состояние восстановления: `GET /sam/stand/logs`, `GET /sam/stand/logs/{name}?lines=80`, `GET /sam/stand/recovery`
   - MCP: `http://127.0.0.1:3000/health`
   - Эмбеддер: `http://127.0.0.1:10204/health`
-- **Единая шина стенда (`data/voice/bus/`):** `voice.health`, `bridge.health`, `stand_watch.health`, `cortex_supervisor.health`, `supervisor-events.jsonl`, `control-ownership.json`, `recovery.lease.json`, `recovery-state.json`, `recovery-audit.jsonl`.
+- **Единая шина стенда (`data/voice/bus/`):** `voice.health`, `bridge.health`, `stand_watch.health`, `cortex_supervisor.health`, `supervisor-events.jsonl`, `control-ownership.json`, `recovery.lease.json`, `recovery-state.json`, `recovery-audit.jsonl`, `cortex-short-memory.jsonl`, `cortex-inbox.jsonl`.
 - **Порядок восстановления (`cortex/supervisor/topology.py`):** `P0` (`logs`, `bus`, `storage`) -> `P1` (`stand_watch`, `gateway`, `cortex`) -> `P2` (`embedder`, `mcp`) -> `P3` (`tts`, `voice`, `bridge`, `radar`).
+- **Скилл восстановления:** `.agents/skills/self-recovery/SKILL.md`.
 - **Логи:** `logs/<компонент>.log`, `logs/stand_watch.log`.
 - **Данные (вне git):** `data/sam.db` (SQLite WAL), `data/qdrant/`, `data/apps/`, `data/secrets/privilege.key`, `data/SAM.md`.
 

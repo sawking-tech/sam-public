@@ -39,6 +39,15 @@
      в temp при мёртвой шине), а аудит пишется write-ahead в `BUS_DIR/recovery-audit.jsonl` с SHA-256 хэш-цепочкой и `fsync`.
    - Для борды, кастомных приложений и внешней Grafana шлюз отдаёт `GET /sam/stand/logs`, `GET /sam/stand/logs/{name}`
      (с маскировкой секретов и `Cache-Control: no-store`) и `GET /sam/stand/recovery` (`schema_version: 1`).
+4. **Двухслойный харнес без расщепления личности (`cortex/supervisor/recovery_agent.py`):**
+   - `cortex/` выступает **базовым харнесом** (Слой 1), а `gateway/` + органы — **SAM-харнесом** поверх него (Слой 2).
+   - У `cortex` есть единая кратковременная диалоговая память (`BUS_DIR/cortex-short-memory.jsonl`, простое плавающее
+     окно без компрессии: `32K` в норме и расширение до `240K` при аварии), выравнивающий буфер входящих
+     (`BUS_DIR/cortex-inbox.jsonl`, к которому подмешивается внутренний пульс `--deadman` / `workflows/cortex-deadman.yml`),
+     встроенный локальный тулколлинг без MCP (`probe_health`, `list_logs`, `read_log_tail`, `load_skill`, `read_file`,
+     `run_shell` под неотключаемыми гардами) и скилл `.agents/skills/self-recovery/SKILL.md`.
+   - При отказе `gateway` и БД `cortex` не расщепляется на отдельный клон, а линейно продолжает в своём базовом
+     харнесе (многошаговый цикл `cortex/core/agent_loop.py`), пока не вернёт верхний слой.
 
 ### Границы модулей и инвариант гардов
 
@@ -58,6 +67,7 @@
 - [x] P2: Создан автономный `cortex/supervisor/` (3-уровневая эскалация, `BreakGlassLease`, взаимный контроль `stand_watch.health`, проактивная проверка контура безопасности) и компактная карта `cortex/SYSTEM_MAP.md`.
 - [x] P3: `scripts/stand_watch.py` подключён к `cortex.supervisor` (`SupervisorBridge`, эскалация и аномалии в единую шину `BUS_DIR`, тесты в `tests/test_cortex_supervisor.py`).
 - [x] P4: Замкнут контур самовосстановления: `common/log_tail.py`, `cortex/supervisor/topology.py`, `cortex/supervisor/fsm.py`, `cortex/supervisor/ownership.py`, `cortex/supervisor/runner.py`, `cortex/supervisor/__main__.py`, ручки `GET /sam/stand/logs` и `GET /sam/stand/recovery`, исчерпывающий перебор FSM и тесты аудита.
+- [x] P5: Добавлен автономный агент `cortex/supervisor/recovery_agent.py` (кратковременная память `32K -> 240K`, буфер `CortexInboxBuffer`, встроенный тулколлинг под гардами, `agent_loop`), скилл `.agents/skills/self-recovery/SKILL.md` и вечный крон `workflows/cortex-deadman.yml` (`--deadman`).
 
 ## Рассмотренные варианты
 
