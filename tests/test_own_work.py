@@ -33,8 +33,9 @@ def test_broken_source_gives_no_summary_and_one_log_line():
     assert collect() == "" and len(said) == 1 and "mongo down" in said[0]
 
 
-def test_every_session_turn_gets_the_summary_in_its_system_part():
+def test_every_session_turn_gets_the_summary_in_its_dynamic_tail():
     import dataclasses
     deps = dataclasses.replace(_make_deps(), own_work=lambda: own_work.render(TASKS, APPS, NOW))
     messages = build_messages(deps, "voice", "как там трекер калорий?", [], "", {"prompt_format": "standard"})
-    assert "calorie-tracker" in messages[0]["content"] and messages[0]["role"] == "system"
+    assert "calorie-tracker" not in messages[0]["content"]
+    assert "calorie-tracker" in messages[-1]["content"] and messages[-1]["role"] == "user"

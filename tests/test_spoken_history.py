@@ -63,8 +63,9 @@ async def test_reply_still_sounding_is_in_next_turn_context():
     await stand.turn("Сэм, сколько будет девять минус четыре?")
     stand.deps.ledger.expect(SESSION, "Тесты зелёные.", key="k")
     await stand.turn("Сэм, как дела?")
-    assert stand.llm.dialogue(1) == [("user", "Антон: Сэм, сколько будет девять минус четыре?"),
-                                     ("assistant", "Пять."), ("user", "Антон: Сэм, как дела?")]
+    dialogue = stand.llm.dialogue(1)
+    assert dialogue[:2] == [("user", "Антон: Сэм, сколько будет девять минус четыре?"), ("assistant", "Пять.")]
+    assert dialogue[2][0] == "user" and dialogue[2][1].endswith("Антон: Сэм, как дела?")
     assert stand.deps.ledger.settle(SESSION, [{"text": "Пять.", "status": "played"}])
     assert stand.history.said() == [("user", "Сэм, сколько будет девять минус четыре?"), ("user", "Сэм, как дела?"),
                                     ("assistant", "Пять.")]

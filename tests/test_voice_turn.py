@@ -78,7 +78,7 @@ async def test_memory_in_time_enters_context_late_memory_does_not_hold_turn(in_t
     finally:
         release.set()
     assert result.rag_used is in_time and len(stand.llm.calls) == 1
-    assert ("Мурка рыжий" in stand.llm.system()) is in_time
+    assert ("Мурка рыжий" in stand.llm.phrase()) is in_time
 
 
 @pytest.mark.parametrize("route, reset, expected, source", [
@@ -315,8 +315,8 @@ async def test_fast_turn_gets_the_cache_layout_with_hint_next_to_the_phrase():
     assert task.endswith("Сэм, какая сейчас погода дома»")   # задание с фразой повторно - последним
 
 
-async def test_main_turn_keeps_notes_and_memory_in_system():
+async def test_main_turn_keeps_notes_in_system_and_memory_in_tail():
     stand = voice_stand(FakeLLM("Всё хорошо."), route=MAIN_ROUTE, rag="test-do-not-use факт",
                         notes=lambda sid: "ЗАМЕТКИ")
     await stand.turn("Сэм, как дела")
-    assert "ЗАМЕТКИ" in stand.llm.system() and "test-do-not-use факт" in stand.llm.system()
+    assert "ЗАМЕТКИ" in stand.llm.system() and "test-do-not-use факт" in stand.llm.phrase()

@@ -61,11 +61,15 @@ def test_empty_notes_keep_a_constant_line():
     assert runner.NO_NOTES_LINE in _fast(_make_deps(), "")[0]["content"]
 
 
-def test_main_layout_keeps_rag_and_own_work_in_system():
+def test_main_layout_places_rag_own_work_and_time_in_dynamic_tail():
+    """ADR-031 (#47): у основной модели динамические блоки (RAG, own_work, время) идут в user-хвосте, не ломая KV-кэш system."""
     deps = _make_deps()
     deps.own_work = lambda: "СВОЯ РАБОТА"
-    system = runner.build_messages(deps, "voice", "фраза", list(HISTORY), "факт памяти", LLM)[0]["content"]
-    assert "СВОЯ РАБОТА" in system and "факт памяти" in system and "локальное время" in system
+    msgs = runner.build_messages(deps, "voice", "фраза", list(HISTORY), "факт памяти", LLM)
+    system = msgs[0]["content"]
+    tail = msgs[-1]["content"]
+    assert "СВОЯ РАБОТА" not in system and "факт памяти" not in system and "локальное время" not in system
+    assert "СВОЯ РАБОТА" in tail and "факт памяти" in tail and "локальное время" in tail
 
 
 def test_fast_template_is_soul_and_compressed_rules():
