@@ -28,6 +28,7 @@ services:
   qdrant:
     image: qdrant/qdrant:latest
     container_name: sam-qdrant
+    profiles: ["qdrant"]
     logging: *logging
     restart: unless-stopped
     ports:
@@ -38,6 +39,7 @@ services:
   n8n:
     image: n8nio/n8n:latest
     container_name: sam-n8n
+    profiles: ["n8n"]
     logging: *logging
     restart: unless-stopped
     ports:

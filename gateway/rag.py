@@ -57,6 +57,7 @@ import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Callable
 
 from . import lexical
@@ -1048,9 +1049,28 @@ def _cosine_sim(a: list[float], b: list[float]) -> float:
     return dot / (na * nb)
 
 
+QDRANT_URL_ENV = "QDRANT_URL"
+QDRANT_PATH_ENV = "QDRANT_PATH"
+DEFAULT_QDRANT_PATH = Path(__file__).resolve().parents[1] / "data" / "qdrant"
+
+
+def resolve_qdrant_target(environ=None) -> tuple[str, str]:
+    """Выбирает сетевой URL или локальную папку Qdrant (ADR-029): пустой QDRANT_URL -> файловый режим."""
+    env = os.environ if environ is None else environ
+    url = env.get(QDRANT_URL_ENV, "").strip()
+    if url:
+        return "url", url
+    raw_path = env.get(QDRANT_PATH_ENV, "").strip()
+    return "path", raw_path or str(DEFAULT_QDRANT_PATH)
+
+
 def _default_qdrant_factory():
     from qdrant_client import QdrantClient
-    return QdrantClient(url=os.getenv("QDRANT_URL", "http://localhost:6333"))
+    mode, target = resolve_qdrant_target()
+    if mode == "url":
+        return QdrantClient(url=target)
+    Path(target).mkdir(parents=True, exist_ok=True)
+    return QdrantClient(path=target)
 
 
 # Эмбеддер-процесс (SAM-172, gateway/embedder_service.py): модель грузится раз на стенд; пусто - всегда локально

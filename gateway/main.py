@@ -544,6 +544,14 @@ async def deferred_tasks_scheduler():
 
 
 @app.on_event("startup")
+async def log_disabled_dependencies():
+    """Печатает одну строку на старте, если часть зависимостей выключена в config/features.json (ADR-024)."""
+    from . import features
+    if line := features.default_catalog().running_without_line():
+        log.warning("%s", line)
+
+
+@app.on_event("startup")
 async def keep_stand_watch():
     """Надзор лежит - шлюз поднимает его (SAM-195, холодный старт): надзор поднимет шлюз, если упадёт он."""
     stand_watch_keeper.start("gateway")
@@ -1107,7 +1115,16 @@ def _health_probes() -> dict:
             raise ConnectionError("процесс Cortex не жив; поднимет надзор (POST /sam/stand/restart cortex) "
                                   "или restart_component cortex")
 
-    return {"mongo": _mongo, "qdrant": _qdrant, "mcp": _mcp, "cortex": _cortex}
+    from . import features
+    catalog = features.default_catalog()
+    probes = {"cortex": _cortex}
+    if catalog.is_dependency_enabled(features.DependencyKeys.MONGO):
+        probes["mongo"] = _mongo
+    if catalog.is_dependency_enabled(features.DependencyKeys.QDRANT):
+        probes["qdrant"] = _qdrant
+    if catalog.is_dependency_enabled(features.DependencyKeys.MCP):
+        probes["mcp"] = _mcp
+    return probes
 
 
 # ─── Monitor UI ───────────────────────────────────────────────────────────────
