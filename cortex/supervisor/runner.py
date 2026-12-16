@@ -835,7 +835,7 @@ class SupervisorRunner:
                     log_tails=self._collect_log_tails(plan),
                     system_map=_load_system_map(self._repo_root / "cortex" / "SYSTEM_MAP.md"),
                 )
-                outcome, failed = self._execute_mission(mission)
+                outcome, failed = self._execute_mission(mission, bus_ok=bus_ok)
                 self._append_audit(
                     {
                         "type": "mission_failed" if failed else "mission_executed",
@@ -888,18 +888,34 @@ class SupervisorRunner:
             incident_id=self.incident_id,
         )
 
-    def _execute_mission(self, mission: RecoveryMission) -> tuple[str, bool]:
+    def _execute_mission(self, mission: RecoveryMission, *, bus_ok: bool = True) -> tuple[str, bool]:
         if self._run_recovery is None:
-            outcome, failed = wake_cortex_subprocess(
-                mission,
-                repo_root=self._repo_root,
-                timeout_s=self._cfg.lease_ttl_s,
-            )
-            if failed:
-                self._log(
-                    f"[cortex-supervisor] пробуждение Cortex ({mission.lease.mission_id}) не удалось: {outcome}"
+            if os.getenv(WAKE_CMD_ENV, "").strip():
+                outcome, failed = wake_cortex_subprocess(
+                    mission,
+                    repo_root=self._repo_root,
+                    timeout_s=self._cfg.lease_ttl_s,
                 )
-            return outcome, failed
+                if failed:
+                    self._log(
+                        f"[cortex-supervisor] пробуждение Cortex ({mission.lease.mission_id}) не удалось: {outcome}"
+                    )
+                return outcome, failed
+            # Встроенный автономный восстановительный агент (agent_loop + JSONL-память + тулколлинг без MCP).
+            try:
+                from .recovery_agent import run_recovery_agent
+
+                res = run_recovery_agent(
+                    mission,
+                    state_dir=self._active_state_dir(bus_ok),
+                    repo_root=self._repo_root,
+                    logs_dir=self._logs_dir,
+                    probe_gateway=self._probe_gateway,
+                )
+                return str(res), False
+            except Exception as e:
+                self._log(f"[cortex-supervisor] автономный агент ({mission.lease.mission_id}) упал: {e}")
+                return f"error: {type(e).__name__}: {e}", True
         try:
             res = self._run_recovery(mission)
             return str(res), False
