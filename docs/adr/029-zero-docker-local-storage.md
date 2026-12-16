@@ -40,9 +40,9 @@
 - [x] Файловый режим Qdrant (`data/qdrant`) по умолчанию при пустом `QDRANT_URL` (`gateway/rag.py`).
 - [x] Вынос `n8n` и `qdrant` в опциональные профили `docker/docker-compose.dev.yml`.
 - [x] Подключение `running_without_line()` на старте шлюза и фильтрация проб `/health` по `config/features.json`.
-- [ ] Вынос прямых `db[COLLECTION]` из `gateway/*.py` за контракт `gateway/repos/`.
-- [ ] Реализация файлового SQLite-бэкенда (`data/sam.db`) по умолчанию, перевод тестов и удаление обязательной MongoDB.
-- [ ] Отвязка `start_sam.ps1` / `start_sam.sh` от обязательной проверки Docker при базовом запуске.
+- [x] Вынос прямых `db[COLLECTION]` из `gateway/*.py` за контракт `gateway/repos/` и хранилища `gateway/repos/sqlite/`.
+- [x] Реализация файлового SQLite-бэкенда (`data/sam.db`, `SAM_STORE=sqlite`) по умолчанию и перенос `mongodb` в профиль `mongo`.
+- [x] Отвязка `start_sam.ps1` / `start_sam.sh` от обязательной проверки Docker при базовом запуске.
 
 ## Рассмотренные варианты
 

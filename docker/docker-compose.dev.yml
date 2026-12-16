@@ -16,6 +16,7 @@ services:
   mongodb:
     image: mongo:7
     container_name: sam-mongo
+    profiles: ["mongo"]
     logging: *logging
     restart: unless-stopped
     ports:

@@ -37,15 +37,20 @@ start_component() {
 }
 
 mkdir -p "$LOGS"
+STORE_KIND="${SAM_STORE:-sqlite}"
 if [ "${1:-}" = "--stop" ]; then
   stop_component gateway
   stop_component mcp
-  docker compose -f "$COMPOSE_FILE" stop
+  if [ "$STORE_KIND" = "mongo" ] && command -v docker >/dev/null 2>&1; then
+    docker compose --profile mongo -f "$COMPOSE_FILE" stop
+  fi
   exit 0
 fi
 
 [ -f .env ] || { echo "Нет .env: выполни cp .env.example .env и впиши ключ поставщика LLM"; exit 1; }
-docker compose -f "$COMPOSE_FILE" up -d
+if [ "$STORE_KIND" = "mongo" ]; then
+  docker compose --profile mongo -f "$COMPOSE_FILE" up -d
+fi
 start_component mcp "$PYTHON" mcp/mcp_aggregator.py --port "$MCP_PORT"
 start_component gateway "$PYTHON" -m uvicorn gateway.main:app --host "$GATEWAY_HOST" --port "$GATEWAY_PORT"
 

@@ -44,7 +44,7 @@ load_dotenv()
 
 from .command_auth import secret_scope
 from .agent import _quiet_book
-from .agent import _db, _mongo_ok, sam_agent, get_session_history, archive_repo, session_repo, mask_input, main_models, \
+from .agent import _db, _mongo_ok, _storage, sam_agent, get_session_history, archive_repo, session_repo, mask_input, main_models, \
     sync_skills
 from .agent import agent_answer_deps, agent_create_deps, compression_watch, get_rag_context, recall_at_input, _impl_remember
 from . import recall
@@ -804,7 +804,8 @@ async def delete_session(session_id: str, x_sam_privilege: Optional[str] = Heade
             raise HTTPException(status_code=409, detail=f"в сессии {session_id} идёт сжатие: повтори через минуту")
         key = session_purge.task_key(session_id)
         if key:
-            task = await asyncio.to_thread(_db.tasks.find_one, {"id": {"$regex": "^" + re.escape(key)}}, {"status": 1})
+            from . import tasks as _tasks
+            task = await asyncio.to_thread(_tasks.find_task, _db, key)
             if key in _live_agent_keys() or (task and task.get("status") in LIVE_TASK_STATUSES):
                 raise HTTPException(status_code=409,
                                     detail=f"агент {key} ещё работает: отмени задачу и дождись, пока он свернётся")
@@ -934,12 +935,18 @@ async def switch_main_model(body: MainModelRequest):
             "llm": llm["source"] if llm else None, "model": llm["model"] if llm else None}
 
 
+def _token_usage_repo_for(db):
+    from .repos.sqlite import SqliteTokenUsageRepo
+    from .sqlite_store import SqliteStore
+    return SqliteTokenUsageRepo(db) if isinstance(db, SqliteStore) else TokenUsageRepo(db)
+
+
 @app.get("/sam/metrics/tokens/sessions/{session_id}")
 async def token_usage_by_role(session_id: str):
     """SAM-48: токены сессии по ролям (main, worker, guard, summarize)."""
     if not _mongo_ok:
-        raise HTTPException(status_code=503, detail="MongoDB unavailable")
-    return {"session_id": session_id, "by_role": TokenUsageRepo(_db).totals_by_role(session_id)}
+        raise HTTPException(status_code=503, detail="Storage unavailable")
+    return {"session_id": session_id, "by_role": _token_usage_repo_for(_db).totals_by_role(session_id)}
 
 
 BALANCE_TIMEOUT_S = 10   # ответ API баланса и каталога поставщика; дольше - строка ошибки вместо ответа
@@ -975,7 +982,7 @@ async def usage_cost(days: int = 7, group_by: str = "role"):
     from . import balance, http_json, pricing, usage_cost as _usage_cost
     if group_by not in _usage_cost.GROUPS:
         raise HTTPException(status_code=400, detail=f"group_by: {', '.join(_usage_cost.GROUPS)}")
-    rows = TokenUsageRepo(_db).rows_since(datetime.utcnow() - timedelta(days=days))
+    rows = _token_usage_repo_for(_db).rows_since(datetime.utcnow() - timedelta(days=days))
     return {"days": days, **_usage_cost.summarize(rows, pricing.load_price_book(), group_by),
             "balances": await balance.fetch_balances(_http_get_json, http_json.mcp_tool)}
 
@@ -1115,10 +1122,13 @@ def _health_probes() -> dict:
             raise ConnectionError("процесс Cortex не жив; поднимет надзор (POST /sam/stand/restart cortex) "
                                   "или restart_component cortex")
 
-    from . import features
+    from . import features, storage as _storage_mod
     catalog = features.default_catalog()
     probes = {"cortex": _cortex}
-    if catalog.is_dependency_enabled(features.DependencyKeys.MONGO):
+    store_kind = _storage_mod.resolve_store_kind()
+    if store_kind == _storage_mod.STORE_SQLITE:
+        probes["sqlite"] = _storage.health_probe
+    elif catalog.is_dependency_enabled(features.DependencyKeys.MONGO):
         probes["mongo"] = _mongo
     if catalog.is_dependency_enabled(features.DependencyKeys.QDRANT):
         probes["qdrant"] = _qdrant
@@ -1525,10 +1535,13 @@ _sweep_client = None   # своё подключение уборки, если 
 
 
 def _sweep_db():
-    """База для уборки: шлюза, а если он стартовал без Mongo - своё подключение, как только Mongo ответит."""
+    """База для уборки: SQLite шлюза или MongoDB (с переподключением при старте без Mongo)."""
     global _sweep_client
     if _mongo_ok:
         return _db
+    from . import storage as _storage_mod
+    if _storage_mod.resolve_store_kind() == _storage_mod.STORE_SQLITE:
+        return None
     from pymongo import MongoClient
     try:
         if _sweep_client is None:
@@ -1542,9 +1555,10 @@ def _sweep_db():
 
 @app.on_event("startup")
 async def _sweep_sessions() -> None:
-    """Сессии умерших агентов и старых проверок уходят сами: TTL Mongo снимает задачу и контекст агента, а не его
-    историю. Mongo нет - попытка через период."""
+    """Сессии умерших агентов и старых проверок уходят сами; в SQLite также чистятся записи с истёкшим TTL."""
     from . import session_purge
+    from .repos.sqlite import SqliteTokenUsageRepo, tasks_store as _sqlite_tasks
+    from .sqlite_store import SqliteStore
     if not env_bool("SAM_SESSION_SWEEP", True):
         return
 
@@ -1556,6 +1570,9 @@ async def _sweep_sessions() -> None:
                     ids = await asyncio.to_thread(session_purge.sweep, db, datetime.utcnow(),
                                                   timedelta(hours=DEAD_AGENT_GRACE_H),
                                                   timedelta(hours=CHECK_SESSION_TTL_H), _live_agent_keys())
+                    if isinstance(db, SqliteStore):
+                        await asyncio.to_thread(SqliteTokenUsageRepo(db).purge_expired)
+                        await asyncio.to_thread(_sqlite_tasks.purge_expired, db)
                     if ids:
                         print(f"[Sessions] убрано {len(ids)}: {', '.join(ids)}")
             except Exception as e:   # уборка не роняет шлюз: строка в лог, следующая попытка через период

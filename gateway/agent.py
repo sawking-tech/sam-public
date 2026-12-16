@@ -55,10 +55,11 @@ event_bus.set_scrubber(_scrub_secret)
 # Что уходит в LLM - в монитор событием llm_request; Mongo для этого не нужна
 _llm_monitor.set_sink(lambda ev: event_bus.emit(_llm_monitor.EVENT_TYPE, ev))
 
-# ─── MongoDB ─────────────────────────────────────────────────────────────────
-
-# SAM-40: MongoDB-доступ инкапсулирован в gateway/repos/
+# ─── Хранилище (SQLite по умолчанию, MongoDB опционально — ADR-029, #15) ────
 from .repos import SessionRepo, ArchiveRepo, SessionMetaRepo, MemoryRepo, TokenUsageRepo, DialogueNotesRepo
+from .repos.sqlite import runtime_stores as _sqlite_runtime, tasks_store as _sqlite_tasks
+from .sqlite_store import SqliteStore as _SqliteStore
+from . import storage as _storage_mod
 from .env import env_bool, env_float, env_int
 from . import phrase_class as _phrase_class
 from . import agent_budget as _agent_budget
@@ -102,54 +103,105 @@ def _fast_pause() -> str:
     return _last_pause[0]
 
 
-try:
-    _mongo = MongoClient(
-        os.getenv("MONGODB_URI", "mongodb://localhost:27017"),
-        serverSelectionTimeoutMS=2000,
-    )
-    _mongo.admin.command("ping")
-    _db = _mongo["sam"]
-    _mongo_ok = True
-    event_bus.set_db(_db)
-    # Repos — единая точка доступа к MongoDB-коллекциям из agent.py
-    session_repo = SessionRepo(_db, scrub=_scrub_secret)
-    archive_repo = ArchiveRepo(_db)
-    meta_repo = SessionMetaRepo(_db)
-    memory_repo = MemoryRepo(_db)
-    dialogue_notes_repo = DialogueNotesRepo(_db, DIALOGUE_NOTES_MAX_AGE_S)
-    # SAM-48: usage каждого вызова LLM пишется в _token_usage
-    _token_usage_repo = TokenUsageRepo(_db)
-    _token_usage_repo.ensure_indexes()
-    _token_usage.set_sink(_token_usage_repo.record)
-    # История сохраняется между рестартами. Чтобы сбросить — REST или
-    # переменная окружения RESET_HISTORY_ON_START=true.
-    if env_bool("RESET_HISTORY_ON_START", False):
-        session_repo.clear_all()
-        meta_repo.clear_all()
-        print("[MongoDB] Connected — session history cleared (RESET_HISTORY_ON_START)")
-    else:
-        print("[MongoDB] Connected — session history preserved")
-except Exception as e:
-    _db = None
-    _mongo_ok = False
-    session_repo = SessionRepo(None, scrub=_scrub_secret)
-    archive_repo = ArchiveRepo(None)
-    meta_repo = SessionMetaRepo(None)
-    memory_repo = MemoryRepo(None)
-    dialogue_notes_repo = DialogueNotesRepo(None, DIALOGUE_NOTES_MAX_AGE_S)
-    print(f"[MongoDB] Unavailable ({e}) — running without history")
-
-# Душа SAM - её характер в хранилище (gateway/soul_service.py): засев из заготовки, характер в промптах - из снимка;
-# без Mongo - снимок процесса по умолчанию (gateway/prompts/soul.py). Инструкции - SAM.md (gateway/prompts/instructions.py)
 from .prompts import soul as _soul  # noqa: E402
-from .repos.soul_repo import SoulRepo as _SoulRepo  # noqa: E402
 from .soul_service import LazyDb as _SoulLazyDb, SoulService as _SoulService, history_limit as _soul_history_limit, \
     mongo_connect as _soul_mongo_connect  # noqa: E402
 
-# Шлюз без Mongo на старте подключит душу позже, когда Mongo поднимется (LazyDb)
-soul_service = _SoulService(_SoulRepo(_db, _soul_history_limit(),
-                                      connect=None if _mongo_ok else _SoulLazyDb(_soul_mongo_connect, _soul.retry_s())))
-_soul.configure(soul_service.load, copy=_soul.SoulCopy(_soul.copy_path()))   # копия - для старта без Mongo
+_store_kind = _storage_mod.resolve_store_kind()
+if _store_kind == _storage_mod.STORE_SQLITE:
+    try:
+        _storage = _storage_mod.create_sqlite_bundle(
+            scrub=_scrub_secret,
+            dialogue_notes_max_age_s=DIALOGUE_NOTES_MAX_AGE_S,
+            soul_history_limit=_soul_history_limit(),
+        )
+        _db = _storage.sqlite_store
+        _mongo_ok = _storage.ready
+        event_bus.set_db(_db)
+        session_repo = _storage.session_repo
+        archive_repo = _storage.archive_repo
+        meta_repo = _storage.meta_repo
+        memory_repo = _storage.memory_repo
+        dialogue_notes_repo = _storage.dialogue_notes_repo
+        _token_usage_repo = _storage.token_usage_repo
+        _task_runs_repo = _storage.task_runs_repo
+        _token_usage.set_sink(_token_usage_repo.record)
+        if env_bool("RESET_HISTORY_ON_START", False):
+            session_repo.clear_all()
+            meta_repo.clear_all()
+            print(f"[SQLite] Connected ({_db.path}) — session history cleared (RESET_HISTORY_ON_START)")
+        else:
+            print(f"[SQLite] Connected ({_db.path}) — session history preserved")
+    except Exception as e:
+        _storage = _storage_mod.create_mongo_bundle(
+            None,
+            scrub=_scrub_secret,
+            dialogue_notes_max_age_s=DIALOGUE_NOTES_MAX_AGE_S,
+            soul_history_limit=_soul_history_limit(),
+        )
+        _db = None
+        _mongo_ok = False
+        session_repo = _storage.session_repo
+        archive_repo = _storage.archive_repo
+        meta_repo = _storage.meta_repo
+        memory_repo = _storage.memory_repo
+        dialogue_notes_repo = _storage.dialogue_notes_repo
+        _token_usage_repo = _storage.token_usage_repo
+        _task_runs_repo = _storage.task_runs_repo
+        print(f"[SQLite] Unavailable ({e}) — running without history")
+else:
+    try:
+        _mongo = MongoClient(
+            os.getenv("MONGODB_URI", "mongodb://localhost:27017"),
+            serverSelectionTimeoutMS=2000,
+        )
+        _mongo.admin.command("ping")
+        _db = _mongo["sam"]
+        _storage = _storage_mod.create_mongo_bundle(
+            _db,
+            scrub=_scrub_secret,
+            dialogue_notes_max_age_s=DIALOGUE_NOTES_MAX_AGE_S,
+            soul_history_limit=_soul_history_limit(),
+        )
+        _mongo_ok = True
+        event_bus.set_db(_db)
+        session_repo = _storage.session_repo
+        archive_repo = _storage.archive_repo
+        meta_repo = _storage.meta_repo
+        memory_repo = _storage.memory_repo
+        dialogue_notes_repo = _storage.dialogue_notes_repo
+        _token_usage_repo = _storage.token_usage_repo
+        _task_runs_repo = _storage.task_runs_repo
+        _token_usage.set_sink(_token_usage_repo.record)
+        if env_bool("RESET_HISTORY_ON_START", False):
+            session_repo.clear_all()
+            meta_repo.clear_all()
+            print("[MongoDB] Connected — session history cleared (RESET_HISTORY_ON_START)")
+        else:
+            print("[MongoDB] Connected — session history preserved")
+    except Exception as e:
+        _db = None
+        _mongo_ok = False
+        _storage = _storage_mod.create_mongo_bundle(
+            None,
+            scrub=_scrub_secret,
+            dialogue_notes_max_age_s=DIALOGUE_NOTES_MAX_AGE_S,
+            soul_history_limit=_soul_history_limit(),
+            soul_connect=_SoulLazyDb(_soul_mongo_connect, _soul.retry_s()),
+        )
+        session_repo = _storage.session_repo
+        archive_repo = _storage.archive_repo
+        meta_repo = _storage.meta_repo
+        memory_repo = _storage.memory_repo
+        dialogue_notes_repo = _storage.dialogue_notes_repo
+        _token_usage_repo = _storage.token_usage_repo
+        _task_runs_repo = _storage.task_runs_repo
+        print(f"[MongoDB] Unavailable ({e}) — running without history")
+
+# Душа SAM - её характер в хранилище (gateway/soul_service.py): засев из заготовки, характер в промптах - из снимка;
+# без БД - снимок процесса по умолчанию (gateway/prompts/soul.py). Инструкции - SAM.md (gateway/prompts/instructions.py)
+soul_service = _SoulService(_storage.soul_repo)
+_soul.configure(soul_service.load, copy=_soul.SoulCopy(_soul.copy_path()))   # копия - для старта без БД
 _soul.store().refresh()   # первый снимок - на старте, не в ходе
 
 
@@ -423,11 +475,12 @@ async def _extract_llm(prompt: str) -> str:
 
 
 def build_dream():
-    """Ночная консолидация (SAM-22): нужны Mongo и хранилище памяти; иначе None."""
+    """Ночная консолидация (SAM-22): нужны хранилище и память; иначе None."""
     from . import dream as _dream
     if _db is None or rag_store is None:
         return None
-    return _dream.Dream(_dream.default_steps(rag_store), _dream.MongoLock(_db), _idle_gate.gate, event_bus.emit)
+    lock = _sqlite_runtime.SqliteDreamLock(_db) if isinstance(_db, _SqliteStore) else _dream.MongoLock(_db)
+    return _dream.Dream(_dream.default_steps(rag_store), lock, _idle_gate.gate, event_bus.emit)
 
 
 def _memory_autowriter():
@@ -2432,11 +2485,23 @@ def _commit_exists(commit: str) -> bool:
     return done.returncode == 0
 
 
+def _active_task_runs_repo():
+    if isinstance(_db, _SqliteStore):
+        return _storage.task_runs_repo
+    from .repos.task_runs_repo import TaskRunsRepo
+    return TaskRunsRepo(_db)
+
+
+def _active_token_usage_repo():
+    if isinstance(_db, _SqliteStore):
+        return _storage.token_usage_repo
+    return TokenUsageRepo(_db)
+
+
 def _last_run_failed(task_id: str, model: str) -> bool:
     """Последний запуск задачи - на этой модели и провальный (контракт итога уже записал провал)."""
     from .model_learning import STATUS_DONE
-    from .repos.task_runs_repo import COLLECTION
-    last = _db[COLLECTION].find_one({"task_id": task_id}, sort=[("finished_at", -1)]) if _mongo_ok else None
+    last = _active_task_runs_repo().last_for_task(task_id) if _mongo_ok else None
     return bool(last and last.get("model") == model and last.get("status") != STATUS_DONE)
 
 
@@ -2444,18 +2509,18 @@ def _save_spent_steps(short_id: str) -> None:
     """Сколько шагов задача потратила на деле - в запись задачи до закрытия счёта: статистика сравнит с прикидкой."""
     spent = _budgets.spent(short_id)
     if _mongo_ok and spent is not None:
-        _db.tasks.update_one({"id": {"$regex": f"^{short_id}"}}, {"$set": {"steps_spent": spent}})
+        if isinstance(_db, _SqliteStore):
+            _sqlite_tasks.update_fields(_db, short_id, {"steps_spent": spent})
+        else:
+            _db.tasks.update_one({"id": {"$regex": f"^{short_id}"}}, {"$set": {"steps_spent": spent}})
 
 
 def _mark_redo(task_id: str) -> None:
     """Последний принятый запуск задачи - переделка: человек вернул итог с новым словом (SAM-258)."""
     from .model_learning import REDO, STATUS_DONE
-    from .repos.task_runs_repo import COLLECTION
     if not _mongo_ok:
         return
-    last = _db[COLLECTION].find_one({"task_id": task_id, "status": STATUS_DONE}, sort=[("finished_at", -1)])
-    if last:
-        _db[COLLECTION].update_one({"_id": last["_id"]}, {"$set": {"status": REDO}})
+    _active_task_runs_repo().mark_last_done_as(task_id, STATUS_DONE, REDO)
 
 
 def _record_task_run(task_id: str, outcome: str, llm_config: dict, seconds: float) -> None:
@@ -2463,7 +2528,6 @@ def _record_task_run(task_id: str, outcome: str, llm_config: dict, seconds: floa
     Цена - сумма вызовов сессии задачи по книге цен, в долларах; из этих записей учится выбор модели."""
     from datetime import datetime as _dt
     from . import pricing
-    from .repos.task_runs_repo import TaskRunsRepo
     from .usage_cost import row_cost
     if not _mongo_ok:
         return
@@ -2471,14 +2535,14 @@ def _record_task_run(task_id: str, outcome: str, llm_config: dict, seconds: floa
     session = f"task:{task_id[:8]}"
     book = pricing.load_price_book()
     cost_usd = 0.0
-    for row in _db["_token_usage"].find({"session_id": session}):
+    for row in _active_token_usage_repo().rows_for_session(session):
         priced = row_cost(row, book)
         rate = book.fx_per_usd.get(priced[1]) if priced else None
         cost_usd += priced[0] / rate if priced and rate else 0.0
-    from .repos.task_runs_repo import COLLECTION
-    earlier = sum(r.get("cost_usd") or 0.0 for r in _db[COLLECTION].find({"task_id": task_id}, {"cost_usd": 1}))
+    runs_repo = _active_task_runs_repo()
+    earlier = runs_repo.sum_cost_for_task(task_id)
     cost_usd = max(cost_usd - earlier, 0.0)   # сессия задачи одна на все запуски: цена этого - сверх прошлых
-    TaskRunsRepo(_db).record({
+    runs_repo.record({
         "task_id": task_id, "source": llm_config.get("source", ""), "model": llm_config.get("model", ""),
         "kind": task.get("kind", ""), "env": task.get("env", ""), "steps": task.get("pool_steps"),
         "steps_spent": task.get("steps_spent") or _budgets.spent(task_id[:8]),
@@ -3567,14 +3631,15 @@ def _workflow_gates() -> dict:
 
 
 def build_workflows():
-    """Планировщик workflow по файлам SAM_WORKFLOWS_DIR; без Mongo - None: аренды «один на стенд» нет."""
+    """Планировщик workflow по файлам SAM_WORKFLOWS_DIR; без хранилища - None."""
     from . import workflows as _wf
     if _db is None:
         return None
     folder, off, found = _load_workflows()
     print(f"[Workflow] {folder}: {', '.join(w.name for w in found) or 'нет workflow'}"
           f"{'; выключены: ' + ', '.join(sorted(off)) if off else ''}")
-    scheduler = _wf.Scheduler(found, _wf.MongoStore(_db), _workflow_gates(), _workflow_step, event_bus.emit,
+    wf_store = _sqlite_runtime.SqliteWorkflowStore(_db) if isinstance(_db, _SqliteStore) else _wf.MongoStore(_db)
+    scheduler = _wf.Scheduler(found, wf_store, _workflow_gates(), _workflow_step, event_bus.emit,
                               jitter_s=_wf.JITTER_S, gate_concurrency=_wf.GATE_CONCURRENCY)
     event_bus.add_listener(scheduler.on_event)   # on.event: workflow по событию шины
     return scheduler

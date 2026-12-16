@@ -207,6 +207,7 @@ def test_sweep_finds_mongo_that_came_up_after_the_gateway(monkeypatch):
 
         def __getitem__(self, name):
             return f"db:{name}"
+    monkeypatch.setenv("SAM_STORE", "mongo")
     monkeypatch.setattr(main, "_mongo_ok", False)
     monkeypatch.setattr(main, "_sweep_client", None)
     monkeypatch.setattr(pymongo, "MongoClient", _Client)

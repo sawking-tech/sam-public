@@ -37,20 +37,27 @@ def test_default_qdrant_factory_starts_local_file_client(tmp_path, monkeypatch):
         client.close()
 
 
-@pytest.mark.parametrize("overrides, expected_keys", [
-    ({}, {"mongo", "qdrant", "mcp", "cortex"}),
-    ({"dep:qdrant": False}, {"mongo", "mcp", "cortex"}),
-    ({"dep:mongo": False, "dep:qdrant": False, "dep:mcp": False}, {"cortex"}),
+@pytest.mark.parametrize("store_env, overrides, expected_keys", [
+    ("", {}, {"sqlite", "qdrant", "mcp", "cortex"}),
+    ("sqlite", {"dep:qdrant": False}, {"sqlite", "mcp", "cortex"}),
+    ("sqlite", {"dep:qdrant": False, "dep:mcp": False}, {"sqlite", "cortex"}),
+    ("mongo", {}, {"mongo", "qdrant", "mcp", "cortex"}),
+    ("mongo", {"dep:mongo": False, "dep:qdrant": False, "dep:mcp": False}, {"cortex"}),
 ])
-def test_health_probes_skip_disabled_dependencies(overrides, expected_keys):
+def test_health_probes_skip_disabled_dependencies(monkeypatch, store_env, overrides, expected_keys):
+    if store_env:
+        monkeypatch.setenv("SAM_STORE", store_env)
+    else:
+        monkeypatch.delenv("SAM_STORE", raising=False)
     with override_map(overrides):
         probes = main._health_probes()
     assert set(probes.keys()) == expected_keys
 
 
-def test_docker_compose_marks_qdrant_and_n8n_as_optional_profiles():
+def test_docker_compose_marks_mongo_qdrant_and_n8n_as_optional_profiles():
     compose_path = REPO_ROOT / "docker" / "docker-compose.dev.yml"
     data = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
     services = data["services"]
+    assert "mongo" in services["mongodb"].get("profiles", [])
     assert "qdrant" in services["qdrant"].get("profiles", [])
     assert "n8n" in services["n8n"].get("profiles", [])

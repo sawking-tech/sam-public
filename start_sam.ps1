@@ -1,4 +1,4 @@
-# SAM Quick Start
+﻿# SAM Quick Start
 # Запуск всего:  .\start_sam.ps1
 # Остановка:     .\start_sam.ps1 -Stop
 # Только голос:  .\start_sam.ps1 -Voice   (голосовой слой: слух и озвучка)
@@ -353,40 +353,48 @@ if (Test-SAMRunning) {
 
 # ─── Check deps ───────────────────────────────────────────────────────────────
 
-Assert-Command "docker"
+$STORE_KIND = if ($env:SAM_STORE) { $env:SAM_STORE.Trim().ToLower() } else { "sqlite" }
+$HAS_DOCKER = [bool](Get-Command docker -ErrorAction SilentlyContinue)
+if ($STORE_KIND -eq "mongo") { Assert-Command "docker" }
 Assert-Command "python"
 $PYTHON = (Get-Command python -ErrorAction Stop).Source
 
 # ─── Start ────────────────────────────────────────────────────────────────────
 
-Write-Host "[SAM] Starting all components..." -ForegroundColor Cyan
+Write-Host "[SAM] Starting all components (store=$STORE_KIND)..." -ForegroundColor Cyan
 Remove-Item $STOPFLAG -ErrorAction SilentlyContinue
 $pids = @()
 
-# 1. MongoDB + Qdrant + n8n
-Write-Host "[1/6] MongoDB + Qdrant + n8n..." -ForegroundColor Yellow
-docker compose -f $COMPOSE_DEV up -d --remove-orphans
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "[SAM] docker-compose.dev failed. Aborting." -ForegroundColor Red
-    exit 1
+# 1. Инфраструктура (MongoDB только при SAM_STORE=mongo; образы песочницы если доступен Docker)
+if ($STORE_KIND -eq "mongo") {
+    Write-Host "[1/6] MongoDB (SAM_STORE=mongo)..." -ForegroundColor Yellow
+    docker compose --profile mongo -f $COMPOSE_DEV up -d --remove-orphans
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[SAM] docker-compose.dev failed. Aborting." -ForegroundColor Red
+        exit 1
+    }
+    if (-not (Wait-MongoDB 30)) {
+        Write-Host "[SAM] MongoDB not ready. Aborting." -ForegroundColor Red
+        exit 1
+    }
+} else {
+    Write-Host "[1/6] Локальное хранилище SQLite + файловый Qdrant (без Docker)..." -ForegroundColor Yellow
 }
-if (-not (Wait-MongoDB 30)) {
-    Write-Host "[SAM] MongoDB not ready. Aborting." -ForegroundColor Red
-    exit 1
-}
-# Образ песочницы (SAM-83): нет - собрать; не собрался - стенд работает, sandbox_run ответит строкой о сборке
-docker image inspect $SANDBOX_IMAGE *> $null
-if ($LASTEXITCODE -ne 0 -and $SANDBOX_IMAGE -eq $SANDBOX_OWN_IMAGE) {
-    Write-Host "[SAM] Sandbox image $SANDBOX_IMAGE missing, building..." -ForegroundColor Yellow
-    docker build -f $SANDBOX_DOCKERFILE -t $SANDBOX_IMAGE "$ROOT\docker"
-    if ($LASTEXITCODE -ne 0) { Write-Host "[SAM] Sandbox image build failed: sandbox_run unavailable" -ForegroundColor Red }
-}
-# Без стража песочница работает, но network=internet ответит отказом со строкой о сборке
-docker image inspect $NETGUARD_IMAGE *> $null
-if ($LASTEXITCODE -ne 0 -and $NETGUARD_IMAGE -eq $NETGUARD_OWN_IMAGE) {
-    Write-Host "[SAM] Sandbox network guard $NETGUARD_IMAGE missing, building..." -ForegroundColor Yellow
-    docker build -f $NETGUARD_DOCKERFILE -t $NETGUARD_IMAGE "$ROOT\docker"
-    if ($LASTEXITCODE -ne 0) { Write-Host "[SAM] Network guard build failed: sandbox network unavailable" -ForegroundColor Red }
+if ($HAS_DOCKER) {
+    # Образ песочницы (SAM-83): нет - собрать; не собрался - стенд работает, sandbox_run ответит строкой о сборке
+    docker image inspect $SANDBOX_IMAGE *> $null
+    if ($LASTEXITCODE -ne 0 -and $SANDBOX_IMAGE -eq $SANDBOX_OWN_IMAGE) {
+        Write-Host "[SAM] Sandbox image $SANDBOX_IMAGE missing, building..." -ForegroundColor Yellow
+        docker build -f $SANDBOX_DOCKERFILE -t $SANDBOX_IMAGE "$ROOT\docker"
+        if ($LASTEXITCODE -ne 0) { Write-Host "[SAM] Sandbox image build failed: sandbox_run unavailable" -ForegroundColor Red }
+    }
+    # Без стража песочница работает, но network=internet ответит отказом со строкой о сборке
+    docker image inspect $NETGUARD_IMAGE *> $null
+    if ($LASTEXITCODE -ne 0 -and $NETGUARD_IMAGE -eq $NETGUARD_OWN_IMAGE) {
+        Write-Host "[SAM] Sandbox network guard $NETGUARD_IMAGE missing, building..." -ForegroundColor Yellow
+        docker build -f $NETGUARD_DOCKERFILE -t $NETGUARD_IMAGE "$ROOT\docker"
+        if ($LASTEXITCODE -ne 0) { Write-Host "[SAM] Network guard build failed: sandbox network unavailable" -ForegroundColor Red }
+    }
 }
 
 # 2. Синтез речи: Silero всегда, CosyVoice по -Cosy (без venv лаборатории - голос идёт через Silero)
