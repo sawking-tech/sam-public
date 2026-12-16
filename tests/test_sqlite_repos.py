@@ -6,12 +6,18 @@ from datetime import datetime, timedelta, timezone
 import mongomock
 import pytest
 
+from gateway.repos.archive_repo import ArchiveRepo
 from gateway.repos.dialogue_notes_repo import DialogueNotesRepo
+from gateway.repos.memory_repo import MemoryRepo
 from gateway.repos.meta_repo import SessionMetaRepo
+from gateway.repos.session_repo import SessionRepo
 from gateway.repos.soul_repo import SoulRepo
 from gateway.repos.sqlite import (
+    SqliteArchiveRepo,
     SqliteDialogueNotesRepo,
+    SqliteMemoryRepo,
     SqliteSessionMetaRepo,
+    SqliteSessionRepo,
     SqliteSoulRepo,
     SqliteTaskRunsRepo,
     SqliteTokenUsageRepo,
@@ -156,3 +162,76 @@ def test_soul_repo_contract_and_optimistic_locking(backend):
     assert [h["version"] for h in hist] == [4, 3, 2]
     assert repo.delete(["TONE", "MISSING"]) == ["TONE"]
     assert repo.names() == {"IDENTITY"}
+
+
+def test_archive_repo_contract_and_sqlite_fts5(backend):
+    kind, handle = backend
+    repo = ArchiveRepo(handle) if kind == "mongo" else SqliteArchiveRepo(handle)
+    repo.ensure_indexes()
+    t0 = datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc)
+    msgs = [
+        {"_id": "m1", "role": "user", "content": "Мурка любит рыбу по утрам", "timestamp": t0, "msg_id": "u1"},
+        {"_id": "m2", "role": "assistant", "content": "Запомнила про кота", "timestamp": t0 + timedelta(seconds=5)},
+    ]
+    assert repo.archive_messages("home", msgs, "compressed") == 2
+    assert repo.archive_messages("home", msgs, "compressed") == 0
+    assert repo.last_compressed_at("home") is not None
+    summary = repo.sessions_summary()
+    assert len(summary) == 1 and summary[0]["id"] == "home" and summary[0]["count"] == 2
+    by_sess = repo.search(session_id="home", limit=10)
+    assert len(by_sess) == 2
+    if kind == "sqlite":
+        hits = repo.search(query="рыбу", session_id="home", limit=10)
+        assert len(hits) == 1 and "рыбу" in hits[0]["content"]
+
+
+def test_memory_repo_contract(backend):
+    kind, handle = backend
+    repo = MemoryRepo(handle) if kind == "mongo" else SqliteMemoryRepo(handle)
+    mid = repo.insert("Володя предпочитает кофе без сахара", tags=["coffee", "family"],
+                      summary="Кофе без сахара", questions=["Какой кофе пьёт Володя?"])
+    assert mid is not None
+    doc = repo.get_by_id(mid)
+    assert doc is not None and doc["summary"] == "Кофе без сахара"
+
+    assert repo.add_questions(mid, ["Какой кофе пьёт Володя?", "Пьёт ли сахар?"]) is True
+    assert len(repo.get_by_id(mid)["questions"]) == 2
+    assert repo.add_related(mid, "other-id") is True
+    assert repo.add_related(mid, "other-id") is False
+
+    assert repo.archive(mid) is True
+    assert repo.find_active({"tags": "coffee"}) == []
+    assert repo.unarchive(mid) is True
+    assert len(repo.find_active({"tags": "coffee"})) == 1
+
+    assert repo.update_by_id(mid, {"protected": True}) is True
+    assert repo.delete_by_id(mid, force=False) is False
+    assert repo.delete_by_id(mid, force=True) is True
+    assert repo.get_by_id(mid) is None
+
+
+def test_session_repo_contract(backend):
+    kind, handle = backend
+    repo = SessionRepo(handle) if kind == "mongo" else SqliteSessionRepo(handle)
+    repo.ensure_indexes()
+    t0 = datetime(2026, 12, 16, 14, 0, tzinfo=timezone.utc)
+    repo.insert({"session_id": "s1", "role": "user", "content": "привет", "timestamp": t0, "msg_id": "u1"})
+    repo.insert({"session_id": "s1", "role": "assistant", "content": "привет!", "timestamp": t0 + timedelta(seconds=1), "msg_id": "a1"})
+    repo.insert({"session_id": "s1", "role": "user", "content": "второй", "timestamp": t0 + timedelta(seconds=2), "msg_id": "u2"})
+    repo.insert({"session_id": "s1", "role": "assistant", "content": "ответ2", "timestamp": t0 + timedelta(seconds=3), "msg_id": "a2"})
+
+    recent = repo.get_recent("s1", limit=10)
+    assert [m["msg_id"] for m in recent] == ["u1", "a1", "u2", "a2"]
+    assert repo.ignore_reply("s1", "ответ2", "поправка") == ["a2"]
+    assert [m["msg_id"] for m in repo.get_recent("s1", limit=10)] == ["u1", "a1", "u2"]
+
+    sid = repo.insert_summary({
+        "session_id": "s1", "role": "summary", "content": "сводка", "is_summary": True,
+        "timestamp": t0 + timedelta(seconds=4),
+    })
+    assert len(repo.active_summaries("s1")) == 1
+    repo.extend_summary(sid, "14:10", "14:00-14:10")
+    assert repo.active_summaries("s1")[0]["time_range"] == "14:00-14:10"
+    assert repo.clear_summaries("s1") == 1
+    assert repo.delete_last_exchange("s1") == 1
+    assert repo.distinct_session_ids() == ["s1"]
