@@ -89,7 +89,7 @@ jobs:
 
       - name: Тесты
         if: needs.scope.outputs.code == 'true'
-        run: python -m pytest -q -m "not integration and not quality and not hardware"
+        run: python -m pytest -n auto -q -m "not integration and not quality and not hardware"
 
       # Модули монитора: node --test внутри pytest, но отдельным шагом видно, что node был доступен.
       - name: Проверить, что node-тесты действительно шли
