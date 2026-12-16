@@ -52,6 +52,7 @@ $GATEWAY_PORT   = 8000
 $MCP_PORT       = 3000
 $SAM_PORTS      = @($GATEWAY_PORT, $MCP_PORT)    # порты стенда: держит их только SAM, чужой процесс не гасится
 $STAND_WATCH_HEALTH = "stand_watch.health"   # gateway/stand_watch_keeper.py HEALTH_NAME, папка шины
+$CORTEX_SUP_HEALTH  = "cortex_supervisor.health"   # cortex/supervisor/runner.py CORTEX_SUPERVISOR_HEALTH (#45)
 $DUP_CHECK_S    = 5                     # вкладка wt поднимает python за 1-2 с (10 окт, CreationDate); проверка дублей после
 $LOG_DIR        = "$ROOT\logs"
 
@@ -88,8 +89,10 @@ function Stop-SAM {
     $script:OwnPortHolders = @($before | ForEach-Object { $_.Own })
     # Вкладки и процессы компонентов по командной строке, мост и надзор тоже; сессию Claude Code и тикер не трогаем
     Stop-SamComponents $STOPFLAG | Out-Null
-    # Файл живости убитого надзора свеж ещё 10 с: рестарт в это окно счёл бы надзор живым и не поднял его
-    Remove-Item (Join-Path (Split-Path -Parent (Get-LeadConfig $ROOT).Alive) $STAND_WATCH_HEALTH) -ErrorAction SilentlyContinue
+    # Файлы живости убитых надзоров свежи ещё 10 с: рестарт в это окно счёл бы их живыми и не поднял
+    $busDir = Split-Path -Parent (Get-LeadConfig $ROOT).Alive
+    Remove-Item (Join-Path $busDir $STAND_WATCH_HEALTH) -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $busDir $CORTEX_SUP_HEALTH)  -ErrorAction SilentlyContinue
     if (Test-Path $PIDFILE) {
         Get-Content $PIDFILE | ForEach-Object {
             $pid_ = [int]$_
@@ -443,6 +446,10 @@ Start-Bridge $ROOT $PYTHON
 Push-Location $ROOT
 & $PYTHON -m gateway.stand_watch_keeper
 Pop-Location
+# Автономный надзор Cortex (ADR-030, #45): скрытый процесс, лог logs/cortexsup.log, гасится по -Stop
+Queue-Component "SAM: CortexSup" "$PYTHON -m cortex.supervisor"
+$pids += Launch-WT "SAM: CortexSup"
+$pids | Set-Content $PIDFILE
 if (-not $NoLead) { Start-LeadSession $ROOT }
 
 Write-Host ""

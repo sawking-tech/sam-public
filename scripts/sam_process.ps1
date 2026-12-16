@@ -1,4 +1,4 @@
-# Чей процесс записан в .sam_pids (SAM-64). PID из файла мог достаться чужому процессу:
+﻿# Чей процесс записан в .sam_pids (SAM-64). PID из файла мог достаться чужому процессу:
 # 9 окт PID 2212 из файла от 21 мая принадлежал svchost, и -Stop сделал бы ему taskkill /F /T.
 # SAM запускает wt -> WindowsTerminal -> powershell -> python; остальное не трогаем.
 
@@ -62,8 +62,9 @@ $SAM_COMPONENTS = @(
     [pscustomobject]@{ Key = 'Silero';  Title = 'SAM: Silero';  Pattern = 'voice\.layer\.tts_silero_server' }
     [pscustomobject]@{ Key = 'Cosy';    Title = 'SAM: Cosy';    Pattern = 'voice\.layer\.tts_cosy_server' }
     [pscustomobject]@{ Key = 'Embedder'; Title = 'SAM: Embedder'; Pattern = 'gateway\.embedder_service' }   # SAM-172
-    [pscustomobject]@{ Key = 'Bridge';  Title = $null;          Pattern = 'voice\.layer\.bridge' }       # без вкладки, sam_lead.ps1
-    [pscustomobject]@{ Key = 'Watch';   Title = $null;          Pattern = 'stand_watch\.py' }           # без вкладки, gateway/stand_watch_keeper.py
+    [pscustomobject]@{ Key = 'Bridge';    Title = $null;             Pattern = 'voice\.layer\.bridge' }       # без вкладки, sam_lead.ps1
+    [pscustomobject]@{ Key = 'Watch';     Title = $null;             Pattern = 'stand_watch\.py' }            # без вкладки, gateway/stand_watch_keeper.py
+    [pscustomobject]@{ Key = 'CortexSup'; Title = 'SAM: CortexSup';  Pattern = 'cortex\.supervisor\b' }       # автономный надзор Cortex (ADR-030, #45)
 )
 $SAM_PYTHON_EXE = @('python.exe', 'pythonw.exe')
 $SAM_SHELL_EXE  = @('powershell.exe', 'pwsh.exe')
