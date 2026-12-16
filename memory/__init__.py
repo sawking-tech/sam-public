@@ -1,8 +1,13 @@
-"""Модуль сборки контекста и управления памятью SAM (#47, ADR-031).
+"""Модуль памяти и сборки контекста SAM (#47, #49, #56, ADR-031).
 
-Чистый слой без зависимостей от `gateway/` и органов (`voice/`, `radar/`, `mcp/`):
-зависит только от `common/` и `cortex/core/`.
+Четыре опоры + система ассоциаций, 0 зависимостей на `gateway/` и органы (`voice/`, `radar/`, `mcp/`):
+- `ContextJournal` (`memory/context_journal.py`) - первичный локальный опорный журнал ходов (WAL + CAS `pop_tail` + `evict_acked`);
+- `ContextThreadRepo` (`memory/repos/context_thread_repo.py`) - хранилище треда контекста (события/диалог + мысли);
+- `ContextBuilder` (`memory/context_builder.py`) - кэш-дружелюбная сборка контекста;
+- `SegmentIndex` (`memory/segments.py`) - зональная разметка (`t`/`b`/`a`) для точечного `--from ... --pin`;
+- `associations` (`memory/associations.py`) - система ассоциаций на входе.
 """
+from . import associations
 from .context_builder import (
     MODE_ISOLATED_WORKFLOW,
     MODE_MIRROR_FALLBACK,
@@ -16,6 +21,21 @@ from .context_builder import (
     ingest_to_board_or_inline,
     memory_pressure_line,
 )
+from .context_journal import (
+    DEFAULT_WINDOW_CHARS,
+    SHORT_MEMORY_FILE,
+    SHORT_MEMORY_WINDOW_CHARS,
+    ContextJournal,
+    trim_sliding_window,
+)
+from .repos import (
+    ArchiveRepo,
+    ContextThreadRepo,
+    DialogueNotesRepo,
+    MemoryRepo,
+    SessionMetaRepo,
+    SessionRepo,
+)
 from .segments import (
     ZONE_ASSOCIATIONS,
     ZONE_BOARD,
@@ -25,15 +45,26 @@ from .segments import (
 )
 
 __all__ = [
+    "ArchiveRepo",
     "ContextBlock",
     "ContextInput",
+    "ContextJournal",
+    "ContextThreadRepo",
+    "DEFAULT_WINDOW_CHARS",
+    "DialogueNotesRepo",
     "MODE_ISOLATED_WORKFLOW",
     "MODE_MIRROR_FALLBACK",
     "MODE_NORMAL",
+    "MemoryRepo",
+    "SHORT_MEMORY_FILE",
+    "SHORT_MEMORY_WINDOW_CHARS",
     "SegmentIndex",
+    "SessionMetaRepo",
+    "SessionRepo",
     "ZONE_ASSOCIATIONS",
     "ZONE_BOARD",
     "ZONE_THREAD",
+    "associations",
     "block_stats",
     "build_context_blocks",
     "build_context_messages",
@@ -41,4 +72,5 @@ __all__ = [
     "ingest_to_board_or_inline",
     "memory_pressure_line",
     "split_semantic_blocks",
+    "trim_sliding_window",
 ]

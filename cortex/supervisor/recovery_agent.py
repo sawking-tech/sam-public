@@ -60,20 +60,20 @@ def _is_dangerous_cmd(cmd: str) -> bool:
     return any(pat.lower() in low for pat in guard_patterns.DANGEROUS_PATTERNS)
 
 
-def _scrub_obj(obj: Any) -> Any:
-    if isinstance(obj, str):
-        return log_tail.scrub_log_text(obj)
-    if isinstance(obj, dict):
-        return {k: _scrub_obj(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_scrub_obj(v) for v in obj]
-    return obj
+from memory.context_journal import (
+    DEFAULT_WINDOW_CHARS,
+    SHORT_MEMORY_FILE,
+    SHORT_MEMORY_WINDOW_CHARS,
+    ContextJournal,
+    _msg_char_len,
+    _scrub_obj,
+    trim_sliding_window,
+)
+
+RecoverySessionStore = ContextJournal
 
 SESSIONS_SUBDIR = "recovery-sessions"
-SHORT_MEMORY_FILE = "cortex-short-memory.jsonl"
 INBOX_BUFFER_FILE = "cortex-inbox.jsonl"
-DEFAULT_WINDOW_CHARS = env_int("SAM_RECOVERY_WINDOW_CHARS", 240_000)
-SHORT_MEMORY_WINDOW_CHARS = env_int("SAM_CORTEX_SHORT_MEMORY_CHARS", 32_000)
 INBOX_MAX_ITEMS = env_int("SAM_CORTEX_INBOX_MAX", 16)
 DEFAULT_MAX_TURNS = env_int("SAM_RECOVERY_MAX_TURNS", 15)
 SHELL_TIMEOUT_S = env_int("SAM_RECOVERY_SHELL_TIMEOUT_S", 60)
@@ -82,180 +82,12 @@ MAX_FILE_READ_CHARS = 16_384
 RECOVERY_SYSTEM_PROMPT = (
     "Ты — единое автономное ядро Cortex системы SAM (ADR-030, ADR-031).\n"
     "У тебя есть программируемая L1-борда (управление через CLI `python -m cortex.core.working_board "
-    "put|pin|move|pack|drop|show` в run_shell), кратковременная память с метками времени и встроенные локальные "
+    "put|pin|move|pack|drop|show` в run_shell), опорный журнал ходов ContextJournal и встроенные локальные "
     "инструменты (probe_health, list_logs, read_log_tail, load_skill, read_file, run_shell).\n"
     "Если по недавним записям видно, что живая беседа и процессы шли недавно — не паникуй. "
     "При реальном сбое работай по порядку P0 (logs, bus, storage) -> P1 (stand_watch, gateway, cortex) -> P2 -> P3 "
     "(скилл `self-recovery` открывай через load_skill только при необходимости)."
 )
-
-
-def _msg_char_len(msg: dict[str, Any]) -> int:
-    total = len(str(msg.get("content") or ""))
-    if msg.get("tool_calls"):
-        total += len(json.dumps(msg["tool_calls"], ensure_ascii=False))
-    if msg.get("reasoning_content"):
-        total += len(str(msg["reasoning_content"]))
-    return total
-
-
-def trim_sliding_window(messages: list[dict[str, Any]], max_chars: int = DEFAULT_WINDOW_CHARS) -> list[dict[str, Any]]:
-    """Простое плавающее окно без компрессии: сохраняет ведущий system и последние сообщения до `max_chars`.
-
-    Не оставляет «сиротские» сообщения `role == 'tool'` в начале хвоста после обрезки.
-    """
-    if not messages:
-        return []
-    head: list[dict[str, Any]] = []
-    body = list(messages)
-    if body and body[0].get("role") == "system":
-        head = [body[0]]
-        body = body[1:]
-
-    budget = max(1024, max_chars - sum(_msg_char_len(m) for m in head))
-    kept: list[dict[str, Any]] = []
-    used = 0
-    for msg in reversed(body):
-        size = _msg_char_len(msg)
-        if kept and used + size > budget:
-            break
-        kept.append(msg)
-        used += size
-    kept.reverse()
-
-    # Не начинать окно с оторванного ответа `tool` без предшествующего `assistant(tool_calls)`.
-    while kept and kept[0].get("role") == "tool":
-        kept.pop(0)
-
-    return head + kept
-
-
-class RecoverySessionStore:
-    """Единая оперативная (flash) память Cortex (`cortex-short-memory.jsonl`) с плавающим окном и CAS-откатом.
-
-    Хранит линейный поток сообщений (`user`/`assistant`/рассуждения/`tool_calls`) с уникальным `id` и
-    меткой времени `at`, обрезаемый простым плавающим окном без компрессии. Поддерживает `peek_tail`
-    и оптимистичный CAS-откат `pop_tail(count, expected_last_id)` для безопасной нормализации потока.
-    """
-
-    _LLM_FIELDS = ("role", "content", "tool_calls", "tool_call_id", "name", "reasoning_content")
-
-    def __init__(
-        self,
-        base_dir: Path,
-        incident_id: str = "",
-        *,
-        max_chars: int = SHORT_MEMORY_WINDOW_CHARS,
-    ) -> None:
-        self.incident_id = incident_id
-        self.path = base_dir / SHORT_MEMORY_FILE
-        self.max_chars = max_chars
-
-    def _read_raw(self) -> list[dict[str, Any]]:
-        if not self.path.is_file():
-            return []
-        raw_msgs: list[dict[str, Any]] = []
-        try:
-            for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                    if isinstance(item, dict) and item.get("role"):
-                        raw_msgs.append(item)
-                except ValueError:
-                    continue
-        except OSError:
-            return []
-        return raw_msgs
-
-    def _write_raw_atomic(self, entries: list[dict[str, Any]]) -> bool:
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-            content = "".join(json.dumps(it, ensure_ascii=False) + "\n" for it in entries)
-            tmp.write_text(content, encoding="utf-8")
-            for attempt in range(bus_health.REPLACE_TRIES):
-                try:
-                    os.replace(tmp, self.path)
-                    return True
-                except PermissionError:
-                    if attempt == bus_health.REPLACE_TRIES - 1:
-                        raise
-                    time.sleep(bus_health.REPLACE_PAUSE_S)
-            return True
-        except OSError:
-            return False
-
-    def load(self) -> list[dict[str, Any]]:
-        """Загрузить flash-память для LLM (только поля протокола) и обрезать простым плавающим окном."""
-        cleaned = [
-            {k: v for k, v in item.items() if k in self._LLM_FIELDS}
-            for item in self._read_raw()
-        ]
-        return trim_sliding_window(cleaned, self.max_chars)
-
-    def peek_tail(self, count: int = 10) -> list[dict[str, Any]]:
-        """Вернуть последние `count` записей вместе с метаданными (`id`, `at`) для инспекции и CAS."""
-        if count <= 0:
-            return []
-        return self._read_raw()[-int(count):]
-
-    def append(self, messages: list[dict[str, Any]]) -> list[str]:
-        """Дописать новые сообщения в JSONL (с автогенерацией `id`, `at` и маскировкой секретов)."""
-        if not messages:
-            return []
-        ids: list[str] = []
-        now = time.time()
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fh:
-                for msg in messages:
-                    clean = _scrub_obj(dict(msg))
-                    entry_id = str(clean.get("id") or uuid.uuid4().hex[:12])
-                    clean["id"] = entry_id
-                    clean.setdefault("at", now)
-                    ids.append(entry_id)
-                    fh.write(json.dumps(clean, ensure_ascii=False) + "\n")
-                fh.flush()
-        except OSError:
-            return []
-        return ids
-
-    def pop_tail(self, count: int, expected_last_id: str) -> tuple[bool, list[dict[str, Any]]]:
-        """Оптимистичный CAS-откат последних `count` записей, только если последняя запись имеет `expected_last_id`.
-
-        При несовпадении `expected_last_id` ничего не меняет и возвращает `(False, [])`.
-        """
-        if count <= 0 or not expected_last_id:
-            return False, []
-        entries = self._read_raw()
-        if not entries or entries[-1].get("id") != expected_last_id:
-            return False, []
-        cut = min(int(count), len(entries))
-        kept = entries[:-cut]
-        removed = entries[-cut:]
-        if not self._write_raw_atomic(kept):
-            return False, []
-        return True, removed
-
-    def evict_acked(self, acked_ids: Any) -> int:
-        """Pre-turn вырезание подтверждённых `ACK(msg_id)` записей из любой глубины Thread Mirror.
-
-        Возвращает количество удалённых записей. Если совпадений нет — файл не перезаписывается.
-        """
-        targets = {str(x) for x in (acked_ids or ()) if x}
-        if not targets:
-            return 0
-        entries = self._read_raw()
-        if not entries:
-            return 0
-        kept = [e for e in entries if str(e.get("id") or "") not in targets]
-        removed = len(entries) - len(kept)
-        if removed == 0:
-            return 0
-        return removed if self._write_raw_atomic(kept) else 0
 
 
 class CortexInboxBuffer:

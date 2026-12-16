@@ -15,7 +15,7 @@ disable-model-invocation: true
 1. **Ветка от `dev`**: `git checkout dev && git pull --ff-only && git checkout -b <тип>/<тема>`.
 2. **Коммиты подписаны**: `git cat-file commit <sha> | grep -ci '^gpgsig'` даёт 1. `%G?` в CI врёт: без keyring и `allowedSignersFile` ssh-подпись читается как `N`.
 3. **Ветка на верхушке `dev`**: `git rebase dev` пересоздаёт коммиты своим ключом, подписи остаются. `git merge dev` не использовать - merge-коммит нарушит `required_linear_history`.
-4. **Пуш и PR в `dev`** ради CI: `on: pull_request` запускает обязательные проверки (`Что правит PR`, `Тесты`, `Ссылки в документации`).
+4. **Пуш и PR в `dev`** ради CI: `on: pull_request` запускает обязательные проверки (`Что правит PR`, `Тесты`, `Ссылки в документации`). При создании PR обязательно заполнять метаданные, зеркальные связанному issue: `--assignee '@me'`, `--label` (область и приоритет), `--milestone` и `Closes #<N>` в теле (в PowerShell многострочное тело передавать через `@' ... '@`).
 5. **Дождаться зелёного**: `gh pr checks <N>` или `bash scripts/wait-for-checks.sh sawking-tech/sam-public dev <ветка>`.
 6. **Первый ff, в `dev`**: `gh workflow run promote.yml -f source=<ветка> -f target=dev`. Прямой push в `dev` не пройдёт: требуются проверки и PR.
 7. **Сверить `dev`**: подпись головы на месте, `git log --oneline origin/dev..<ветка>` пуст, прогон не красный.
