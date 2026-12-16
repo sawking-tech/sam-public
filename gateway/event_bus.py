@@ -153,7 +153,12 @@ class EventBus:
             return  # не сохраняем — шум в истории, воркер пишет через report_status
         doc.update({k: data[k] for k in _MARKS if data.get(k)})
         try:
-            self._db.sessions.insert_one(doc)
+            from .sqlite_store import SqliteStore
+            if isinstance(self._db, SqliteStore):
+                from .repos.sqlite.session_repo import SqliteSessionRepo
+                SqliteSessionRepo(self._db).insert_raw(doc)
+            else:
+                self._db.sessions.insert_one(doc)
         except Exception as e:
             # Реплика не попала в историю: следующий ход её не увидит (SAM-76)
             print(f"[EventBus] history write failed: {event_type} session={session_id}: {e}")

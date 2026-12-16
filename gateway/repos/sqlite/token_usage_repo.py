@@ -60,6 +60,15 @@ class SqliteTokenUsageRepo:
         )
         return [loads_doc(r["doc"]) for r in rows]
 
+    def rows_for_session(self, session_id: str) -> list[dict]:
+        if self._store is None:
+            return []
+        rows = self._store.fetchall(
+            "SELECT doc FROM token_usage WHERE session_id = ?",
+            (session_id,),
+        )
+        return [loads_doc(r["doc"]) for r in rows]
+
     def totals_by_role(self, session_id: str) -> dict[str, dict]:
         if self._store is None:
             return {}

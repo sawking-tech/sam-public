@@ -20,6 +20,7 @@ from .repos.dialogue_notes_repo import DialogueNotesRepo
 from .repos.meta_repo import SessionMetaRepo
 from .repos.session_repo import SessionRepo
 from .session_kinds import CHECK_PREFIX, TASK_PREFIX
+from .sqlite_store import SqliteStore, iso_to_dt
 
 TRACE_COLLECTIONS = (SessionRepo.COLLECTION, ArchiveRepo.COLLECTION, DialogueNotesRepo.COLLECTION,
                      SessionMetaRepo.COLLECTION)
@@ -32,8 +33,33 @@ def task_key(session_id: str) -> str | None:
     return session_id[len(TASK_PREFIX):] if session_id.startswith(TASK_PREFIX) else None
 
 
+def _sqlite_table_exists(store: SqliteStore, table: str) -> bool:
+    row = store.fetchone(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table,),
+    )
+    return row is not None
+
+
+_SQLITE_SESSION_TABLES = (
+    (SessionRepo.COLLECTION, "sessions"),
+    (ArchiveRepo.COLLECTION, "sessions_archive"),
+    (DialogueNotesRepo.COLLECTION, "dialogue_notes"),
+    (SessionMetaRepo.COLLECTION, "sessions_meta"),
+)
+
+
 def purge(db, session_id: str) -> dict[str, int]:
     """Удалить следы сессии; сколько записей ушло из каждой коллекции (пустые не перечисляются)."""
+    if isinstance(db, SqliteStore):
+        gone: dict[str, int] = {}
+        for col_name, table in _SQLITE_SESSION_TABLES:
+            if _sqlite_table_exists(db, table):
+                gone[col_name] = db.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,)).rowcount
+        key = task_key(session_id)
+        if key and _sqlite_table_exists(db, WORKER_SESSIONS):
+            gone[WORKER_SESSIONS] = db.execute("DELETE FROM worker_sessions WHERE short_id = ?", (key,)).rowcount
+        return {k: v for k, v in gone.items() if v}
     gone = {name: db[name].delete_many({"session_id": session_id}).deleted_count for name in TRACE_COLLECTIONS}
     key = task_key(session_id)
     if key:
@@ -43,6 +69,18 @@ def purge(db, session_id: str) -> dict[str, int]:
 
 def exists(db, session_id: str) -> bool:
     """Есть ли что удалять: записи сессии или контекст агента (бывает, что остался только он)."""
+    if isinstance(db, SqliteStore):
+        for _, table in _SQLITE_SESSION_TABLES:
+            if _sqlite_table_exists(db, table) and db.fetchone(
+                f"SELECT 1 FROM {table} WHERE session_id = ? LIMIT 1", (session_id,)
+            ):
+                return True
+        key = task_key(session_id)
+        return bool(
+            key
+            and _sqlite_table_exists(db, WORKER_SESSIONS)
+            and db.fetchone("SELECT 1 FROM worker_sessions WHERE short_id = ? LIMIT 1", (key,))
+        )
     if any(db[name].find_one({"session_id": session_id}, {"_id": 1}) for name in TRACE_COLLECTIONS):
         return True
     key = task_key(session_id)
@@ -50,7 +88,15 @@ def exists(db, session_id: str) -> bool:
 
 
 def agent_alive_in_db(db, key: str) -> bool:
-    """Задача агента в любом статусе или его контекст для воскрешения ещё в Mongo."""
+    """Задача агента в любом статусе или его контекст для воскрешения ещё в БД."""
+    if isinstance(db, SqliteStore):
+        has_task = _sqlite_table_exists(db, TASKS) and db.fetchone(
+            "SELECT 1 FROM tasks WHERE id LIKE ? LIMIT 1", (f"{key}%",)
+        )
+        has_ws = _sqlite_table_exists(db, WORKER_SESSIONS) and db.fetchone(
+            "SELECT 1 FROM worker_sessions WHERE short_id = ? LIMIT 1", (key,)
+        )
+        return bool(has_task or has_ws)
     return bool(db[TASKS].find_one({"id": {"$regex": "^" + re.escape(key)}}, {"_id": 1}) or
                 db[WORKER_SESSIONS].find_one({"short_id": key}, {"_id": 1}))
 
@@ -58,6 +104,20 @@ def agent_alive_in_db(db, key: str) -> bool:
 def _last_activity(db) -> dict[str, datetime | None]:
     """Последняя запись каждой сессии по истории и архиву: сессия, сжатая целиком, живёт только в архиве."""
     out: dict[str, datetime | None] = {}
+    if isinstance(db, SqliteStore):
+        for table in ("sessions", "sessions_archive"):
+            if not _sqlite_table_exists(db, table):
+                continue
+            rows = db.fetchall(f"SELECT session_id, MAX(timestamp) AS last_ts FROM {table} GROUP BY session_id")
+            for r in rows:
+                sid = r["session_id"]
+                last = iso_to_dt(r["last_ts"])
+                if last and last.tzinfo is not None:
+                    last = last.replace(tzinfo=None)
+                if isinstance(sid, str):
+                    prev = out.get(sid)
+                    out[sid] = max(d for d in (prev, last) if d) if (prev or last) else None
+        return out
     for name in (SessionRepo.COLLECTION, ArchiveRepo.COLLECTION):
         for r in db[name].aggregate([{"$group": {"_id": "$session_id", "last": {"$max": "$timestamp"}}}]):
             sid, last = r["_id"], r.get("last")

@@ -203,8 +203,21 @@ def read_radar(client: radar_client.RadarClient | None = None) -> tuple[list[dic
 
 
 def read_partners() -> dict[str, str]:
-    """Партнёры из каталога: поле partner записи человека. Mongo нет - пусто, вопрос партнёру не задаётся."""
+    """Партнёры из каталога: поле partner записи человека. Хранилище недоступно - пусто."""
     try:
+        from . import catalog as _cat
+        from .sqlite_store import SqliteStore, default_db_path
+        from .storage import STORE_MONGO, resolve_store_kind
+        if resolve_store_kind() != STORE_MONGO:
+            store = SqliteStore(default_db_path())
+            try:
+                return {
+                    d["name"]: str(d[PARTNER_FIELD]).lower()
+                    for d in _cat.list_all(store, "person")
+                    if d.get(PARTNER_FIELD)
+                }
+            finally:
+                store.close()
         from pymongo import MongoClient
         db = MongoClient(os.getenv(MONGO_ENV) or DEFAULT_MONGO, serverSelectionTimeoutMS=int(TIMEOUT_S * 1000))[MONGO_DB]
         return {d["name"]: str(d[PARTNER_FIELD]).lower() for d in db[CATALOG].find({"type": "person", PARTNER_FIELD: {"$exists": True}})}

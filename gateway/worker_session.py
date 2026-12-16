@@ -26,6 +26,9 @@ import logging
 from datetime import datetime, timedelta
 from typing import Optional
 
+from .repos.sqlite import worker_session_store as _sqlite_ws
+from .sqlite_store import SqliteStore
+
 log = logging.getLogger("sam.worker_session")
 
 _COLLECTION = "worker_sessions"
@@ -35,6 +38,9 @@ _TTL_HOURS = 24  # auto-cleanup idle сессий старше суток
 def ensure_indexes(db) -> None:
     """Идемпотентно создать индексы и TTL."""
     if db is None:
+        return
+    if isinstance(db, SqliteStore):
+        _sqlite_ws.ensure_indexes(db)
         return
     try:
         col = db[_COLLECTION]
@@ -68,6 +74,15 @@ def save_session(db, task_id: str, *, device: str, description: str,
                  status: str = "idle") -> bool:
     if db is None or not task_id:
         return False
+    if isinstance(db, SqliteStore):
+        try:
+            return _sqlite_ws.save_session(
+                db, task_id, device=device, description=description,
+                messages=_serialize_messages(messages), parent_session=parent_session, status=status,
+            )
+        except Exception as e:
+            log.warning("save_session failed for %s: %s", task_id[:8], e)
+            return False
     try:
         col = db[_COLLECTION]
         now = datetime.utcnow()
@@ -95,6 +110,11 @@ def save_session(db, task_id: str, *, device: str, description: str,
 def load_session(db, task_id: str) -> Optional[dict]:
     if db is None or not task_id:
         return None
+    if isinstance(db, SqliteStore):
+        try:
+            return _sqlite_ws.load_session(db, task_id)
+        except Exception:
+            return None
     try:
         return db[_COLLECTION].find_one({"_id": task_id})
     except Exception:
@@ -105,6 +125,11 @@ def find_by_prefix(db, prefix: str) -> Optional[dict]:
     """Найти session по 8-символьному short_id (как get_tasks возвращает)."""
     if db is None or not prefix:
         return None
+    if isinstance(db, SqliteStore):
+        try:
+            return _sqlite_ws.find_by_prefix(db, prefix)
+        except Exception:
+            return None
     try:
         col = db[_COLLECTION]
         # точное совпадение short_id
@@ -120,6 +145,12 @@ def find_by_prefix(db, prefix: str) -> Optional[dict]:
 def mark_running(db, task_id: str) -> None:
     if db is None:
         return
+    if isinstance(db, SqliteStore):
+        try:
+            _sqlite_ws.update_status(db, task_id, "running")
+        except Exception:
+            pass
+        return
     try:
         db[_COLLECTION].update_one(
             {"_id": task_id},
@@ -132,6 +163,15 @@ def mark_running(db, task_id: str) -> None:
 def mark_idle(db, task_id: str, messages: list | None = None) -> None:
     if db is None:
         return
+    if isinstance(db, SqliteStore):
+        try:
+            _sqlite_ws.update_status(
+                db, task_id, "idle",
+                messages=_serialize_messages(messages) if messages is not None else None,
+            )
+        except Exception as e:
+            log.warning("mark_idle failed: %s", e)
+        return
     update: dict = {"status": "idle", "last_activity": datetime.utcnow()}
     if messages is not None:
         update["messages"] = _serialize_messages(messages)
@@ -143,6 +183,12 @@ def mark_idle(db, task_id: str, messages: list | None = None) -> None:
 
 def mark_dead(db, task_id: str) -> None:
     if db is None:
+        return
+    if isinstance(db, SqliteStore):
+        try:
+            _sqlite_ws.update_status(db, task_id, "dead")
+        except Exception:
+            pass
         return
     try:
         db[_COLLECTION].update_one(
@@ -158,6 +204,11 @@ def list_idle(db, parent_session: str | None = None, max_age_minutes: int = 60,
     """Idle-воркеры пригодные для send_to_task. Сортировка от свежих."""
     if db is None:
         return []
+    if isinstance(db, SqliteStore):
+        try:
+            return _sqlite_ws.list_idle(db, parent_session, max_age_minutes, limit)
+        except Exception:
+            return []
     cutoff = datetime.utcnow() - timedelta(minutes=max_age_minutes)
     query: dict = {"status": "idle", "last_activity": {"$gte": cutoff}}
     if parent_session:

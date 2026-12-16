@@ -31,3 +31,22 @@ class TaskRunsRepo:
         if self._db is None:
             return []
         return list(self.col.find({}, {"_id": 0}).sort("finished_at", -1).limit(limit))
+
+    def last_for_task(self, task_id: str) -> dict | None:
+        if self._db is None:
+            return None
+        return self.col.find_one({"task_id": task_id}, sort=[("finished_at", -1)])
+
+    def mark_last_done_as(self, task_id: str, done_status: str, new_status: str) -> bool:
+        if self._db is None:
+            return False
+        last = self.col.find_one({"task_id": task_id, "status": done_status}, sort=[("finished_at", -1)])
+        if not last:
+            return False
+        self.col.update_one({"_id": last["_id"]}, {"$set": {"status": new_status}})
+        return True
+
+    def sum_cost_for_task(self, task_id: str) -> float:
+        if self._db is None:
+            return 0.0
+        return sum(r.get("cost_usd") or 0.0 for r in self.col.find({"task_id": task_id}, {"cost_usd": 1}))

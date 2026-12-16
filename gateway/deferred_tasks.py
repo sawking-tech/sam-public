@@ -9,6 +9,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Awaitable, Callable
 
+from .repos.sqlite import deferred_tasks_store as _sqlite_deferred
+from .sqlite_store import SqliteStore
+
 COLLECTION = "_deferred_tasks"
 PENDING, STARTED, FAILED = "pending", "started", "failed"
 ACCEPTED = "Принято: задача в очереди, запустится сама, когда откроется лимит."
@@ -19,17 +22,31 @@ Launch = Callable[[dict], Awaitable[dict]]                    # параметр
 
 def enqueue(db, params: dict, now: datetime | None = None) -> str:
     """Поставить задачу в очередь как есть; возвращает id записи."""
-    doc = {"params": params, "status": PENDING, "queued_at": now or datetime.utcnow()}
+    queued_at = now or datetime.utcnow()
+    if isinstance(db, SqliteStore):
+        return _sqlite_deferred.enqueue(db, params, PENDING, queued_at)
+    doc = {"params": params, "status": PENDING, "queued_at": queued_at}
     return str(db[COLLECTION].insert_one(doc).inserted_id)
 
 
 def pending_count(db) -> int:
     """Сколько тяжёлых задач ждёт лимита: они делят бюджет с новой (доля бюджета, model_choice)."""
+    if isinstance(db, SqliteStore):
+        return _sqlite_deferred.pending_count(db, PENDING)
     return db[COLLECTION].count_documents({"status": PENDING})
 
 
 def pending(db) -> list[dict]:
+    if isinstance(db, SqliteStore):
+        return _sqlite_deferred.pending(db, PENDING)
     return list(db[COLLECTION].find({"status": PENDING}).sort("queued_at", 1))
+
+
+def _update_row(db, doc_id, fields: dict) -> None:
+    if isinstance(db, SqliteStore):
+        _sqlite_deferred.update_one(db, doc_id, fields)
+        return
+    db[COLLECTION].update_one({"_id": doc_id}, {"$set": fields})
 
 
 async def run_ready(db, gate: Gate, launch: Launch, limit: int = 1) -> list[str]:
@@ -46,12 +63,12 @@ async def run_ready(db, gate: Gate, launch: Launch, limit: int = 1) -> list[str]
         try:
             result = await launch(params)
         except Exception as e:
-            db[COLLECTION].update_one({"_id": doc["_id"]}, {"$set": {"status": FAILED, "error": f"{type(e).__name__}: {e}"[:200]}})
+            _update_row(db, doc["_id"], {"status": FAILED, "error": f"{type(e).__name__}: {e}"[:200]})
             print(f"[Deferred] ERROR задача {doc['_id']} не запущена ({type(e).__name__}): {e}")
             continue
         status = STARTED if result.get("status") == "ok" else PENDING   # занято/нет устройства: останется ждать
-        db[COLLECTION].update_one({"_id": doc["_id"]}, {"$set": {"status": status, "launched_at": datetime.utcnow(),
-                                                                "result": {k: result.get(k) for k in ("status", "task_id", "error")}}})
+        _update_row(db, doc["_id"], {"status": status, "launched_at": datetime.utcnow(),
+                                     "result": {k: result.get(k) for k in ("status", "task_id", "error")}})
         if status == STARTED:
             started.append(str(doc["_id"]))
         else:

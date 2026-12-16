@@ -59,3 +59,36 @@ class SqliteTaskRunsRepo:
             (limit,),
         )
         return [loads_doc(r["doc"]) for r in rows]
+
+    def last_for_task(self, task_id: str) -> dict | None:
+        if self._store is None:
+            return None
+        row = self._store.fetchone(
+            "SELECT doc FROM task_runs WHERE task_id = ? ORDER BY finished_at DESC, id DESC LIMIT 1",
+            (task_id,),
+        )
+        return loads_doc(row["doc"]) if row else None
+
+    def mark_last_done_as(self, task_id: str, done_status: str, new_status: str) -> bool:
+        if self._store is None:
+            return False
+        with self._store.transaction() as conn:
+            row = conn.execute(
+                "SELECT id, doc FROM task_runs WHERE task_id = ? AND status = ? ORDER BY finished_at DESC, id DESC LIMIT 1",
+                (task_id, done_status),
+            ).fetchone()
+            if not row:
+                return False
+            doc = loads_doc(row["doc"])
+            doc["status"] = new_status
+            conn.execute(
+                "UPDATE task_runs SET status = ?, doc = ? WHERE id = ?",
+                (new_status, dumps_doc(doc), row["id"]),
+            )
+            return True
+
+    def sum_cost_for_task(self, task_id: str) -> float:
+        if self._store is None:
+            return 0.0
+        rows = self._store.fetchall("SELECT doc FROM task_runs WHERE task_id = ?", (task_id,))
+        return sum((loads_doc(r["doc"]).get("cost_usd") or 0.0) for r in rows)

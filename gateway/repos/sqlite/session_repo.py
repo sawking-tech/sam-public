@@ -50,6 +50,11 @@ class SqliteSessionRepo:
         if self._store is not None:
             self._store.executescript(_SCHEMA)
 
+    def insert_raw(self, doc: dict) -> str | None:
+        if self._store is None:
+            return None
+        return self._insert_one(doc)
+
     def _insert_one(self, doc: dict) -> str:
         clean = dict(self._scrub(doc))
         doc_id = str(clean.get("_id") or _new_id())
@@ -80,19 +85,19 @@ class SqliteSessionRepo:
         if summaries is None:
             rows = self._store.fetchall(
                 "SELECT doc FROM sessions WHERE session_id = ? AND ignored = 0 "
-                "ORDER BY timestamp DESC, id DESC LIMIT ?",
+                "ORDER BY timestamp DESC, rowid DESC LIMIT ?",
                 (session_id, limit),
             )
             docs = [loads_doc(r["doc"]) for r in rows]
         else:
             r_msgs = self._store.fetchall(
                 "SELECT doc FROM sessions WHERE session_id = ? AND ignored = 0 AND is_summary = 0 "
-                "ORDER BY timestamp DESC, id DESC LIMIT ?",
+                "ORDER BY timestamp DESC, rowid DESC LIMIT ?",
                 (session_id, limit),
             )
             r_talk = self._store.fetchall(
                 "SELECT doc FROM sessions WHERE session_id = ? AND ignored = 0 AND is_summary = 1 "
-                "AND summary_channel != ? ORDER BY timestamp DESC, id DESC LIMIT ?",
+                "AND summary_channel != ? ORDER BY timestamp DESC, rowid DESC LIMIT ?",
                 (session_id, THOUGHTS_CHANNEL, summaries),
             )
             docs = [loads_doc(r["doc"]) for r in r_msgs] + [loads_doc(r["doc"]) for r in r_talk]

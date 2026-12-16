@@ -36,6 +36,11 @@ class TokenUsageRepo:
             return []
         return list(self.col.find({"timestamp": {"$gte": since}}))
 
+    def rows_for_session(self, session_id: str) -> list[dict]:
+        if self._db is None:
+            return []
+        return list(self.col.find({"session_id": session_id}))
+
     def totals_by_role(self, session_id: str) -> dict[str, dict]:
         """{роль: {calls, calls_without_usage, input_tokens, cached_input_tokens, output_tokens, total_tokens}}."""
         if self._db is None:

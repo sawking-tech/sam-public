@@ -17,6 +17,9 @@ from __future__ import annotations
 import threading
 from typing import Any
 
+from .repos.sqlite import runtime_stores as _sqlite_runtime
+from .sqlite_store import SqliteStore
+
 
 # Дефолты + рейнджи для валидации
 DEFAULTS: dict[str, Any] = {
@@ -59,12 +62,17 @@ class SelfConfig:
 
     def _load_from_mongo(self) -> None:
         try:
-            doc = self._db["_self_config"].find_one({"_id": "current"})
+            doc = (
+                _sqlite_runtime.load_self_config(self._db)
+                if isinstance(self._db, SqliteStore)
+                else self._db["_self_config"].find_one({"_id": "current"})
+            )
             if doc:
                 for k, v in doc.items():
                     if k in DEFAULTS:
                         self._values[k] = v
-                print(f"[SelfConfig] loaded from Mongo: {self._values}")
+                backend = "SQLite" if isinstance(self._db, SqliteStore) else "Mongo"
+                print(f"[SelfConfig] loaded from {backend}: {self._values}")
         except Exception as e:
             print(f"[SelfConfig] load failed: {e}")
 
@@ -72,6 +80,9 @@ class SelfConfig:
         if self._db is None:
             return
         try:
+            if isinstance(self._db, SqliteStore):
+                _sqlite_runtime.save_self_config(self._db, self._values)
+                return
             self._db["_self_config"].replace_one(
                 {"_id": "current"},
                 {"_id": "current", **self._values},

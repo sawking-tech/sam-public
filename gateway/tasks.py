@@ -11,7 +11,9 @@ Task statuses:  pending → running → done | failed
 import uuid
 from datetime import datetime, timedelta
 from typing import Optional
-from pymongo.collection import Collection
+
+from .repos.sqlite import tasks_store as _sqlite_tasks
+from .sqlite_store import SqliteStore
 
 # TTL после завершения
 TTL_DONE_H   = 24   # часов — выполненные задачи
@@ -20,7 +22,10 @@ TTL_FALSE_M  = 15   # минут — не запустились
 
 
 def ensure_indexes(db):
-    """Создать TTL-индекс на expires_at (MongoDB удалит документ автоматически)."""
+    """Создать индексы хранилища (в MongoDB — TTL на expires_at, в SQLite — таблица и индексы)."""
+    if isinstance(db, SqliteStore):
+        _sqlite_tasks.ensure_indexes(db)
+        return
     db.tasks.create_index("expires_at", expireAfterSeconds=0)
     db.tasks.create_index("status")
     db.tasks.create_index("created_at")   # список задач монитора, свежие первыми
@@ -87,11 +92,15 @@ def _normalize_stage(idx: int, s: dict) -> dict:
 # ─── CRUD ─────────────────────────────────────────────────────────────────────
 
 def save_task(db, task: dict) -> str:
+    if isinstance(db, SqliteStore):
+        return _sqlite_tasks.save_task(db, task)
     db.tasks.insert_one(task)
     return task["id"]
 
 
 def get_task(db, task_id: str) -> Optional[dict]:
+    if isinstance(db, SqliteStore):
+        return _sqlite_tasks.get_task(db, task_id)
     return db.tasks.find_one({"id": task_id}, {"_id": 0})
 
 
@@ -114,10 +123,16 @@ def update_task_status(db, task_id: str, status: str, error: str = None, result:
     elif status == "failed":
         update["expires_at"] = now + timedelta(hours=TTL_FAILED_H)
 
+    if isinstance(db, SqliteStore):
+        _sqlite_tasks.update_fields(db, task_id, update)
+        return
     db.tasks.update_one({"id": task_id}, {"$set": update})
 
 
 def update_stage(db, task_id: str, stage_idx: int, update: dict):
+    if isinstance(db, SqliteStore):
+        _sqlite_tasks.update_stage(db, task_id, stage_idx, update)
+        return
     db.tasks.update_one(
         {"id": task_id},
         {"$set": {
@@ -127,6 +142,9 @@ def update_stage(db, task_id: str, stage_idx: int, update: dict):
 
 
 def advance_stage(db, task_id: str, next_idx: int):
+    if isinstance(db, SqliteStore):
+        _sqlite_tasks.update_fields(db, task_id, {"current_stage": next_idx})
+        return
     db.tasks.update_one(
         {"id": task_id},
         {"$set": {"current_stage": next_idx}}
@@ -135,19 +153,22 @@ def advance_stage(db, task_id: str, next_idx: int):
 
 def mark_task_running(db, task_id: str):
     now = datetime.utcnow()
-    db.tasks.update_one(
-        {"id": task_id},
-        {"$set": {
-            "status": "running",
-            "started_at": now,
-            # Продлить TTL — задача реально запустилась
-            "expires_at": now + timedelta(hours=TTL_FAILED_H),
-        }}
-    )
+    fields = {
+        "status": "running",
+        "started_at": now,
+        # Продлить TTL — задача реально запустилась
+        "expires_at": now + timedelta(hours=TTL_FAILED_H),
+    }
+    if isinstance(db, SqliteStore):
+        _sqlite_tasks.update_fields(db, task_id, fields)
+        return
+    db.tasks.update_one({"id": task_id}, {"$set": fields})
 
 
 def cancel_task(db, task_id: str) -> bool:
     """Пометить задачу как отменённую. Поддерживает и полный UUID, и 8-символьный префикс."""
+    if isinstance(db, SqliteStore):
+        return _sqlite_tasks.cancel_task(db, task_id, TTL_FAILED_H)
     now = datetime.utcnow()
     result = db.tasks.update_one(
         {**_id_filter(task_id), "status": {"$in": ["pending", "running"]}},
@@ -167,11 +188,15 @@ def _id_filter(task_id: str) -> dict:
 
 def find_task(db, task_id: str) -> Optional[dict]:
     """Задача по полному id или префиксу; свежая, если префикс неоднозначен."""
+    if isinstance(db, SqliteStore):
+        return _sqlite_tasks.find_task(db, task_id)
     return db.tasks.find_one(_id_filter(task_id), {"_id": 0}, sort=[("created_at", -1)])
 
 
 def add_question(db, task_id: str, text: str) -> Optional[dict]:
     """Вопрос агента создателю - в задачу: при завершении видно, что спрашивал. Задача после записи."""
+    if isinstance(db, SqliteStore):
+        return _sqlite_tasks.add_question(db, task_id, text)
     task = find_task(db, task_id)
     if task is None:
         return None
@@ -181,6 +206,8 @@ def add_question(db, task_id: str, text: str) -> Optional[dict]:
 
 def list_tasks(db, status: str = None, device: str = None, limit: int = 10) -> list[dict]:
     """Список задач с фильтрацией по статусу и устройству."""
+    if isinstance(db, SqliteStore):
+        return _sqlite_tasks.list_tasks(db, status, device, limit)
     if status:
         q = {"status": status}
     else:
@@ -192,6 +219,8 @@ def list_tasks(db, status: str = None, device: str = None, limit: int = 10) -> l
 
 def list_finished_since(db, since: datetime, limit: int = 10) -> list[dict]:
     """Закончившиеся задачи (любой статус, кроме идущих), начатые не раньше since, свежие первыми."""
+    if isinstance(db, SqliteStore):
+        return _sqlite_tasks.list_finished_since(db, since, limit)
     q = {"status": {"$nin": ["pending", "running"]}, "created_at": {"$gte": since}}
     return list(db.tasks.find(q, {"_id": 0}).sort("created_at", -1).limit(limit))
 
@@ -207,13 +236,15 @@ def _iso(when: Optional[datetime]) -> Optional[str]:
 
 def recent_for_monitor(db, limit: int) -> list[dict]:
     """Последние `limit` задач любого статуса, свежие первыми: id - короткий, как в событиях и сессии `task:<id>`."""
-    rows = db.tasks.find({}, {"_id": 0}).sort("created_at", -1).limit(limit)
+    rows = _sqlite_tasks.recent_rows(db, limit) if isinstance(db, SqliteStore) else db.tasks.find({}, {"_id": 0}).sort("created_at", -1).limit(limit)
     return [{"task_id": t["id"][:8], **{k: t.get(k) for k in MONITOR_FIELDS},
              "created_at": _iso(t.get("created_at")), "started_at": _iso(t.get("started_at"))}
             for t in rows if t.get("id")]
 
 
 def list_pending_tasks(db, device: str = None) -> list[dict]:
+    if isinstance(db, SqliteStore):
+        return _sqlite_tasks.list_pending_tasks(db, device)
     q = {"status": {"$in": ["pending", "running"]}}
     if device:
         q["device"] = device

@@ -20,8 +20,10 @@ from .model_catalog import PARSERS, Offer, share_ratings, to_profiles
 from .model_choice import choose
 from .model_profiles import load_profiles
 from .pricing import load_price_book
+from .repos.sqlite import SqliteTaskRunsRepo, SqliteTokenUsageRepo
 from .repos.task_runs_repo import TaskRunsRepo
 from .repos.token_usage_repo import TokenUsageRepo
+from .sqlite_store import SqliteStore
 from . import task_class
 
 HttpGet = Callable[[str, dict], Awaitable[dict]]
@@ -53,9 +55,11 @@ async def _inputs(db, http_get: HttpGet):
                                            {s: aggregator_models(s) for s in AGGREGATORS}, load_profiles())
     book = load_price_book()
     book = replace(book, prices={**book.prices, **catalog_prices})   # цена каталога свежее таблицы
-    rows = TokenUsageRepo(db).rows_since(datetime.utcnow() - timedelta(days=USAGE_DAYS))
+    token_repo = SqliteTokenUsageRepo(db) if isinstance(db, SqliteStore) else TokenUsageRepo(db)
+    task_runs_repo = SqliteTaskRunsRepo(db) if isinstance(db, SqliteStore) else TaskRunsRepo(db)
+    rows = token_repo.rows_since(datetime.utcnow() - timedelta(days=USAGE_DAYS))
     calls = Counter(f"{r.get('source', '')}/{r.get('model', '')}" for r in rows)
-    runs = TaskRunsRepo(db).recent()
+    runs = task_runs_repo.recent()
     return profiles, book, model_stats.collect(rows), model_learning.learn(runs), calls, runs
 
 

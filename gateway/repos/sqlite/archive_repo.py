@@ -31,6 +31,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS sessions_archive_fts USING fts5(
 CREATE TRIGGER IF NOT EXISTS trg_archive_fts_insert AFTER INSERT ON sessions_archive BEGIN
     INSERT INTO sessions_archive_fts(rowid, content) VALUES (new.rowid, new.content);
 END;
+CREATE TRIGGER IF NOT EXISTS trg_archive_fts_delete AFTER DELETE ON sessions_archive BEGIN
+    INSERT INTO sessions_archive_fts(sessions_archive_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+END;
 """
 
 _FTS_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
