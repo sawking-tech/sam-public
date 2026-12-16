@@ -1,0 +1,153 @@
+name: Promote
+
+# Fast-forwards a target branch to a source branch after verifying every commit:
+#   - feature -> dev (buffer)
+#   - dev -> trunk (line of truth)
+#   - trunk -> main (release: checks version.json and calls release.yml)
+#
+# Started by hand (workflow_dispatch) or by the label "release" on a pull request
+# from trunk into main.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Branch to promote from
+        required: true
+        default: dev
+      target:
+        description: Branch to fast-forward (dev, trunk, main, or a throwaway branch for rehearsal)
+        required: true
+        default: trunk
+      reconcile:
+        description: Merge target into source first when they have diverged (after a hotfix on main)
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      source: { type: string, required: true }
+      target: { type: string, required: true }
+      reconcile: { type: boolean, default: false }
+  pull_request_target:
+    types: [labeled]
+    branches: [main]
+
+permissions:
+  contents: write
+  actions: read
+  pull-requests: write
+
+concurrency:
+  group: promote-${{ inputs.target || github.event.pull_request.base.ref }}
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Check and fast-forward
+    runs-on: ubuntu-24.04
+    if: >-
+      github.event_name != 'pull_request_target' ||
+      (github.event.label.name == 'release' && github.event.pull_request.head.repo.full_name == github.repository)
+    env:
+      SOURCE: ${{ inputs.source || github.event.pull_request.head.ref }}
+      TARGET: ${{ inputs.target || github.event.pull_request.base.ref }}
+      RECONCILE: ${{ inputs.reconcile || false }}
+      PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      target: ${{ steps.move.outputs.target }}
+      moved: ${{ steps.move.outputs.moved }}
+      publish: ${{ steps.move.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check promotion conditions on the head of source
+        run: |
+          set -euo pipefail
+          git check-ref-format --branch "$SOURCE" >/dev/null
+          git check-ref-format --branch "$TARGET" >/dev/null
+          [ "$SOURCE" != "$TARGET" ] || { echo "::error::the source and the target are the same branch"; exit 1; }
+          git fetch -q --tags origin "+refs/heads/$SOURCE:refs/remotes/origin/$SOURCE"
+          sha=$(git rev-parse "origin/$SOURCE")
+
+          # For a release into main, version.json must carry an unlabelled version above the last tag.
+          if [ "$TARGET" = main ]; then
+            version=$(git show "$sha:version.json" | jq -r '.version // empty')
+            [ -n "$version" ] || { echo "::error::version.json has no version on $SOURCE"; exit 1; }
+            case "$version" in
+              *-*) echo "::error::version $version still has a pre-release label; strip it before releasing"; exit 1 ;;
+            esac
+            headline=$(git show "$sha:version.json" | jq -r --arg v "$version" '.releaseNotes[$v].headline // empty')
+            count=$(git show "$sha:version.json" | jq -r --arg v "$version" '.releaseNotes[$v].highlights | length // 0')
+            [ -n "$headline" ] || { echo "::error::version.json releaseNotes[$version].headline is empty"; exit 1; }
+            [ "$count" -gt 0 ] || { echo "::error::version.json releaseNotes[$version].highlights is empty"; exit 1; }
+
+            last_tag=$(git tag -l 'v*' --sort=-v:refname | head -1)
+            if [ -n "$last_tag" ]; then
+              last_ver="${last_tag#v}"
+              [ "$version" != "$last_ver" ] || { echo "::error::version $version is already tagged ($last_tag)"; exit 1; }
+              highest=$(printf '%s\n%s\n' "$last_ver" "$version" | sort -V | tail -1)
+              [ "$highest" = "$version" ] || { echo "::error::version $version is not above last tag $last_tag"; exit 1; }
+            fi
+            echo "Release version validated: $version (last tag: ${last_tag:-none})"
+          fi
+
+          # Barrier: signature + all required checks of target on the commit chain.
+          bash "$GITHUB_WORKSPACE/scripts/wait-for-checks.sh" "$GITHUB_REPOSITORY" "$TARGET" "$SOURCE" 40
+
+      - name: Fast-forward target
+        id: move
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch -q origin "+refs/heads/$TARGET:refs/remotes/origin/$TARGET"
+          before=$(git rev-parse "origin/$TARGET")
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+          case "$TARGET" in
+            main) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            *)    echo "publish=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+          src="origin/$SOURCE"
+          if ! git merge-base --is-ancestor "origin/$TARGET" "$src"; then
+            if [ "$RECONCILE" != true ]; then
+              echo "::error::$TARGET is not an ancestor of $SOURCE, so it cannot be fast-forwarded; rebase $SOURCE onto $TARGET, or run again with reconcile"
+              git log --oneline --left-right --cherry-pick --max-count=30 "origin/$TARGET...origin/$SOURCE"
+              exit 1
+            fi
+            echo "::notice::merging $TARGET into $SOURCE first"
+            git checkout -q -B "$SOURCE" "origin/$SOURCE"
+            git merge --no-edit "origin/$TARGET"
+            git push origin "HEAD:refs/heads/$SOURCE"
+            src=$(git rev-parse HEAD)
+          fi
+
+          git checkout -q -B "$TARGET" "origin/$TARGET"
+          git merge --ff-only "$src"
+          git push origin "HEAD:refs/heads/$TARGET"
+          if [ "$(git rev-parse HEAD)" != "$before" ]; then
+            echo "moved=true" >> "$GITHUB_OUTPUT"
+            echo "$TARGET: ${before:0:7} -> $(git rev-parse --short HEAD)"
+          else
+            echo "moved=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::$TARGET already matched $SOURCE"
+          fi
+
+      - name: Comment on pull request
+        if: env.PR_NUMBER != ''
+        run: gh pr comment "$PR_NUMBER" --body "Fast-forwarded \`$TARGET\` to \`$SOURCE\`; the release follows in this run."
+
+  release:
+    name: Publish
+    needs: promote
+    if: needs.promote.outputs.publish == 'true'
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/release.yml
+    with:
+      ref: ${{ needs.promote.outputs.target }}
+      publish: true

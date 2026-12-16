@@ -1,0 +1,80 @@
+name: Release
+
+# Tags v<version> on main and creates the GitHub Release with notes from version.json.
+# Called by promote.yml after main is fast-forwarded, or run manually via workflow_dispatch.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      publish:
+        type: boolean
+        default: true
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or commit to release
+        required: true
+        default: main
+      publish:
+        description: Create tag and GitHub Release (false for dry-run rehearsal)
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    name: Publish
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PUBLISH: ${{ inputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - name: Validate version and release notes
+        id: what
+        run: |
+          set -euo pipefail
+          version=$(jq -r '.version // empty' version.json)
+          [ -n "$version" ] || { echo "::error::version.json has no version"; exit 1; }
+          case "$version" in
+            *-*) echo "::error::version $version still has a pre-release label"; exit 1 ;;
+          esac
+          bash scripts/release-notes.sh "$version" > "$RUNNER_TEMP/release-notes.md"
+          cat "$RUNNER_TEMP/release-notes.md"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Create tag and GitHub Release
+        if: env.PUBLISH == 'true'
+        env:
+          TAG: ${{ steps.what.outputs.tag }}
+          VERSION: ${{ steps.what.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git rev-parse "$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists"
+          else
+            git tag -a "$TAG" -m "Release $TAG"
+            git push origin "$TAG"
+            echo "Created and pushed tag $TAG"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG already exists"
+          else
+            gh release create "$TAG" \
+              --title "SAM $VERSION" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
