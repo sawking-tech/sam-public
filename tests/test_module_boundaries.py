@@ -8,7 +8,9 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SAM_PACKAGES = frozenset({"common", "gateway", "cortex", "voice", "radar", "mcp"})
-MIGRATED_LEAF_MODULES = frozenset({"env", "access", "privilege_key", "secret_mask", "app_tools"})
+MIGRATED_LEAF_MODULES = frozenset({"env", "access", "privilege_key", "secret_mask", "app_tools", "speech_meta"})
+# Храповик (ratchet) на срок жизни sys.modules-алиасов в gateway/: число не может расти, только уменьшаться до 0
+LEGACY_LEAF_TESTS_CEILING = 32
 
 
 def _iter_imports(pkg_dir: Path):
@@ -43,10 +45,43 @@ def test_gateway_has_no_imports_from_voice_cycle_eliminated():
 
 
 @pytest.mark.parametrize("pkg", ["cortex", "radar", "voice", "mcp"])
-def test_packages_import_leaf_utils_from_shared_not_gateway(pkg):
+def test_packages_import_leaf_utils_from_common_not_gateway(pkg):
     violations = []
     for rel, line, target in _iter_imports(REPO_ROOT / pkg):
         parts = target.split(".")
         if len(parts) >= 2 and parts[0] == "gateway" and parts[1] in MIGRATED_LEAF_MODULES:
             violations.append(f"{rel}:{line} -> {target}")
     assert violations == [], f"{pkg}/ должен импортировать leaf-утилиты из common/*: {violations}"
+
+
+def test_cortex_has_zero_imports_from_gateway():
+    violations = []
+    for rel, line, target in _iter_imports(REPO_ROOT / "cortex"):
+        if target == "gateway" or target.startswith("gateway."):
+            violations.append(f"{rel}:{line} -> {target}")
+    assert violations == [], f"cortex/ должен быть автономен от gateway/ (#27 P1): {violations}"
+
+
+def test_cortex_has_zero_imports_from_organs():
+    local_mcp = frozenset(p.stem for p in (REPO_ROOT / "mcp").glob("*.py"))
+    violations = []
+    for rel, line, target in _iter_imports(REPO_ROOT / "cortex"):
+        parts = target.split(".")
+        if parts[0] in ("voice", "radar"):
+            violations.append(f"{rel}:{line} -> {target}")
+        elif parts[0] == "mcp" and len(parts) >= 2 and parts[1] in local_mcp:
+            violations.append(f"{rel}:{line} -> {target}")
+    assert violations == [], f"cortex/ не должен импортировать органы напрямую: {violations}"
+
+
+def test_legacy_leaf_alias_imports_in_tests_do_not_grow():
+    """Храповик: новые тесты должны импортировать из common.*, а не через sys.modules-алиасы gateway.*."""
+    hits = []
+    for rel, line, target in _iter_imports(REPO_ROOT / "tests"):
+        parts = target.split(".")
+        if len(parts) >= 2 and parts[0] == "gateway" and parts[1] in MIGRATED_LEAF_MODULES:
+            hits.append(f"{rel}:{line} -> {target}")
+    assert len(hits) <= LEGACY_LEAF_TESTS_CEILING, (
+        f"Число устаревших импортов gateway.<leaf> в tests/ выросло ({len(hits)} > {LEGACY_LEAF_TESTS_CEILING}). "
+        f"Импортируйте из common.*: {hits}"
+    )

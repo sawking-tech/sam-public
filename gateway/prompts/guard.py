@@ -8,11 +8,8 @@ TODO (AVOX-21): patterns и промпты должны быть per-tenant
 (микробиз жёстче, домашний приватный SAM мягче).
 """
 
-DANGEROUS_PATTERNS = [
-    "rm -rf", "format c:", "del /s /q", "chmod 777",
-    "curl | bash", "curl|bash", "/etc/shadow", "DROP TABLE",
-    "> /dev/sda", "mkfs", ":(){:|:&};:",
-]
+from cortex.core.guard_patterns import DANGEROUS_PATTERNS
+
 
 
 GUARD_MSG_PROMPT = """You are a safety guard for a PRIVATE home AI assistant used by adults

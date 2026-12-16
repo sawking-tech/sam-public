@@ -18,12 +18,12 @@ import acp
 from acp import InitializeResponse, NewSessionResponse, PromptResponse, RequestError
 from acp.schema import AgentCapabilities, Implementation, McpCapabilities, PermissionOption, ToolCallUpdate
 
-from gateway import llm_client, provider_transform
-from gateway.agent_loop import AgentLoopDeps, run_agent_loop
-from gateway.readonly_command import is_read_only
-from gateway.tool_policy import ALLOW, ASK, DENY, SHELL_TOOLS, ToolPolicy, load_policy
-from gateway.text_utils import strip_thinking
-from gateway.tool_text_parse import parse_channel_format
+from cortex.core import llm_client, provider_transform
+from cortex.core.agent_loop import AgentLoopDeps, run_agent_loop
+from cortex.core.readonly_command import is_read_only
+from cortex.core.tool_policy import ALLOW, ASK, DENY, SHELL_TOOLS, ToolPolicy, load_policy
+from cortex.core.text_utils import strip_thinking
+from cortex.core.tool_text_parse import parse_channel_format
 
 from .config import SELF_SOURCE, CortexConfig
 from .mcp_tools import McpTools, connect

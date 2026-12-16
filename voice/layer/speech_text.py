@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 
-from gateway.speech_meta import stream_meta, strip_meta
+from common.speech_meta import stream_meta, strip_meta
 
 # Конец предложения: знак, затем пробел. «3.5» и «т.е.» без пробела после точки не режутся.
 _BOUNDARY = re.compile(r"[.!?…]+[»\"')]*\s+")

@@ -16,9 +16,9 @@ async def _main() -> None:
     source, sink = take_stdio()   # до импортов цикла: их print уже идёт в stderr
 
     import acp
-    from gateway.llm_router import get_best_llm, source_config
-    from gateway.agent_levels import level_source
-    from gateway.prompts import DANGEROUS_PATTERNS
+    from cortex.core.llm_router import get_best_llm, source_config
+    from cortex.core.agent_levels import level_source
+    from cortex.core.guard_patterns import DANGEROUS_PATTERNS
     from .agent import CortexAgent
     from .config import from_env
 

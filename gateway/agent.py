@@ -54,6 +54,9 @@ event_bus.set_scrubber(_scrub_secret)
 
 # Что уходит в LLM - в монитор событием llm_request; Mongo для этого не нужна
 _llm_monitor.set_sink(lambda ev: event_bus.emit(_llm_monitor.EVENT_TYPE, ev))
+from cortex.core import agent_loop as _core_agent_loop  # noqa: E402
+from . import plan_critic as _plan_critic, self_config as _self_config  # noqa: E402
+_core_agent_loop.register_plan_critic(_self_config.get_instance, _plan_critic)
 
 # ─── Хранилище (SQLite по умолчанию, MongoDB опционально — ADR-029, #15) ────
 from .repos import SessionRepo, ArchiveRepo, SessionMetaRepo, MemoryRepo, TokenUsageRepo, DialogueNotesRepo

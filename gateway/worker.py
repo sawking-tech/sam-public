@@ -21,6 +21,9 @@ from .worker_partial import partial_result
 
 # Сообщение создателя в ходе воркера (agent_loop) и при воскрешении (run_worker с prior_messages)
 INJECT_PREFIX = "[INJECT]"
+from cortex.core.worker_ctx import (  # noqa: E402
+    worker_last_answer_var, worker_session_var, worker_state_var, worker_task_var,
+)
 CONTINUE_PREFIX = "[CONTINUE]"
 # Сколько агент, спросивший создателя (ask_creator), ждёт ответ перед итогом (SAM-91). Основная модель отвечает
 # своим ходом: тик, ход, POST /sam/inject - в смоуке 10 окт ответ пришёл через секунды после вопроса, а агент к тому
@@ -36,16 +39,7 @@ MAX_ANSWER_ROUNDS = env_int("SAM_AGENT_ANSWER_ROUNDS", 5)
 AGENT_TIMEOUT_S = env_int("SAM_AGENT_TIMEOUT_S", 1800)
 
 
-# ContextVars живут здесь — agent.py их импортирует
-worker_session_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
-    "worker_session", default=None,
-)
-# Финальный ответ воркера - изменяемый dict {"text": ...}, его создаёт run_worker.
-# report_status вызывается внутри asyncio.gather, и .set() строки в дочерней Task
-# до agent_loop не доходил: на нативных tool calls ответ воркера был пустым (SAM-72).
-worker_last_answer_var: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
-    "worker_last_answer", default=None,
-)
+# ContextVars импортированы из cortex.core.worker_ctx (единый объект для agent_loop и worker)
 
 
 def set_last_answer(text: str | None, var: contextvars.ContextVar = worker_last_answer_var) -> None:
@@ -60,18 +54,7 @@ def set_last_answer(text: str | None, var: contextvars.ContextVar = worker_last_
 def get_last_answer(var: contextvars.ContextVar = worker_last_answer_var) -> str | None:
     holder = var.get(None)
     return holder.get("text") if holder else None
-# Счётчик «реальных» вызовов tools — мутабельный dict в ContextVar,
-# чтобы asyncio.gather дочерние Tasks могли модифицировать общий state.
-# ContextVar.set() в gather копирует контекст и НЕ propagate'ит в родителя,
-# поэтому через простой int не работает. Через dict — дочки изменяют поле.
-worker_state_var: contextvars.ContextVar[dict] = contextvars.ContextVar(
-    "worker_state", default=None,
-)
-# Описание текущей задачи воркера — для Plan Critic, чтобы он мог
-# судить о соответствии плана и задачи.
-worker_task_var: contextvars.ContextVar[str] = contextvars.ContextVar(
-    "worker_task", default="",
-)
+# worker_state_var и worker_task_var импортированы из cortex.core.worker_ctx
 
 
 @dataclass
