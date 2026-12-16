@@ -326,3 +326,32 @@ def test_deadman_switch_silent_when_world_alive_and_alarms_on_total_silence(tmp_
     assert check_total_silence(
         bus_dir=bus, repo_root=repo, now=now + 7200.0, silence_s=3600.0, probe_gateway=lambda: None
     ) is None
+
+
+def test_wake_cortex_subprocess_passes_prompt_and_handles_missing_cmd(tmp_path: Path) -> None:
+    import sys
+    from cortex.supervisor.escalation import BreakGlassLease
+    from cortex.supervisor.runner import RecoveryMission, build_wake_prompt, wake_cortex_subprocess
+
+    mission = RecoveryMission(
+        lease=BreakGlassLease(mission_id="m1", incident_id="inc1", reason="gateway down", granted_at=10.0),
+        incident_id="inc1",
+        reason="gateway down",
+        recovery_plan=tuple(plan_recovery_order(["gateway"])),
+        events=(),
+        anomalies=(),
+        gateway_health=None,
+        log_tails={"gateway": "boom"},
+        system_map="# MAP",
+    )
+    prompt = build_wake_prompt(mission)
+    assert "self-recovery" in prompt and "gateway" in prompt and "boom" in prompt
+
+    # Без команды честно возвращает ошибку конфигурации.
+    out_empty, failed_empty = wake_cortex_subprocess(mission, cmd="", repo_root=tmp_path)
+    assert failed_empty is True and "SAM_CORTEX_WAKE_CMD" in out_empty
+
+    # С реальным Python-процессом промпт доходит в stdin и возвращается результат.
+    cmd = f'"{sys.executable}" -c "import sys; data=sys.stdin.read(); print(len(data))"'
+    out_ok, failed_ok = wake_cortex_subprocess(mission, cmd=cmd, repo_root=tmp_path, timeout_s=10.0)
+    assert failed_ok is False and int(out_ok) == len(prompt)

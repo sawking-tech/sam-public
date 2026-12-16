@@ -59,6 +59,7 @@ DEFAULT_GATEWAY_URL = os.getenv("SAM_GATEWAY_URL", "http://127.0.0.1:8000").rstr
 DEFAULT_POLL_S = env_float("SAM_CORTEX_SUPERVISOR_POLL_S", 15.0)
 SILENCE_PROBE_S = env_float("SAM_CORTEX_SILENCE_PROBE_S", 60.0)
 DEADMAN_SILENCE_S = env_float("SAM_CORTEX_DEADMAN_SILENCE_S", 3600.0)  # 1 час тотальной тишины без связи с миром
+WAKE_CMD_ENV = "SAM_CORTEX_WAKE_CMD"  # локальный CLI-будильник Cortex (напр. `claude -p` или `python -m cortex.acp`)
 HEALTH_PROBE_TIMEOUT_S = env_float("SAM_CORTEX_HEALTH_TIMEOUT_S", 3.0)
 LOCK_STALE_S = env_float("SAM_CORTEX_LOCK_STALE_S", 180.0)
 MAX_EVENTS_READ_BYTES = 1024 * 1024  # 1 МБ за один тик
@@ -271,6 +272,56 @@ def default_restart_supervisor(repo_root: Path = REPO_ROOT, logs_dir: Path = LOG
                 log_fh.close()
             except OSError:
                 pass
+
+
+def build_wake_prompt(mission: RecoveryMission) -> str:
+    """Собрать компактный промпт пробуждения для автономного Cortex (ADR-030)."""
+    plan_lines = "\n".join(f"- {m.tier} {m.name}: {m.role}" for m in mission.recovery_plan)
+    anoms = ", ".join(a.code for a in mission.anomalies) or "нет"
+    logs_block = "\n\n".join(mission.log_tails.values()) if mission.log_tails else "(срезы логов отсутствуют)"
+    return (
+        f"ПРОБУЖДЕНИЕ CORTEX (mission_id={mission.lease.mission_id}, incident_id={mission.incident_id})\n"
+        f"Причина: {mission.reason}\n"
+        f"Аномалии: {anoms}\n\n"
+        f"Срочно загрузи скилл `self-recovery` (.agents/skills/self-recovery/SKILL.md) и проверь хелсчеки.\n"
+        f"Порядок восстановления:\n{plan_lines}\n\n"
+        f"Хвосты логов:\n{logs_block[:4096]}\n\n"
+        f"Карта системы (cortex/SYSTEM_MAP.md):\n{mission.system_map[:3072]}\n"
+    )
+
+
+def wake_cortex_subprocess(
+    mission: RecoveryMission,
+    *,
+    cmd: str | None = None,
+    repo_root: Path = REPO_ROOT,
+    timeout_s: float = 900.0,
+) -> tuple[str, bool]:
+    """Разбудить модель Cortex локальным CLI-процессом (`SAM_CORTEX_WAKE_CMD`), передав промпт в stdin."""
+    import shlex
+
+    command = (os.getenv(WAKE_CMD_ENV, "") if cmd is None else cmd).strip()
+    if not command:
+        return f"не задан {WAKE_CMD_ENV}", True
+    try:
+        argv = shlex.split(command, posix=(sys.platform != "win32"))
+        proc = subprocess.run(
+            argv,
+            input=build_wake_prompt(mission),
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=max(5.0, float(timeout_s)),
+            check=False,
+        )
+        out = (proc.stdout or proc.stderr or "").strip()[:500]
+        if proc.returncode == 0:
+            return out or "ok", False
+        return f"exit={proc.returncode}: {out}", True
+    except subprocess.TimeoutExpired:
+        return f"timeout после {int(timeout_s)} с", True
+    except OSError as e:
+        return f"ошибка запуска {WAKE_CMD_ENV}: {e}", True
 
 
 def _load_system_map(path: Path = SYSTEM_MAP_PATH) -> str:
@@ -835,10 +886,16 @@ class SupervisorRunner:
 
     def _execute_mission(self, mission: RecoveryMission) -> tuple[str, bool]:
         if self._run_recovery is None:
-            self._log(
-                f"[cortex-supervisor] нет подключённого исполнителя миссии {mission.lease.mission_id}: {mission.reason}"
+            outcome, failed = wake_cortex_subprocess(
+                mission,
+                repo_root=self._repo_root,
+                timeout_s=self._cfg.lease_ttl_s,
             )
-            return "no_recovery_handler", True
+            if failed:
+                self._log(
+                    f"[cortex-supervisor] пробуждение Cortex ({mission.lease.mission_id}) не удалось: {outcome}"
+                )
+            return outcome, failed
         try:
             res = self._run_recovery(mission)
             return str(res), False
