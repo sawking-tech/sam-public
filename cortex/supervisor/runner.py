@@ -58,11 +58,23 @@ STOP_FLAG_NAME = ".sam_stop"
 DEFAULT_GATEWAY_URL = os.getenv("SAM_GATEWAY_URL", "http://127.0.0.1:8000").rstrip("/")
 DEFAULT_POLL_S = env_float("SAM_CORTEX_SUPERVISOR_POLL_S", 15.0)
 SILENCE_PROBE_S = env_float("SAM_CORTEX_SILENCE_PROBE_S", 60.0)
+DEADMAN_SILENCE_S = env_float("SAM_CORTEX_DEADMAN_SILENCE_S", 3600.0)  # 1 час тотальной тишины без связи с миром
 HEALTH_PROBE_TIMEOUT_S = env_float("SAM_CORTEX_HEALTH_TIMEOUT_S", 3.0)
 LOCK_STALE_S = env_float("SAM_CORTEX_LOCK_STALE_S", 180.0)
 MAX_EVENTS_READ_BYTES = 1024 * 1024  # 1 МБ за один тик
 SYSTEM_MAP_MAX_CHARS = 8192
 RECOVERY_SCHEMA_VERSION = 1
+
+# Файлы шины, mtime которых доказывает недавнюю активность мира / стенда.
+WORLD_ACTIVITY_FILES = (
+    "stand_watch.health",
+    "voice.health",
+    "bridge.health",
+    "voice-in.jsonl",
+    "lead-in.jsonl",
+    "lead.alive",
+    "supervisor-events.jsonl",
+)
 
 
 @dataclass(frozen=True)
@@ -854,12 +866,67 @@ def run_forever(poll_s: float = DEFAULT_POLL_S) -> None:
         time.sleep(poll_s)
 
 
+def check_total_silence(
+    *,
+    bus_dir: Path = bus_health.BUS_DIR,
+    repo_root: Path = REPO_ROOT,
+    now: float | None = None,
+    silence_s: float = DEADMAN_SILENCE_S,
+    probe_gateway: Callable[[], dict[str, Any] | None] = probe_gateway_health_http,
+) -> str | None:
+    """Dead-man's switch для вечного крона Cortex (ADR-030).
+
+    Возвращает `None` (пустой вывод, модель не будится), если стенд планово остановлен (`.sam_stop`)
+    или за последние `silence_s` секунд были свежие признаки связи с миром и критический `/health` зелёный.
+    При тотальной тишине или недоступности `/health` возвращает срочную директиву на запуск скилла `self-recovery`.
+    """
+    if (repo_root / STOP_FLAG_NAME).exists():
+        return None
+    current = time.time() if now is None else now
+    freshest_age: float | None = None
+    for name in WORLD_ACTIVITY_FILES:
+        path = bus_dir / name
+        try:
+            if path.is_file():
+                age = max(0.0, current - path.stat().st_mtime)
+                if freshest_age is None or age < freshest_age:
+                    freshest_age = age
+        except OSError:
+            continue
+
+    gw = probe_gateway()
+    proof = evaluate_proof_of_life(gw, bus_writable=bus_dir.is_dir())
+    world_silent = freshest_age is None or freshest_age >= silence_s
+    if not world_silent and proof.all_green:
+        return None
+
+    reasons: list[str] = []
+    if freshest_age is None:
+        reasons.append("в шине нет ни одного файла активности мира")
+    elif freshest_age >= silence_s:
+        reasons.append(f"тотальная тишина в шине {int(freshest_age // 60)} мин (>= {int(silence_s // 60)} мин)")
+    if not proof.all_green:
+        reasons.append(proof.reason)
+    return (
+        "ТРЕВОГА (dead-man switch): нет признаков связи с миром ("
+        + "; ".join(reasons)
+        + "). Срочно загрузи скилл self-recovery и выполни диагностику P0 -> P1 -> P2 -> P3."
+    )
+
+
 def cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Автономный надзор и самовосстановление Cortex (ADR-030)")
     parser.add_argument("--once", action="store_true", help="Выполнить один тик и выйти (режим крона)")
+    parser.add_argument("--deadman", action="store_true", help="Проверка тотальной тишины (gate для вечного крона)")
     parser.add_argument("--reset-halt", action="store_true", help="Сбросить липкое состояние HALTED")
     parser.add_argument("--poll", type=float, default=DEFAULT_POLL_S, help="Интервал опроса в секундах")
     args = parser.parse_args(argv)
+
+    if args.deadman:
+        alarm = check_total_silence()
+        if alarm:
+            print(alarm, flush=True)
+        return 0
 
     if args.once or args.reset_halt:
         runner = SupervisorRunner()

@@ -298,3 +298,31 @@ def test_log_tail_drops_truncated_first_line(tmp_path: Path) -> None:
     assert tail is not None
     first = tail.splitlines()[0]
     assert first.startswith("line-")
+
+
+def test_deadman_switch_silent_when_world_alive_and_alarms_on_total_silence(tmp_path: Path) -> None:
+    from cortex.supervisor.runner import check_total_silence
+
+    repo = _make_repo(tmp_path)
+    bus = tmp_path / "bus"
+    bus.mkdir()
+    health_file = bus / "stand_watch.health"
+    health_file.write_text('{"status":"ok"}', encoding="utf-8")
+    now = health_file.stat().st_mtime + 120.0  # 2 минуты с последнего пинга
+
+    # Есть свежий пинг и /health зелёный -> пусто (модель не будится).
+    assert check_total_silence(
+        bus_dir=bus, repo_root=repo, now=now, silence_s=3600.0, probe_gateway=lambda: _green_health()
+    ) is None
+
+    # Прошёл час без единого пинга -> срочная тревога на запуск скилла self-recovery.
+    alarm = check_total_silence(
+        bus_dir=bus, repo_root=repo, now=now + 3600.0, silence_s=3600.0, probe_gateway=lambda: _green_health()
+    )
+    assert alarm is not None and "self-recovery" in alarm
+
+    # При .sam_stop тревога не срабатывает.
+    (repo / ".sam_stop").write_text("1", encoding="utf-8")
+    assert check_total_silence(
+        bus_dir=bus, repo_root=repo, now=now + 7200.0, silence_s=3600.0, probe_gateway=lambda: None
+    ) is None
