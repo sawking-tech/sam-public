@@ -2,11 +2,19 @@
   "version": "0.9.0-alpha",
   "releaseNotes": {
     "0.9.0-alpha": {
-      "headline": "",
-      "highlights": [],
+      "headline": "Zero-Docker local startup on SQLite and file-mode Qdrant, browser apps with persistent storage, and unified feature flags.",
+      "highlights": [
+        "SAM starts locally without Docker or MongoDB by default: data lives in SQLite (data/sam.db) and file-mode Qdrant (data/qdrant), while MongoDB, Qdrant server, and n8n stay optional profiles.",
+        "Interactive HTML/JS/SVG/WASM apps run directly in a browser CSP sandbox (runtime: browser) with zero containers, file upload and download, JSON state (sam-state.json), and universal file/binary storage (sam-data/).",
+        "Feature flags and dependency switches live in one config/features.json file with GET /sam/features and automatic skipping of disabled probes in /health."
+      ],
       "ru": {
-        "headline": "",
-        "highlights": []
+        "headline": "Локальный запуск без Docker на SQLite и файловом Qdrant, браузерные приложения с хранилищем и единые фича-флаги.",
+        "highlights": [
+          "SAM запускается локально без Docker и MongoDB по умолчанию: данные хранятся в SQLite (data/sam.db) и файловом Qdrant (data/qdrant), а MongoDB, серверный Qdrant и n8n вынесены в опциональные профили.",
+          "Интерактивные HTML/JS/SVG/WASM-приложения работают в браузерном CSP-sandbox (runtime: browser) без контейнеров, со вводом и скачиванием файлов, JSON-состоянием (sam-state.json) и универсальным файловым/бинарным хранилищем (sam-data/).",
+          "Фича-флаги и выключатели зависимостей собраны в едином config/features.json с ручкой GET /sam/features и пропуском выключенных проб в /health."
+        ]
       }
     },
     "0.8.0": {
