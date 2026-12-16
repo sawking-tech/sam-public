@@ -1,21 +1,25 @@
 {
-  "version": "0.8.0-rc",
+  "version": "0.8.0",
   "releaseNotes": {
-    "0.8.0-rc": {
-      "headline": "",
+    "0.8.0": {
+      "headline": "First public release of SAM: restructured documentation and CI, automatic recovery of fallen parts, and working apps on the first try.",
       "highlights": [
         "SAM edits her apps and other repositories through a coding agent without the key; only her own core still needs it.",
         "SAM hears from her supervisor when a part of her falls or the supervisor goes silent, and restarts the fallen part herself without asking.",
         "Asked for a chart or a small page, SAM shows a working app on the first try and improves it afterwards.",
-        "The presence radar is off by default: SAM_RADAR turns it on."
+        "The presence radar is paused and off by default: SAM_RADAR turns it on.",
+        "Documentation is organized into getting-started, architecture, features, and operations, with CI tests and link checks on every pull request.",
+        "Repository rules and skills share one layout across coding agents."
       ],
       "ru": {
-        "headline": "",
+        "headline": "Первый публичный релиз SAM: переработанная документация и CI, автоматический перезапуск упавших частей и рабочие приложения с первого раза.",
         "highlights": [
           "SAM правит свои приложения и другие репозитории через агента кода без ключа; ключ нужен только для её ядра.",
           "SAM узнаёт от надзора, что её часть упала или надзор замолчал, и сама, без вопроса, перезапускает упавшее.",
           "На просьбу о графике или небольшой странице SAM с первого раза показывает работающее приложение и улучшает его потом.",
-          "Радар присутствия по умолчанию выключен: включается флагом SAM_RADAR."
+          "Радар присутствия поставлен на паузу и выключен по умолчанию: включается флагом SAM_RADAR.",
+          "Документация разложена по разделам getting-started, architecture, features и operations; каждый PR проходит тесты и проверку ссылок в CI.",
+          "Правила и скиллы репозитория собраны в одну раскладку для любых агентов кода."
         ]
       }
     },
