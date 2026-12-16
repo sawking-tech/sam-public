@@ -46,14 +46,14 @@ from pathlib import Path
 import numpy as np
 import sounddevice as sd
 
-from shared.secret_mask import load_secrets, mask
+from common.secret_mask import load_secrets, mask
 
 from . import retention, speakers
 from .bus import (BARGE_FLAG, HEARING_FLAG, HOLD_FLAG, MIC_WAV, MUTE_FLAG, SAY_OUT,
                   SPEAKING_FLAG, VOICE_IN, append_jsonl, bus_dir)
 from .config import TERMS_FILE
 from .mic_watch import STALL_SECS
-from shared.env import env_float, env_int
+from common.env import env_float, env_int
 
 SAMPLE_RATE = 16_000
 BLOCK = 1_600                                              # 100 мс

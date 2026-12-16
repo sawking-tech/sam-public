@@ -11,7 +11,7 @@ from typing import Mapping
 
 import numpy as np
 
-from shared.env import parse_int, read
+from common.env import parse_int, read
 
 SEED_ENV = "SAM_PRESENCE_SEED"
 SEED_FROM_ENTROPY = -1          # значение по умолчанию: сид из энтропии системы; сид в SeedSequence отрицательным быть не может

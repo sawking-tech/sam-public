@@ -18,7 +18,7 @@ import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from mcp.server.fastmcp import FastMCP
-from shared.env import env_float, env_int  # noqa: E402
+from common.env import env_float, env_int  # noqa: E402
 
 mcp = FastMCP("windows-control")
 

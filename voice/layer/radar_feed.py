@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 
-from shared.env import parse_bool
+from common.env import parse_bool
 
 ENABLED_ENV = "SAM_VOICE_RADAR"
 DEVICE_ENV = "SAM_VOICE_RADAR_DEVICE"

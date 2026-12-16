@@ -49,7 +49,7 @@ from .audio_stream import Gain, Pipeline, Resampler, Tempo, to_int16
 from .stress import plain
 from .tts_client import DEFAULT_VOICE, SPEED, segment_chars, session_voice, stream, synthesize, tts_backend
 from .turns import FAST, RETRACTED, STALE, is_observer, is_stale, verdict
-from shared.env import env_float
+from common.env import env_float
 
 # Синтез и выбор движка - tts_client; проигрыватель не знает, какой движок говорит: любой отдаёт
 # поток кусков (Silero - фразу одним куском, CosyVoice - по мере готовности), дальше путь один.

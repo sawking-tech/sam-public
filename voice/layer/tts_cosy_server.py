@@ -26,7 +26,7 @@ from .stress import plain
 from .voice_bank import VoiceBank
 from .voice_registry import Live, Registry, Voice
 from .wyoming_server import serve
-from shared.env import env_bool, env_int
+from common.env import env_bool, env_int
 
 NAME = "cosy"
 LABEL = f"[синтез] {NAME}:"

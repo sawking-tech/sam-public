@@ -23,8 +23,8 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from shared.access import AccessMiddleware
-from shared.env import env_bool
+from common.access import AccessMiddleware
+from common.env import env_bool
 
 from . import presence_answers as pa
 from . import presence_flow_history as pfh

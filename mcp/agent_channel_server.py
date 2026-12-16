@@ -18,7 +18,7 @@ from mcp.server.fastmcp import FastMCP
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # как mcp_aggregator.py: gateway из корня
-from shared.env import env_float  # noqa: E402
+from common.env import env_float  # noqa: E402
 from sam_http import SamHttpError, request  # noqa: E402
 
 TASK_ID = os.getenv("SAM_TASK_ID", "")

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-from shared.env import parse_int, read
+from common.env import parse_int, read
 
 MAX_TURNS_ENV = "SAM_CORTEX_MAX_TURNS"
 TASK_ENV = "SAM_CORTEX_LLM_TASK"

@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 
 from .config import TURN_END_MODEL
-from shared.env import env_float
+from common.env import env_float
 
 SAMPLE_RATE = 16_000
 # Вход модели - последние 8 с звука; короче - дополняется тишиной спереди (audio_utils.py модели)

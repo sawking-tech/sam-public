@@ -22,7 +22,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from shared.access import auth_headers
+from common.access import auth_headers
 
 from .bus import REPLY_TO, SAY_OUT, append_jsonl, bus_dir
 from .turns import FAST, OBSERVER   # OBSERVER - ведущий; поправку от него ждёт turns.retracted_rows

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from shared.env import env_float
+from common.env import env_float
 
 KEEP_HOURS = env_float("SAM_MIC_KEEP_HOURS", 24.0)        # дольше сутки записи нужны разве что для разбора ошибок слуха
 KEEP_MB = env_float("SAM_MIC_KEEP_MB", 600.0)              # потолок всех записей слуха вместе: мик-файл за вечер 270 МБ

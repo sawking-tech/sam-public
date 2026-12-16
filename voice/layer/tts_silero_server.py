@@ -19,7 +19,7 @@ from pathlib import Path
 from .stress import Stresser
 from .voice_registry import Live
 from .wyoming_server import serve
-from shared.env import env_int
+from common.env import env_int
 
 NAME = "silero"
 LABEL = f"[синтез] {NAME}:"

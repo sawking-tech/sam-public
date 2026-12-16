@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SAM_PACKAGES = frozenset({"shared", "gateway", "cortex", "voice", "radar", "mcp"})
+SAM_PACKAGES = frozenset({"common", "gateway", "cortex", "voice", "radar", "mcp"})
 MIGRATED_LEAF_MODULES = frozenset({"env", "access", "privilege_key", "secret_mask", "app_tools"})
 
 
@@ -25,13 +25,13 @@ def _iter_imports(pkg_dir: Path):
                     yield rel, node.lineno, f"{node.module}.{alias.name}"
 
 
-def test_shared_package_has_zero_sam_dependencies():
+def test_common_package_has_zero_sam_dependencies():
     violations = []
-    for rel, line, target in _iter_imports(REPO_ROOT / "shared"):
+    for rel, line, target in _iter_imports(REPO_ROOT / "common"):
         top = target.split(".", 1)[0]
-        if top in SAM_PACKAGES and top != "shared":
+        if top in SAM_PACKAGES and top != "common":
             violations.append(f"{rel}:{line} -> {target}")
-    assert violations == [], f"shared/ должен оставаться чистым leaf-пакетом: {violations}"
+    assert violations == [], f"common/ должен оставаться чистым leaf-пакетом: {violations}"
 
 
 def test_gateway_has_no_imports_from_voice_cycle_eliminated():
@@ -49,4 +49,4 @@ def test_packages_import_leaf_utils_from_shared_not_gateway(pkg):
         parts = target.split(".")
         if len(parts) >= 2 and parts[0] == "gateway" and parts[1] in MIGRATED_LEAF_MODULES:
             violations.append(f"{rel}:{line} -> {target}")
-    assert violations == [], f"{pkg}/ должен импортировать leaf-утилиты из shared/*: {violations}"
+    assert violations == [], f"{pkg}/ должен импортировать leaf-утилиты из common/*: {violations}"

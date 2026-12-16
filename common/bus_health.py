@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from shared.env import env_float
+from common.env import env_float
 
 BUS_DIR = Path(os.getenv("SAM_VOICE_BUS_DIR", str(Path(__file__).resolve().parents[1] / "data" / "voice" / "bus")))
 VOICE_HEALTH = "voice.health"
