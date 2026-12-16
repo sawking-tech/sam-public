@@ -60,7 +60,7 @@ from .repos.session_repo import CHANNEL, COMMAND, IGNORE, TEXT_CHANNEL
 from . import monitor_commands
 from . import radar_client
 from . import stand_report, stand_silence, stand_watch_keeper
-from . import apps_api, household_api, soul_api
+from . import apps_api, features_api, household_api, soul_api
 from .health import NO_LLM, check as health_check
 from .env import env_bool, env_int
 from .session_lock import (
@@ -1027,6 +1027,7 @@ async def reset_self_config():
 
 
 # ─── Душа SAM: разделы системного промпта, история и откат (gateway/soul_api.py) ──
+app.include_router(features_api.make_router())
 
 def _soul_service():
     from . import agent

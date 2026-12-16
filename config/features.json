@@ -1,0 +1,158 @@
+{
+  "_comment": "Единый реестр фича-флагов и выключателей зависимостей SAM (ADR-024, ADR-028).",
+  "_note_Overrides": "Переопределение через окружение: SAM_FEATURE__<KEY>__ENABLED=0|1 и SAM_DEP__<KEY>__ENABLED=0|1 (точки и дефисы заменяются на _). Поле pinned: true в файле перекрывает переменные окружения.",
+  "dependencies": {
+    "mongo": {
+      "enabled": true,
+      "description": "Хранилище документов MongoDB (до полного перехода на SQLite по #15).",
+      "owner": "core",
+      "legacyEnv": ""
+      ,
+      "_comment_legacyEnv": "Нет отдельного legacy-флага; управляется через SAM_DEP__MONGO__ENABLED"
+    },
+    "qdrant": {
+      "enabled": true,
+      "description": "Векторный индекс долгой памяти Qdrant.",
+      "owner": "memory",
+      "legacyEnv": "",
+      "_comment_legacyEnv": "Управляется через SAM_DEP__QDRANT__ENABLED"
+    },
+    "docker": {
+      "enabled": true,
+      "description": "Демон Docker для изолированной песочницы и живых приложений.",
+      "owner": "execution",
+      "legacyEnv": "",
+      "_comment_legacyEnv": "При выключении каскадно отключаются фичи sandbox и apps"
+    },
+    "voice": {
+      "enabled": true,
+      "description": "Голосовой слой: микрофон, синтез речи, шина и мост.",
+      "owner": "voice",
+      "legacyEnv": "",
+      "_comment_legacyEnv": "При выключении каскадно отключается voice.fast-boundary"
+    },
+    "mcp": {
+      "enabled": true,
+      "description": "Агрегатор MCP-серверов на порту 3000 для действий на ПК.",
+      "owner": "mcp",
+      "legacyEnv": "",
+      "_comment_legacyEnv": "Управляется через SAM_DEP__MCP__ENABLED"
+    },
+    "embedder": {
+      "enabled": true,
+      "description": "Сервис вычисления эмбеддингов на порту 10204.",
+      "owner": "memory",
+      "legacyEnv": "",
+      "_comment_legacyEnv": "Управляется через SAM_DEP__EMBEDDER__ENABLED"
+    }
+  },
+  "features": {
+    "radar": {
+      "enabled": false,
+      "effect": "enables",
+      "environments": {},
+      "tags": ["radar", "paused"],
+      "description": "Радар присутствия (поставлен на паузу, выключен по умолчанию).",
+      "owner": "radar",
+      "expiresAt": null,
+      "ticket": "SAM-198",
+      "pinned": false,
+      "requires": [],
+      "legacyEnv": "SAM_RADAR"
+    },
+    "sandbox": {
+      "enabled": true,
+      "effect": "enables",
+      "environments": {},
+      "tags": ["execution"],
+      "description": "Выполнение кода агентов в изолированном контейнере.",
+      "owner": "execution",
+      "expiresAt": null,
+      "ticket": "SAM-83",
+      "pinned": false,
+      "requires": ["dep:docker"],
+      "legacyEnv": ""
+      ,
+      "_comment_legacyEnv": "Управляется через SAM_FEATURE__SANDBOX__ENABLED или dep:docker"
+    },
+    "apps": {
+      "enabled": true,
+      "effect": "enables",
+      "environments": {},
+      "tags": ["execution", "apps"],
+      "description": "Живые веб-приложения SAM в отдельных контейнерах и панель /apps.",
+      "owner": "execution",
+      "expiresAt": null,
+      "ticket": "SAM-183",
+      "pinned": false,
+      "requires": ["dep:docker"],
+      "legacyEnv": "",
+      "_comment_legacyEnv": "Управляется через SAM_FEATURE__APPS__ENABLED или dep:docker"
+    },
+    "workflows": {
+      "enabled": true,
+      "effect": "enables",
+      "environments": {},
+      "tags": ["automation"],
+      "description": "Фоновые сценарии стенда из папки workflows/.",
+      "owner": "automation",
+      "expiresAt": null,
+      "ticket": "ADR-020",
+      "pinned": false,
+      "requires": [],
+      "legacyEnv": "SAM_WORKFLOWS"
+    },
+    "dream": {
+      "enabled": true,
+      "effect": "enables",
+      "environments": {},
+      "tags": ["memory"],
+      "description": "Фоновое обслуживание памяти и сверка Qdrant с хранилищем.",
+      "owner": "memory",
+      "expiresAt": null,
+      "ticket": "SAM-22",
+      "pinned": false,
+      "requires": [],
+      "legacyEnv": "SAM_DREAM"
+    },
+    "memory.autowrite": {
+      "enabled": true,
+      "effect": "enables",
+      "environments": {},
+      "tags": ["memory"],
+      "description": "Автоматическое извлечение фактов в долгую память в паузах разговора.",
+      "owner": "memory",
+      "expiresAt": null,
+      "ticket": "ADR-015",
+      "pinned": false,
+      "requires": [],
+      "legacyEnv": "SAM_MEMORY_AUTOWRITE"
+    },
+    "rag.lexical": {
+      "enabled": true,
+      "effect": "enables",
+      "environments": {},
+      "tags": ["memory", "rag"],
+      "description": "Лексический BM25-поиск в гибридном RAG.",
+      "owner": "memory",
+      "expiresAt": null,
+      "ticket": "SAM-102",
+      "pinned": false,
+      "requires": [],
+      "legacyEnv": "SAM_RAG_LEXICAL"
+    },
+    "voice.fast-boundary": {
+      "enabled": true,
+      "effect": "enables",
+      "environments": {},
+      "tags": ["voice"],
+      "description": "Быстрая модель голоса на границе ответа с проверкой основной моделью.",
+      "owner": "voice",
+      "expiresAt": null,
+      "ticket": "ADR-014",
+      "pinned": false,
+      "requires": ["dep:voice"],
+      "legacyEnv": "SAM_FAST_BOUNDARY"
+    }
+  }
+}
