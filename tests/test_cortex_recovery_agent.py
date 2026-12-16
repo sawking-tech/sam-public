@@ -61,14 +61,46 @@ def test_sliding_window_keeps_system_drops_oldest_and_no_orphan_tool() -> None:
 
 def test_session_store_persists_full_dialogue_and_scrubs_secrets(tmp_path: Path) -> None:
     store = RecoverySessionStore(tmp_path, "inc-77", max_chars=50_000)
-    store.append([
+    ids = store.append([
         {"role": "user", "content": "Проверь шлюз"},
         {"role": "assistant", "content": 'Нашёл ключ {"api_key": "secret_leak_999"}'},
     ])
+    assert len(ids) == 2
     loaded = store.load()
     assert len(loaded) == 2
+    assert "id" not in loaded[0] and "at" not in loaded[0]  # чистые OpenAI-поля для LLM
     assert "secret_leak_999" not in loaded[1]["content"]
     assert "[секрет]" in loaded[1]["content"]
+
+
+def test_session_store_peek_tail_and_cas_pop_tail(tmp_path: Path) -> None:
+    store = RecoverySessionStore(tmp_path, max_chars=50_000)
+    assert store.peek_tail(5) == []
+    assert store.pop_tail(1, "missing-id") == (False, [])
+
+    ids = store.append([
+        {"role": "user", "content": "шаг 1"},
+        {"role": "assistant", "content": "шаг 2"},
+        {"role": "assistant", "content": "бред модели"},
+    ])
+    tail = store.peek_tail(2)
+    assert [t["id"] for t in tail] == ids[1:]
+
+    # Конфликт CAS: передан устаревший id -> ничего не удаляется
+    ok_bad, removed_bad = store.pop_tail(1, ids[1])
+    assert ok_bad is False and removed_bad == []
+    assert len(store.peek_tail(10)) == 3
+
+    # Совпадение expected_last_id -> последняя запись снята атомарно
+    ok, removed = store.pop_tail(1, ids[2])
+    assert ok is True
+    assert len(removed) == 1 and removed[0]["content"] == "бред модели"
+    remaining = store.peek_tail(10)
+    assert [r["content"] for r in remaining] == ["шаг 1", "шаг 2"]
+
+    # Можно продолжить запись с новой точки
+    new_ids = store.append([{"role": "user", "content": "новые вводные"}])
+    assert store.peek_tail(1)[0]["id"] == new_ids[0]
 
 
 def test_inbox_buffer_merges_pulse_with_pending_messages_and_drains(tmp_path: Path) -> None:

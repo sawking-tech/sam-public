@@ -16,6 +16,8 @@ import contextvars
 import json
 import os
 import subprocess
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -128,12 +130,14 @@ def trim_sliding_window(messages: list[dict[str, Any]], max_chars: int = DEFAULT
 
 
 class RecoverySessionStore:
-    """Единая кратковременная диалоговая память Cortex (`cortex-short-memory.jsonl`) с плавающим окном.
+    """Единая оперативная (flash) память Cortex (`cortex-short-memory.jsonl`) с плавающим окном и CAS-откатом.
 
-    Не расщепляет агента на отдельные «аварийные клоны»: хранит линейный поток последних сообщений
-    (`user`/`assistant`/рассуждения/`tool_calls`) с метками времени `at` и источником `source`,
-    обрезаемый простым плавающим окном без компрессии.
+    Хранит линейный поток сообщений (`user`/`assistant`/рассуждения/`tool_calls`) с уникальным `id` и
+    меткой времени `at`, обрезаемый простым плавающим окном без компрессии. Поддерживает `peek_tail`
+    и оптимистичный CAS-откат `pop_tail(count, expected_last_id)` для безопасной нормализации потока.
     """
+
+    _LLM_FIELDS = ("role", "content", "tool_calls", "tool_call_id", "name", "reasoning_content")
 
     def __init__(
         self,
@@ -146,8 +150,7 @@ class RecoverySessionStore:
         self.path = base_dir / SHORT_MEMORY_FILE
         self.max_chars = max_chars
 
-    def load(self) -> list[dict[str, Any]]:
-        """Загрузить кратковременную память и обрезать простым плавающим окном."""
+    def _read_raw(self) -> list[dict[str, Any]]:
         if not self.path.is_file():
             return []
         raw_msgs: list[dict[str, Any]] = []
@@ -164,21 +167,77 @@ class RecoverySessionStore:
                     continue
         except OSError:
             return []
-        return trim_sliding_window(raw_msgs, self.max_chars)
+        return raw_msgs
 
-    def append(self, messages: list[dict[str, Any]]) -> None:
-        """Дописать новые сообщения в JSONL (с рекурсивной маскировкой секретов и `flush`)."""
+    def _write_raw_atomic(self, entries: list[dict[str, Any]]) -> bool:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+            content = "".join(json.dumps(it, ensure_ascii=False) + "\n" for it in entries)
+            tmp.write_text(content, encoding="utf-8")
+            for attempt in range(bus_health.REPLACE_TRIES):
+                try:
+                    os.replace(tmp, self.path)
+                    return True
+                except PermissionError:
+                    if attempt == bus_health.REPLACE_TRIES - 1:
+                        raise
+                    time.sleep(bus_health.REPLACE_PAUSE_S)
+            return True
+        except OSError:
+            return False
+
+    def load(self) -> list[dict[str, Any]]:
+        """Загрузить flash-память для LLM (только поля протокола) и обрезать простым плавающим окном."""
+        cleaned = [
+            {k: v for k, v in item.items() if k in self._LLM_FIELDS}
+            for item in self._read_raw()
+        ]
+        return trim_sliding_window(cleaned, self.max_chars)
+
+    def peek_tail(self, count: int = 10) -> list[dict[str, Any]]:
+        """Вернуть последние `count` записей вместе с метаданными (`id`, `at`) для инспекции и CAS."""
+        if count <= 0:
+            return []
+        return self._read_raw()[-int(count):]
+
+    def append(self, messages: list[dict[str, Any]]) -> list[str]:
+        """Дописать новые сообщения в JSONL (с автогенерацией `id`, `at` и маскировкой секретов)."""
         if not messages:
-            return
+            return []
+        ids: list[str] = []
+        now = time.time()
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as fh:
                 for msg in messages:
-                    clean = _scrub_obj(msg)
+                    clean = _scrub_obj(dict(msg))
+                    entry_id = str(clean.get("id") or uuid.uuid4().hex[:12])
+                    clean["id"] = entry_id
+                    clean.setdefault("at", now)
+                    ids.append(entry_id)
                     fh.write(json.dumps(clean, ensure_ascii=False) + "\n")
                 fh.flush()
         except OSError:
-            pass
+            return []
+        return ids
+
+    def pop_tail(self, count: int, expected_last_id: str) -> tuple[bool, list[dict[str, Any]]]:
+        """Оптимистичный CAS-откат последних `count` записей, только если последняя запись имеет `expected_last_id`.
+
+        При несовпадении `expected_last_id` ничего не меняет и возвращает `(False, [])`.
+        """
+        if count <= 0 or not expected_last_id:
+            return False, []
+        entries = self._read_raw()
+        if not entries or entries[-1].get("id") != expected_last_id:
+            return False, []
+        cut = min(int(count), len(entries))
+        kept = entries[:-cut]
+        removed = entries[-cut:]
+        if not self._write_raw_atomic(kept):
+            return False, []
+        return True, removed
 
 
 class CortexInboxBuffer:
