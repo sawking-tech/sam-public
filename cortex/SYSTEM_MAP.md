@@ -1,0 +1,35 @@
+# Карта системы SAM (для автономного Cortex и аварийного восстановления)
+
+Компактный справочник рядом с `cortex/` (ADR-030): где лежат модули, как проверить стенд и как поднять упавшее.
+
+## Слои и пакеты (стрелки зависимостей вниз)
+
+| Пакет | Назначение | Зависимости |
+|---|---|---|
+| `common/` | Чистый leaf-слой: `env`, `access`, `privilege_key`, `secret_mask`, `app_tools`, `bus_health`, `speech_meta`, `cli_utils` | нет |
+| `cortex/core/` | Доменное ядро агента: `agent_loop`, `llm_client`, `llm_router`, `tool_policy`, `provider_transform`, `guard_patterns` | `common/` |
+| `cortex/acp/` | Автономный ACP-агент (`python -m cortex.acp`): сессии, каналы, права | `common/`, `cortex/core/` |
+| `cortex/supervisor/` | Автономный надзор, 3-уровневая эскалация, детекция аномалий, `BreakGlassLease` | `common/` |
+| `gateway/` | HTTP/WS шлюз (`:8000`), хранилище (`data/sam.db` + `data/qdrant`), приложения (`/apps`), планировщик `workflows` | `common/`, `cortex/` |
+| `voice/` | Слух, синтез Silero/Cosy, узел звука (`:10210`), мост к шлюзу | `common/` |
+| `mcp/` | Агрегатор MCP (`:3000`) и серверы инструментов ПК | `common/` |
+| `radar/` | Радар присутствия (`:8010`, на паузе, включается `SAM_RADAR=1`) | `common/` |
+
+## Точки проверки и запуска
+
+- **Полный старт / рестарт:** `powershell -File start_sam.ps1` (Linux/macOS: `./start_sam.sh`), остановка: `-Stop`.
+- **Точечный рестарт компонента:** `powershell -File start_sam.ps1 -Gateway | -Mcp | -Voice | -Bridge | -Tts | -Embedder`.
+- **Health checks:**
+  - Шлюз: `http://127.0.0.1:8000/health` (`sqlite`, `qdrant`, `mcp`, `cortex`, `stand_watch`)
+  - MCP: `http://127.0.0.1:3000/health`
+  - Эмбеддер: `http://127.0.0.1:10204/health`
+- **Единая шина стенда (`data/voice/bus/`):** `voice.health`, `bridge.health`, `stand_watch.health`, `supervisor-events.jsonl`.
+- **Логи:** `logs/<компонент>.log`, `logs/stand_watch.log`.
+- **Данные (вне git):** `data/sam.db` (SQLite WAL), `data/qdrant/`, `data/apps/`, `data/secrets/privilege.key`, `data/SAM.md`.
+
+## Протокол аварийного восстановления (`break-glass`, ADR-030)
+
+1. Диагностика: проверить `git status`, `git log -n 5`, `logs/*.log`, `data/voice/bus/*.health` и целостность `gateway/tool_policy.json`.
+2. Если локальное дерево повреждено — сверить с `git diff` / `origin/trunk` (или внешним репозиторием).
+3. Поднять критичный контур до возврата штатного канала связи с человеком (`gateway` + `stand_watch` + `voice`/`mcp`).
+4. Снять `BreakGlassLease` сразу после возврата связи и подготовить отчёт (`git diff` + причина + сделанные шаги) для планового аудита человеком.
