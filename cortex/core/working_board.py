@@ -1,0 +1,370 @@
+"""Программируемая L1-борда (оперативная память) Cortex: единая очередь слотов с `pinned` и CLI (ADR-031).
+
+Чистый модуль в `cortex/core/` (0 зависимостей от `gateway/` и органов):
+- одна упорядоченная очередь блоков `BoardSlot(id, content, pinned, updated_at)`;
+- `pinned=True` — замороженный блок, плавающее окно его не вытесняет (можно закрепить вверху ради
+  стабильного prompt cache, внизу ради горячего фокуса или в произвольной позиции);
+- `pinned=False` — обычные блоки, при переполнении бюджета вытесняются самые старые (FIFO);
+- управление без раздувания JSON-схем tools: CLI-first интерфейс `python -m cortex.core.working_board`.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable
+
+from common import bus_health, log_tail
+from common.env import env_int
+
+DEFAULT_BOARD_MAX_CHARS = env_int("SAM_WORKING_BOARD_MAX_CHARS", 32_000)
+DEFAULT_BOARD_FILE = bus_health.BUS_DIR / "cortex-board.json"
+BOARD_SCHEMA_VERSION = 1
+
+
+class BoardError(ValueError):
+    """Ошибка операции над L1 WorkingBoard (неизвестный слот, переполнение бюджета pinned и т.д.)."""
+
+
+class BoardBudgetError(BoardError):
+    """Запрошенная операция превышает бюджет борды даже после вытеснения всех незамороженных слотов."""
+
+
+@dataclass
+class BoardSlot:
+    id: str
+    content: str
+    pinned: bool = False
+    updated_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "content": self.content,
+            "pinned": self.pinned,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> BoardSlot:
+        return cls(
+            id=str(data.get("id") or ""),
+            content=str(data.get("content") or ""),
+            pinned=bool(data.get("pinned", False)),
+            updated_at=float(data.get("updated_at") or 0.0),
+        )
+
+
+def _normalize_slot_id(slot_id: str) -> str:
+    clean = (slot_id or "").strip()
+    if not clean or len(clean) > 64 or any(ch.isspace() for ch in clean):
+        raise BoardError(f"недопустимый id слота: {slot_id!r}")
+    return clean
+
+
+def _resolve_index(position: str | int | None, length: int) -> int:
+    if position is None or position == "bottom":
+        return length
+    if position == "top":
+        return 0
+    if isinstance(position, str):
+        raw = position.strip().lower()
+        if raw == "top":
+            return 0
+        if raw == "bottom":
+            return length
+        try:
+            idx = int(raw)
+        except ValueError as e:
+            raise BoardError(f"недопустимая позиция: {position!r}") from e
+    else:
+        idx = int(position)
+    if idx < 0:
+        return max(0, length + idx + 1)
+    return min(idx, length)
+
+
+class WorkingBoard:
+    """Единая упорядоченная очередь L1-слотов с заморозкой (`pinned`) и контролем бюджета."""
+
+    def __init__(
+        self,
+        *,
+        path: Path | None = None,
+        max_chars: int = DEFAULT_BOARD_MAX_CHARS,
+        slots: Iterable[BoardSlot] = (),
+    ) -> None:
+        self.path = path
+        self.max_chars = max(256, int(max_chars))
+        self.slots: list[BoardSlot] = list(slots)
+
+    @classmethod
+    def load(cls, path: Path = DEFAULT_BOARD_FILE, *, max_chars: int = DEFAULT_BOARD_MAX_CHARS) -> WorkingBoard:
+        doc = bus_health.read(path)
+        if not isinstance(doc, dict):
+            return cls(path=path, max_chars=max_chars)
+        raw_slots = doc.get("slots")
+        loaded = [BoardSlot.from_dict(s) for s in raw_slots if isinstance(s, dict) and s.get("id")] if isinstance(raw_slots, list) else []
+        board_max = int(doc.get("max_chars") or max_chars)
+        return cls(path=path, max_chars=board_max, slots=loaded)
+
+    def save(self, path: Path | None = None) -> bool:
+        target = path or self.path
+        if target is None:
+            return False
+        doc = {
+            "schema_version": BOARD_SCHEMA_VERSION,
+            "max_chars": self.max_chars,
+            "total_chars": self.total_chars,
+            "slots": [s.to_dict() for s in self.slots],
+        }
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            bus_health.write(target, doc)
+            return True
+        except OSError:
+            return False
+
+    @property
+    def total_chars(self) -> int:
+        return sum(len(s.content) for s in self.slots)
+
+    def _find_idx(self, slot_id: str) -> int | None:
+        for i, s in enumerate(self.slots):
+            if s.id == slot_id:
+                return i
+        return None
+
+    def _enforce_budget(self, candidate: list[BoardSlot]) -> list[BoardSlot]:
+        """Вытеснить самые старые незамороженные (`pinned=False`) слоты FIFO до укладки в `max_chars`."""
+        work = list(candidate)
+        total = sum(len(s.content) for s in work)
+        while total > self.max_chars:
+            unpinned_idx = next((i for i, s in enumerate(work) if not s.pinned), None)
+            if unpinned_idx is None:
+                raise BoardBudgetError(
+                    f"переполнение бюджета L1-борды ({total} > {self.max_chars}): "
+                    f"все оставшиеся слоты заморожены (pinned=True)"
+                )
+            removed = work.pop(unpinned_idx)
+            total -= len(removed.content)
+        return work
+
+    def put(
+        self,
+        slot_id: str,
+        content: str,
+        *,
+        pinned: bool | None = None,
+        position: str | int | None = None,
+        now: float | None = None,
+    ) -> BoardSlot:
+        """Положить или обновить слот в нужной позиции; при нехватке бюджета вытеснить старые unpinned."""
+        clean_id = _normalize_slot_id(slot_id)
+        safe_content = log_tail.scrub_log_text(content or "")
+        ts = time.time() if now is None else now
+
+        work = list(self.slots)
+        existing_idx = next((i for i, s in enumerate(work) if s.id == clean_id), None)
+        if existing_idx is not None:
+            prev = work.pop(existing_idx)
+            slot = BoardSlot(
+                id=clean_id,
+                content=safe_content,
+                pinned=prev.pinned if pinned is None else bool(pinned),
+                updated_at=ts,
+            )
+            idx = existing_idx if position is None else _resolve_index(position, len(work))
+        else:
+            slot = BoardSlot(
+                id=clean_id,
+                content=safe_content,
+                pinned=bool(pinned) if pinned is not None else False,
+                updated_at=ts,
+            )
+            idx = _resolve_index(position, len(work))
+
+        work.insert(idx, slot)
+        self.slots = self._enforce_budget(work)
+        return slot
+
+    def pin(self, slot_id: str, pinned: bool = True, *, position: str | int | None = None) -> BoardSlot:
+        """Заморозить или разморозить слот (опционально переставив в `position`)."""
+        clean_id = _normalize_slot_id(slot_id)
+        work = list(self.slots)
+        idx = next((i for i, s in enumerate(work) if s.id == clean_id), None)
+        if idx is None:
+            raise BoardError(f"слот {clean_id!r} не найден")
+        slot = work.pop(idx)
+        updated = BoardSlot(id=slot.id, content=slot.content, pinned=bool(pinned), updated_at=slot.updated_at)
+        target_idx = idx if position is None else _resolve_index(position, len(work))
+        work.insert(target_idx, updated)
+        self.slots = self._enforce_budget(work)
+        return updated
+
+    def move(self, slot_id: str, position: str | int) -> BoardSlot:
+        """Переставить слот в произвольную позицию (`top`, `bottom` или индекс)."""
+        clean_id = _normalize_slot_id(slot_id)
+        idx = self._find_idx(clean_id)
+        if idx is None:
+            raise BoardError(f"слот {clean_id!r} не найден")
+        slot = self.slots.pop(idx)
+        target_idx = _resolve_index(position, len(self.slots))
+        self.slots.insert(target_idx, slot)
+        return slot
+
+    def pack(
+        self,
+        slot_ids: Iterable[str],
+        new_id: str,
+        summary: str,
+        *,
+        pinned: bool = False,
+        position: str | int | None = None,
+        now: float | None = None,
+    ) -> BoardSlot:
+        """Упаковать несколько слотов в один компактный слот `new_id` на месте первого из них."""
+        clean_new = _normalize_slot_id(new_id)
+        targets = [_normalize_slot_id(sid) for sid in slot_ids if sid and sid.strip()]
+        if not targets:
+            raise BoardError("не указаны слоты для упаковки")
+        target_set = set(targets)
+        first_pos: int | None = None
+        remaining: list[BoardSlot] = []
+        found: set[str] = set()
+        for i, s in enumerate(self.slots):
+            if s.id in target_set:
+                found.add(s.id)
+                if first_pos is None:
+                    first_pos = len(remaining)
+            elif s.id == clean_new:
+                if first_pos is None:
+                    first_pos = len(remaining)
+            else:
+                remaining.append(s)
+        missing = [sid for sid in targets if sid not in found]
+        if missing:
+            raise BoardError(f"слоты для упаковки не найдены: {', '.join(missing)}")
+
+        slot = BoardSlot(
+            id=clean_new,
+            content=log_tail.scrub_log_text(summary or ""),
+            pinned=bool(pinned),
+            updated_at=time.time() if now is None else now,
+        )
+        insert_at = first_pos if position is None and first_pos is not None else _resolve_index(position, len(remaining))
+        remaining.insert(insert_at, slot)
+        self.slots = self._enforce_budget(remaining)
+        return slot
+
+    def drop(self, slot_id: str) -> bool:
+        """Удалить слот и освободить бюджет L1."""
+        clean_id = _normalize_slot_id(slot_id)
+        idx = self._find_idx(clean_id)
+        if idx is None:
+            return False
+        self.slots.pop(idx)
+        return True
+
+    def toc(self) -> str:
+        """Компактное оглавление слотов и остаток бюджета для модели."""
+        items = [
+            f"{i}:{'PIN:' if s.pinned else ''}{s.id}({len(s.content)})"
+            for i, s in enumerate(self.slots)
+        ]
+        body = ", ".join(items) if items else "пусто"
+        return f"L1 WorkingBoard ({self.total_chars}/{self.max_chars} chars): [{body}]"
+
+    def render(self) -> str:
+        """Собрать все слоты строго в их текущем порядке + компактное оглавление внизу."""
+        if not self.slots:
+            return ""
+        blocks = [
+            f"### [L1:{'PIN:' if s.pinned else ''}{s.id}]\n{s.content}"
+            for s in self.slots
+        ]
+        blocks.append(f"---\n{self.toc()}")
+        return "\n\n".join(blocks)
+
+
+def cli_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m cortex.core.working_board",
+        description="CLI-управление L1-бордой Cortex (ADR-031)",
+    )
+    parser.add_argument("--file", type=Path, default=DEFAULT_BOARD_FILE, help="Путь к JSON-файлу борды")
+    parser.add_argument("--max-chars", type=int, default=DEFAULT_BOARD_MAX_CHARS, help="Лимит символов борды")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_put = sub.add_parser("put", help="Добавить или обновить слот (контент из --content или stdin)")
+    p_put.add_argument("id")
+    p_put.add_argument("--content", default=None)
+    p_put.add_argument("--pin", action="store_true", default=None)
+    p_put.add_argument("--unpin", action="store_true")
+    p_put.add_argument("--pos", default=None, help="top | bottom | индекс")
+
+    p_pin = sub.add_parser("pin", help="Заморозить или разморозить слот")
+    p_pin.add_argument("id")
+    p_pin.add_argument("--unpin", action="store_true")
+    p_pin.add_argument("--pos", default=None)
+
+    p_move = sub.add_parser("move", help="Переставить слот")
+    p_move.add_argument("id")
+    p_move.add_argument("pos", help="top | bottom | индекс")
+
+    p_pack = sub.add_parser("pack", help="Упаковать несколько слотов в один")
+    p_pack.add_argument("new_id")
+    p_pack.add_argument("--ids", required=True, help="Слоты через запятую")
+    p_pack.add_argument("--summary", default=None)
+    p_pack.add_argument("--pin", action="store_true")
+    p_pack.add_argument("--pos", default=None)
+
+    p_drop = sub.add_parser("drop", help="Удалить слот")
+    p_drop.add_argument("id")
+
+    sub.add_parser("show", help="Показать оглавление слотов и бюджет")
+    sub.add_parser("render", help="Вывести собранный текст борды")
+
+    args = parser.parse_args(argv)
+    board = WorkingBoard.load(args.file, max_chars=args.max_chars)
+
+    try:
+        if args.cmd == "put":
+            text = args.content if args.content is not None else sys.stdin.read()
+            pinned = False if args.unpin else args.pin
+            board.put(args.id, text, pinned=pinned, position=args.pos)
+            board.save()
+            print(board.toc())
+        elif args.cmd == "pin":
+            board.pin(args.id, pinned=not args.unpin, position=args.pos)
+            board.save()
+            print(board.toc())
+        elif args.cmd == "move":
+            board.move(args.id, args.pos)
+            board.save()
+            print(board.toc())
+        elif args.cmd == "pack":
+            summary = args.summary if args.summary is not None else sys.stdin.read()
+            ids = [s.strip() for s in args.ids.split(",") if s.strip()]
+            board.pack(ids, args.new_id, summary, pinned=args.pin, position=args.pos)
+            board.save()
+            print(board.toc())
+        elif args.cmd == "drop":
+            ok = board.drop(args.id)
+            board.save()
+            print(json.dumps({"dropped": ok, "toc": board.toc()}, ensure_ascii=False))
+        elif args.cmd == "show":
+            print(board.toc())
+        elif args.cmd == "render":
+            print(board.render())
+        return 0
+    except BoardError as e:
+        print(f"Ошибка WorkingBoard: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(cli_main())

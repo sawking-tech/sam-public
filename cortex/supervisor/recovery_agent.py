@@ -33,6 +33,7 @@ from cortex.core import (
     tool_policy,
     tool_text_parse,
 )
+from cortex.core.working_board import WorkingBoard
 from .runner import (
     REPO_ROOT,
     RecoveryMission,
@@ -79,10 +80,10 @@ SHELL_TIMEOUT_S = env_int("SAM_RECOVERY_SHELL_TIMEOUT_S", 60)
 MAX_FILE_READ_CHARS = 16_384
 
 RECOVERY_SYSTEM_PROMPT = (
-    "Ты — единое автономное ядро Cortex системы SAM (ADR-030).\n"
-    "У тебя есть собственная кратковременная память с метками времени и встроенные локальные инструменты "
-    "(probe_health, list_logs, read_log_tail, load_skill, read_file, run_shell) — ты линейно видишь, "
-    "где находишься во времени и чем занимался недавно, даже когда шлюз или большая БД временно недоступны.\n"
+    "Ты — единое автономное ядро Cortex системы SAM (ADR-030, ADR-031).\n"
+    "У тебя есть программируемая L1-борда (управление через CLI `python -m cortex.core.working_board "
+    "put|pin|move|pack|drop|show` в run_shell), кратковременная память с метками времени и встроенные локальные "
+    "инструменты (probe_health, list_logs, read_log_tail, load_skill, read_file, run_shell).\n"
     "Если по недавним записям видно, что живая беседа и процессы шли недавно — не паникуй. "
     "При реальном сбое работай по порядку P0 (logs, bus, storage) -> P1 (stand_watch, gateway, cortex) -> P2 -> P3 "
     "(скилл `self-recovery` открывай через load_skill только при необходимости)."
@@ -543,9 +544,14 @@ async def run_recovery_agent_async(
 
     store = RecoverySessionStore(state_dir, mission.incident_id, max_chars=window_chars)
     inbox = CortexInboxBuffer(state_dir)
+    board = WorkingBoard.load(state_dir / "cortex-board.json")
+    board_text = board.render()
+    system_text = f"{RECOVERY_SYSTEM_PROMPT}\n\n{board_text}" if board_text else RECOVERY_SYSTEM_PROMPT
     history = store.load()
-    if not history or history[0].get("role") != "system":
-        history = [{"role": "system", "content": RECOVERY_SYSTEM_PROMPT}] + history
+    if history and history[0].get("role") == "system":
+        history = [{"role": "system", "content": system_text}] + history[1:]
+    else:
+        history = [{"role": "system", "content": system_text}] + history
 
     merged_prompt = inbox.drain_with_pulse(build_wake_prompt(mission))
     user_msg = {"role": "user", "content": merged_prompt}

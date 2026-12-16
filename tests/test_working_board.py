@@ -1,0 +1,106 @@
+"""Параметризованные тесты L1 WorkingBoard (единая очередь с pinned, бюджет, pack, move, CLI stdin)."""
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from cortex.core.working_board import BoardBudgetError, BoardError, WorkingBoard
+
+
+def test_working_board_pinned_survives_fifo_eviction_and_rejects_pinned_overflow() -> None:
+    board = WorkingBoard(max_chars=300)
+    board.put("sys_ref", "A" * 100, pinned=True, position="top")
+    board.put("old_note", "B" * 100, pinned=False)
+    board.put("mid_note", "C" * 100, pinned=False)
+    assert [s.id for s in board.slots] == ["sys_ref", "old_note", "mid_note"]
+
+    # Добавление нового блока вытесняет самый старый unpinned (`old_note`), но НЕ трогает `sys_ref`!
+    board.put("hot_focus", "D" * 100, pinned=True, position="bottom")
+    assert [s.id for s in board.slots] == ["sys_ref", "mid_note", "hot_focus"]
+
+    # Если пытаемся закрепить больше `max_chars` одними pinned -> честный BoardBudgetError без порчи состояния.
+    with pytest.raises(BoardBudgetError):
+        board.put("too_big", "E" * 200, pinned=True)
+    assert [s.id for s in board.slots] == ["sys_ref", "mid_note", "hot_focus"]
+
+
+@pytest.mark.parametrize(
+    "target_pos, expected_order",
+    [
+        ("top", ["c", "a", "b"]),
+        ("bottom", ["a", "b", "c"]),
+        (1, ["a", "c", "b"]),
+        (0, ["c", "a", "b"]),
+    ],
+)
+def test_working_board_move_positions(target_pos, expected_order: list[str]) -> None:
+    board = WorkingBoard(max_chars=1000)
+    board.put("a", "1")
+    board.put("b", "2")
+    board.put("c", "3")
+    board.move("c", target_pos)
+    assert [s.id for s in board.slots] == expected_order
+
+
+def test_working_board_pack_preserves_place_and_frees_budget() -> None:
+    board = WorkingBoard(max_chars=1000)
+    board.put("sys", "S" * 50, pinned=True)
+    board.put("file1", "X" * 200)
+    board.put("file2", "Y" * 200)
+    board.put("focus", "F" * 50, pinned=True)
+
+    board.pack(["file1", "file2"], "files_summary", "compact", pinned=False)
+    assert [s.id for s in board.slots] == ["sys", "files_summary", "focus"]
+    assert board.total_chars == 50 + len("compact") + 50
+
+
+def test_working_board_scrubs_secrets_persists_and_drops(tmp_path: Path) -> None:
+    path = tmp_path / "board.json"
+    board = WorkingBoard(path=path, max_chars=2000)
+    board.put("cfg", '{"api_key": "secret_value_12345"}', pinned=True)
+    assert board.save() is True
+
+    reloaded = WorkingBoard.load(path)
+    assert len(reloaded.slots) == 1
+    assert "secret_value_12345" not in reloaded.slots[0].content
+    assert "[секрет]" in reloaded.slots[0].content
+    assert reloaded.drop("cfg") is True
+    assert reloaded.slots == []
+
+    with pytest.raises(BoardError):
+        reloaded.move("nonexistent", "top")
+
+
+def test_working_board_cli_supports_multiline_stdin_put_move_pack_and_render(tmp_path: Path) -> None:
+    board_file = tmp_path / "cli-board.json"
+
+    def run_cli(*args: str, stdin_text: str | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-m", "cortex.core.working_board", "--file", str(board_file), *args],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+
+    multiline = 'def hello():\n    return "quoted \'text\' <xml> & $var"'
+    r1 = run_cli("put", "code_ref", "--pin", "--pos", "top", stdin_text=multiline)
+    assert r1.returncode == 0 and "PIN:code_ref" in r1.stdout
+
+    r2 = run_cli("put", "step1", "--content", "проверил логи")
+    r3 = run_cli("put", "step2", "--content", "поднял шлюз")
+    assert r2.returncode == 0 and r3.returncode == 0
+
+    r4 = run_cli("pack", "done_steps", "--ids", "step1,step2", "--summary", "логи проверены, шлюз поднят")
+    assert r4.returncode == 0 and "done_steps" in r4.stdout
+
+    r5 = run_cli("render")
+    assert r5.returncode == 0
+    assert "### [L1:PIN:code_ref]" in r5.stdout
+    assert 'return "quoted \'text\' <xml> & $var"' in r5.stdout
+    assert "### [L1:done_steps]" in r5.stdout
