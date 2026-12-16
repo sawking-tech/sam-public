@@ -1,11 +1,27 @@
-# Хранилище: MongoDB и Qdrant
+# Хранилище: SQLite, MongoDB и Qdrant
 
-MongoDB хранит источник правды, Qdrant — оглавление к фактам памяти. Коллекции лежат в базе `sam`. Документы памяти
-и их поиск описаны в [memory-search](../../features/memory/memory-search.md), здесь схема коллекций.
+По умолчанию источник правды — локальный файл SQLite (`data/sam.db`, `SAM_STORE=sqlite`, WAL + JSON1 + FTS5), а
+векторное оглавление фактов памяти — файловый Qdrant (`data/qdrant` при пустом `QDRANT_URL`). MongoDB
+(`SAM_STORE=mongo`) и сетевой Qdrant (`QDRANT_URL`) подключаются как опциональные провайдеры за той же границей
+(`gateway/storage.py`, [ADR-029](../../adr/029-zero-docker-local-storage.md)).
 
-Код: `gateway/repos/*` — CRUD с зависимостями, в тестах подменяется mongomock.
+Поиск по памяти описан в [memory-search](../../features/memory/memory-search.md), здесь схема сущностей.
 
-## Коллекции
+Код: `gateway/storage.py` (фабрика `StorageBundle`), `gateway/sqlite_store.py` (`SqliteStore`, `RLock`, `WAL`,
+`BEGIN IMMEDIATE` для межпроцессных блокировок), `gateway/repos/` и `gateway/repos/sqlite/`.
+
+## C4-схема хранилища
+
+```mermaid
+flowchart LR
+    GW["Gateway / Repos contract"] --> Factory["gateway/storage.py (StorageBundle)"]
+    Factory -->|"SAM_STORE=sqlite (default)"| SQLite["data/sam.db\n(SQLite WAL + JSON1 + FTS5)"]
+    Factory -->|"SAM_STORE=mongo (optional)"| Mongo["MongoDB (sam)"]
+    RAG["gateway/rag.py"] -->|"QDRANT_URL пуст (default)"| QFile["data/qdrant (file mode)"]
+    RAG -->|"QDRANT_URL задан"| QNet["Qdrant Server (:6333)"]
+```
+
+## Таблицы и коллекции
 
 | Коллекция | Содержимое | Срок жизни |
 |---|---|---|

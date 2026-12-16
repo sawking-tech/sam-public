@@ -17,9 +17,9 @@ description: Как я выбираю среду исполнения и мин�
 |---|---|---|
 | Ввод файлов и контента | `<input type="file">`, drag-and-drop, вставка из буфера (`FileReader`, `arrayBuffer`) — картинки, PDF, CSV, текст | Только файлы, выбранные пользователем |
 | Генерация и скачивание файлов | `<a download href="blob:...">` (через `allow-downloads`) — CSV, JSON, PNG, SVG, PDF, Markdown, архивы | Скачивание в браузере, без прямого доступа к ФС |
-| JSON-состояние | `GET`/`POST`/`PUT` на `sam-state.json` (`data/apps/<id>/data/state.json`) | До 1 МБ, переживает `app_update` |
-| Файлы и бинари | `GET`/`PUT`/`POST`/`DELETE` на `sam-data/<path>` и `GET sam-data/` (текст, JSON, PNG, PDF, бинари) | До 10 МБ на файл, 50 МБ на приложение |
-| Настройки пользователя | Поле `settings` в `app_make`, чтение из `sam-settings.json` | Меняются в панели `/apps` без правки кода |
+| JSON-состояние | `await SAMApp.state.get()` / `set(obj)` через `app-client.js` (`postMessage` -> `data/state.json`) | До 1 МБ, без `NaN`/`Infinity`, переживает `app_update` |
+| Файлы и бинари | `await SAMApp.data.list()` / `get(path)` / `put(path, data)` / `delete(path)` (`data/files/<path>`) | До 10 МБ на файл, 50 МБ на приложение |
+| Настройки пользователя | Поле `settings` в `app_make`, чтение через `await SAMApp.settings.get()` | Меняются в панели `/apps` без правки кода |
 | Графика и вычисления | Canvas 2D, SVG, WebGL, Web Workers, клиентский WASM | 0 контейнеров, мгновенный старт |
 
 На `runtime: "docker"` (уровни 2 и 3) перехожу, только когда нужен серверный процесс, пакеты Python/Node/C#/Rust/Go, фоновая работа или своя БД.

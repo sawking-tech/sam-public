@@ -29,7 +29,7 @@
 | `agent_loop.py`, `runner.py`, `worker.py`, `worker_session.py`, `worker_partial.py` | цикл агента и жизнь задачи: ход, воркер, воскрешение, частичный итог |
 | `agent_budget.py`, `agent_levels.py`, `task_class.py`, `model_choice.py`, `model_picker.py`, `model_catalog.py`, `model_profiles.py`, `model_stats.py`, `model_learning.py`, `model_report.py` | модель под задачу: шаги, метка, подбор по цене и вероятности успеха |
 | `tools/` | реализации инструментов: `*_impl(params, deps)` на каждый инструмент модели |
-| `repos/` | доступ к Mongo: сессии, память, архив, души, токены, запуски задач |
+| `repos/` | слой хранения (SQLite по умолчанию и MongoDB опционально): сессии, память, архив, души, токены, запуски задач |
 | `prompts/` | сборка системных промптов: душа, инструкции, личный слой, голос, ведущий |
 | `acp/` | клиент ACP: внешний агент за протоколом |
 | `cortex_workers.py` | агенты SAM в сессиях Cortex |
@@ -108,7 +108,7 @@ flowchart LR
 ```
 gateway/      шлюз и всё, что он делает
  tools/      инструменты модели
- repos/      доступ к Mongo
+ repos/      хранилище (SQLite и MongoDB)
  prompts/     сборка промптов
  acp/       клиент ACP
  static/      монитор, каркас, страницы
