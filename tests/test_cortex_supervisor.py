@@ -43,8 +43,8 @@ def test_break_glass_granted_on_bus_failure_and_revoked_on_channel_return():
     assert st.lease is not None and st.lease.active is True and st.lease.audit_required is True
     mission_id = st.lease.mission_id
 
-    # Повторный тик держит ту же одну миссию
-    assert decide_recovery("gateway", False, 110.0, st, bus_healthy=False, channel_to_human_alive=False) == Action.BREAK_GLASS
+    # Повторный тик держит ту же одну миссию и не флудит шину повторным BREAK_GLASS
+    assert decide_recovery("gateway", False, 110.0, st, bus_healthy=False, channel_to_human_alive=False) == Action.NONE
     assert st.lease.mission_id == mission_id
 
     # Канал и шина вернулись -> права автоматически снимаются
@@ -99,10 +99,12 @@ def test_emit_bus_event_writes_jsonl_to_single_bus(tmp_path):
 
 
 def test_stand_watch_supervisor_bridge_escalates_and_emits_anomalies(tmp_path):
+    from cortex.supervisor import hand_off_to_cortex, is_blackholed_for_supervisor, release_to_supervisor
     from scripts import stand_watch
 
     (tmp_path / "gateway").mkdir()
     (tmp_path / "gateway" / "tool_policy.json").write_text('{"deny": ["rm -rf"]}', encoding="utf-8")
+    bus_dir = tmp_path / "bus"
 
     now = [100.0]
     events: list[dict] = []
@@ -110,16 +112,22 @@ def test_stand_watch_supervisor_bridge_escalates_and_emits_anomalies(tmp_path):
         repo_root=tmp_path,
         policy=EscalationPolicy(max_restarts=1, base_backoff_s=5.0, max_backoff_s=10.0),
         emit=lambda ev: events.append(ev) or True,
+        read_log=lambda comp: f"tail:{comp}",
+        hand_off=lambda comp, reason: hand_off_to_cortex(comp, reason, bus_dir=bus_dir, now=now[0]),
+        is_blackholed=lambda comp: is_blackholed_for_supervisor(comp, bus_dir=bus_dir),
         clock=lambda: now[0],
         log=lambda _: None,
     )
 
     # Попытка 1 (RESTART) -> в шину эскалации ещё не пишем
     assert bridge.tick({"gateway": "up", "mcp": "down"}) == []
-    # Попытка 2 (исчерпали max_restarts=1) -> ESCALATE_CORTEX
+    # Попытка 2 (исчерпали max_restarts=1) -> ESCALATE_CORTEX + перевод mcp в helpless (блэкхол)
     now[0] = 110.0
     out = bridge.tick({"gateway": "up", "mcp": "down"})
     assert len(out) == 1 and out[0]["type"] == "escalate_cortex" and out[0]["component"] == "mcp"
+    assert out[0]["log_tail"] == "tail:mcp"
+    assert is_blackholed_for_supervisor("mcp", bus_dir=bus_dir) is True
+    assert is_blackholed_for_supervisor("gateway", bus_dir=bus_dir) is False
 
     # Повреждение контура при упавшем шлюзе -> security_anomaly + BREAK_GLASS
     now[0] = 120.0
@@ -128,7 +136,8 @@ def test_stand_watch_supervisor_bridge_escalates_and_emits_anomalies(tmp_path):
     assert {"security_anomaly", "break_glass"} <= types
     assert bridge.state.lease is not None and bridge.state.lease.active is True
 
-    # Канал и чистота вернулись -> BreakGlassLease автоматически снят
+    # Cortex явно взводит надзор обратно -> канал и чистота вернулись -> BreakGlassLease снят
+    release_to_supervisor(release_all=True, bus_dir=bus_dir, now=125.0)
     now[0] = 130.0
     bridge.tick({"gateway": "up", "mcp": "up"}, dirty_paths=())
     assert bridge.state.lease.active is False
