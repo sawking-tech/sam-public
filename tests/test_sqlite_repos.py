@@ -235,3 +235,27 @@ def test_session_repo_contract(backend):
     assert repo.clear_summaries("s1") == 1
     assert repo.delete_last_exchange("s1") == 1
     assert repo.distinct_session_ids() == ["s1"]
+
+
+def test_session_repo_upsert_summary_strips_stale_tool_and_linger_fields(backend):
+    kind, handle = backend
+    repo = SessionRepo(handle) if kind == "mongo" else SqliteSessionRepo(handle)
+    t0 = datetime(2026, 12, 17, 21, 45, tzinfo=timezone.utc)
+    doc = {
+        "session_id": "s_clean",
+        "role": "tool",
+        "content": "# self-recovery",
+        "timestamp": t0,
+        "msg_id": "tool-linger-1",
+        "linger": True,
+        "tool_name": "load_skill",
+        "tool_args": {"name": "self-recovery"},
+        "tool_calls": [{"function": {"name": "load_skill"}}],
+    }
+    repo.insert(doc)
+    stored = repo.get_all_for_compression("s_clean")[0]
+    repo.upsert_summary(stored["_id"], "Сводка этапа", "21:45", "21:46", "2026-12-17 21:45 - 21:46")
+    updated = repo.get_all_for_compression("s_clean")[0]
+    assert updated["role"] == "summary"
+    for stale in ("linger", "tool_name", "tool_args", "tool_calls"):
+        assert stale not in updated

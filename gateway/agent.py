@@ -3336,6 +3336,20 @@ def _on_session_change(session_id: str, llm_config: dict) -> None:
     _current_llm = llm_config
 
 
+BOARDS_DIR = Path(os.getenv("SAM_BOARDS_DIR", str(Path(__file__).resolve().parent.parent / "data" / "boards")))
+
+
+def _load_session_board(session_id: str):
+    """Лениво загружает L1 WorkingBoard сессии, только если её JSON-файл уже создан."""
+    from cortex.core.working_board import WorkingBoard
+
+    safe_sid = re.sub(r"[^a-zA-Z0-9._-]", "_", (session_id or "default").strip() or "default")
+    path = BOARDS_DIR / f"{safe_sid}.json"
+    if not path.is_file():
+        return None
+    return WorkingBoard.load(path)
+
+
 def _get_runner_deps(session_id: str = "default") -> _runner_module.RunnerDeps:
     return _runner_module.RunnerDeps(
         event_bus=event_bus,
@@ -3353,6 +3367,7 @@ def _get_runner_deps(session_id: str = "default") -> _runner_module.RunnerDeps:
         own_work=_own_work,
         native_tool_history=_native_tool_history,
         voice_limits_for=_is_voice_session,
+        get_board=_load_session_board,
     )
 
 

@@ -31,7 +31,7 @@ from . import token_usage
 from .env import env_float, env_int
 from .event_bus import LINGER
 from .repos.session_repo import SUMMARY_CHANNEL, THOUGHTS_CHANNEL
-from .runner import LINGER_TURNS
+from .runner import LINGER_TURNS, linger_skill_key, linger_turn_weight
 from .speech_meta import strip_meta
 from .spoken_history import strip_fate_mark
 
@@ -58,6 +58,8 @@ GROUP_MIN = 2
 GROUP_MAX = 4
 DEFAULT_GROUP_SIZE = 3
 IGNORED_OFFTOPIC = "оффтоп/неважное при сжатии"
+# Пропускает короткие филлеры/оффтоп вроде «ага» или «Оффтоп_2 ага, просто мимо прохожу» (33 зн.), но защищает критику и команды.
+USER_IGNORE_MAX_CHARS = env_int("SAM_COMPRESS_USER_IGNORE_MAX_CHARS", 40)
 
 COMPRESS_KEEP = 20
 COMPRESS_CHUNK = 4
@@ -223,10 +225,15 @@ def has_talk(chunk: list[dict]) -> bool:
 
 
 def _linger_alive(messages: list[dict], i: int, turns: int = LINGER_TURNS) -> bool:
-    """Тело скилла ещё живо в контексте хода (runner.lingering): после него меньше turns реплик человека."""
-    if not messages[i].get(LINGER):
+    """Тело скилла ещё живо в контексте хода (runner.lingering): после него < turns ходов (и talk-сводок) и нет свежего дубля."""
+    cur = messages[i]
+    if not cur.get(LINGER):
         return False
-    return sum(1 for m in messages[i + 1:] if m.get("role") == "user") < turns
+    tail = messages[i + 1:]
+    if sum(linger_turn_weight(m) for m in tail) >= turns:
+        return False
+    key = linger_skill_key(cur)
+    return not any(m.get(LINGER) and linger_skill_key(m) == key for m in tail)
 
 
 def _brief_tool_args(args: dict | None, max_chars: int = TOOL_ARG_BRIEF_CHARS) -> str:
@@ -1372,6 +1379,55 @@ def merge_items_manual(
     }
 
 
+def _is_protected_user_ignore(items: list[dict], idx: int) -> bool:
+    """Защищает содержательные реплики user (критику, вопросы, URL, команды) от ложного ignore."""
+    m = items[idx]
+    if m.get("role") != "user":
+        return False
+    text = strip_fate_mark(m.get("content") or "").strip()
+    if not text:
+        return False
+    low = text.lower()
+    if any(
+        j != idx
+        and items[j].get("role") == "user"
+        and strip_fate_mark(items[j].get("content") or "").strip().lower() == low
+        for j in range(len(items))
+    ):
+        return False
+    return len(text) > USER_IGNORE_MAX_CHARS or "?" in text or "http://" in low or "https://" in low
+
+
+def _rescue_protected_ignores(plan: SlicePlan, items: list[dict]) -> SlicePlan:
+    """Возвращает защищённые user-реплики из plan.ignore в ближайшие хронологические группы."""
+    rescued = [idx for idx in plan.ignore if _is_protected_user_ignore(items, idx)]
+    if not rescued:
+        return plan
+    rescued_set = set(rescued)
+    keep_ignore = [idx for idx in plan.ignore if idx not in rescued_set]
+    groups = [list(g) for g in plan.groups] or [[]]
+    for idx in sorted(rescued):
+        best_gi = min(
+            range(len(groups)),
+            key=lambda gi: min((abs(x - idx) for x in groups[gi]), default=0),
+        )
+        groups[best_gi].append(idx)
+        groups[best_gi].sort()
+    normalized: list[list[int]] = []
+    for g in groups:
+        if not g:
+            continue
+        while len(g) > GROUP_MAX:
+            split_at = max(GROUP_MIN, len(g) // 2)
+            if len(g) - split_at > GROUP_MAX:
+                split_at = min(GROUP_MAX, len(g) - GROUP_MIN)
+            normalized.append(g[:split_at])
+            g = g[split_at:]
+        normalized.append(g)
+    normalized.sort(key=lambda g: g[0])
+    return SlicePlan(ignore=keep_ignore, groups=normalized, ignore_blocks=plan.ignore_blocks, defer=plan.defer)
+
+
 async def _plan_slice(
     items: list[dict],
     src_level: int,
@@ -1388,7 +1444,7 @@ async def _plan_slice(
                 raw = await planner(items, src_level, dst_level, llm_config)
             checked = validate_ai_plan(raw, len(items), block_counts=block_counts)
             if checked is not None:
-                return checked
+                return _rescue_protected_ignores(checked, items) if src_level == 0 else checked
             if raw is not None:
                 print(f"[Compress/plan] B{src_level}->B{dst_level} rejected raw_plan={raw!r}, fallback")
         except Exception as e:
@@ -1406,16 +1462,60 @@ def _pick_force_evict(items: list[dict], evict_pct: int) -> list[dict]:
     return evicted if len(evicted) >= GROUP_MIN else list(items[:GROUP_MIN])
 
 
-def _select_b0_eviction(b0: list[dict], spec: BucketSpec, *, total_msgs: int, total_limit: int, force: bool) -> list[dict]:
+def _select_b0_eviction(
+    b0: list[dict],
+    spec: BucketSpec,
+    *,
+    total_msgs: int,
+    total_limit: int,
+    force: bool,
+    all_msgs: list[dict] | None = None,
+) -> list[dict]:
     """Отбирает старую порцию из B0 для сброса в B1 с учётом живых linger-скиллов до общего потолка."""
     if force:
         return _pick_force_evict(b0, spec.evict_pct)
     evicted, _ = split_evict_slice(b0, spec.evict_pct, keep_min=KEEP_MIN)
+    warm_b0 = all_msgs is not None and len(all_msgs) > len(b0)
+    if warm_b0 and len(b0) > spec.max_msgs:
+        # При переполнении тёплого B0 по числу сообщений выталкиваем не меньше избытка сверх квоты, не заходя в KEEP_MIN.
+        max_evict = max(0, len(b0) - KEEP_MIN)
+        need = min(max_evict, len(b0) - spec.max_msgs)
+        if len(evicted) < need and need > 0:
+            taken = need
+            if taken < max_evict:
+                seam = (b0[taken - 1].get("role"), b0[taken].get("role"))
+                if seam in (("user", "assistant"), ("tool_call", "tool")):
+                    taken += 1
+            evicted = b0[:taken]
     if not evicted or total_msgs > total_limit:
         return evicted
-    filtered = [m for idx, m in enumerate(evicted) if not _linger_alive(b0, idx)]
-    if filtered:
+    ref_msgs = all_msgs if all_msgs is not None else b0
+    ref_by_id = {m["_id"]: i for i, m in enumerate(ref_msgs) if m.get("_id") is not None}
+    ref_by_obj = {id(m): i for i, m in enumerate(ref_msgs)}
+
+    def _is_alive(m: dict) -> bool:
+        mid = m.get("_id")
+        idx = ref_by_id.get(mid) if mid is not None else None
+        if idx is None:
+            idx = ref_by_obj.get(id(m))
+        return idx is not None and _linger_alive(ref_msgs, idx)
+
+    if not any(_is_alive(m) for m in evicted):
+        return evicted
+
+    filtered = [m for m in evicted if not _is_alive(m)]
+    if len(filtered) >= GROUP_MIN:
         return filtered
+    if len(filtered) == 1:
+        extra_pool = b0[len(evicted):max(len(evicted), len(b0) - KEEP_MIN)]
+        extra = [m for m in extra_pool if not _is_alive(m)]
+        if extra:
+            return filtered + extra[: GROUP_MIN - 1]
+        return filtered if (warm_b0 and len(b0) > spec.max_msgs) else []
+    if warm_b0 and len(b0) > spec.max_msgs:
+        pool = [m for m in b0[:max(0, len(b0) - KEEP_MIN)] if not _is_alive(m)]
+        if len(pool) >= GROUP_MIN:
+            return pool
     return evicted
 
 
@@ -1475,9 +1575,12 @@ async def _evict_b0_to_b1(
     on_forget: Callable[[str, list[dict]], Awaitable[list]] | None,
     prior_chains: dict[str, list[str]],
     call_state: dict[str, int],
+    all_msgs: list[dict] | None = None,
 ) -> tuple[int, list[dict]]:
     """Сжимает старые 60% бакета B0 в новые сводки уровня 1 (правый край B1), не трогая старый B1."""
-    evicted = _select_b0_eviction(b0, spec, total_msgs=total_msgs, total_limit=total_limit, force=force)
+    evicted = _select_b0_eviction(
+        b0, spec, total_msgs=total_msgs, total_limit=total_limit, force=force, all_msgs=all_msgs,
+    )
     if not evicted:
         return 0, []
 
@@ -1963,7 +2066,7 @@ async def compress_session_history(
                 summarizer=summarizer, thought_summarizer=thought_summarizer,
                 is_trivial_summary=is_trivial_summary, planner=planner,
                 event_emit=event_emit, on_forget=on_forget,
-                prior_chains=prior_chains, call_state=call_state,
+                prior_chains=prior_chains, call_state=call_state, all_msgs=all_msgs,
             )
             if cnt > 0:
                 compressed_msgs += cnt
@@ -2004,7 +2107,7 @@ async def compress_session_history(
                     summarizer=summarizer, thought_summarizer=thought_summarizer,
                     is_trivial_summary=is_trivial_summary, planner=planner,
                     event_emit=event_emit, on_forget=on_forget,
-                    prior_chains=prior_chains, call_state=call_state,
+                    prior_chains=prior_chains, call_state=call_state, all_msgs=all_msgs,
                 )
                 if cnt > 0:
                     compressed_msgs += cnt

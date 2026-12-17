@@ -297,6 +297,8 @@ class SqliteSessionRepo:
             if row is None:
                 return
             doc = loads_doc(row["doc"])
+            for k in ("linger", "tool_name", "tool_args", "tool_calls"):
+                doc.pop(k, None)
             doc.update({
                 "role": "summary",
                 "content": self._scrub(summary_text),

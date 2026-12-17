@@ -49,6 +49,7 @@ NO_NOTES_LINE = "Заметок основной модели о разгово�
 # снова - модель зовёт load_skill. Шесть - разговор о деле обычно укладывается, а каждый ход не платит за тело вечно
 LINGER_TURNS = env_int("SAM_SKILL_LINGER_TURNS", 6)
 LINGER_HEADER = "[итог {name}]"
+LINGER_SKILL_KEY_CHARS = 80
 
 # Реплика SAM текстом в монитор (note основной модели): модель видит, что это не звучало. Метка в скобках
 # короче 40 знаков - если модель повторит её в речи, voice_turn.drop_marks её срежет
@@ -137,6 +138,8 @@ class RunnerDeps:
     native_tool_history: Callable[[dict], bool] = lambda cfg: cfg.get("prompt_format") not in ("harmony",)
     # Голосовые ограничения длины и латиницы применяются только к голосовым сессиям; в текстовых остаются CJK и зацикливание
     voice_limits_for: Callable[[str], bool] = lambda sid: True
+    # L1 WorkingBoard сессии (None = не подключена; передаётся в build_messages и тикает TTL после хода)
+    get_board: Callable[[str], Any] | None = None
 
 
 # Старые tool-имена → новые agent-имена. Если в session history (Mongo)
@@ -420,15 +423,36 @@ def prompt_parts(
     )
 
 
+def linger_skill_key(m: dict) -> tuple[str, str]:
+    """Ключ тела скилла для дедупа в истории: (tool_name, первая непустая строка)."""
+    first = next((ln.strip() for ln in (m.get("content") or "").splitlines() if ln.strip()), "")
+    return (m.get("tool_name") or "", first[:LINGER_SKILL_KEY_CHARS])
+
+
+def linger_turn_weight(m: dict) -> int:
+    """Сколько user-ходов представляет запись: сырой user = 1, talk-сводка = max(1, source_msgs // 2)."""
+    role = m.get("role")
+    if role == "user":
+        return 1
+    if role == "summary" and m.get(SUMMARY_CHANNEL) != THOUGHTS_CHANNEL:
+        return max(1, int(m.get("source_msgs") or 2) // 2)
+    return 0
+
+
 def lingering(history: list, turns: int) -> set[int]:
-    """Индексы итогов с пометкой linger, после которых реплик человека меньше turns: они ещё в контексте."""
-    alive, users_after = set(), 0
+    """Индексы итогов с пометкой linger, после которых ходов (включая talk-сводки) меньше turns и без свежего дубля."""
+    alive: set[int] = set()
+    seen_skills: set[tuple[str, str]] = set()
+    turns_after = 0
     for i in range(len(history) - 1, -1, -1):
         h = history[i]
-        if h.get("role") == "user":
-            users_after += 1
-        elif h.get("role") == "tool" and h.get("linger") and users_after < turns:
-            alive.add(i)
+        turns_after += linger_turn_weight(h)
+        if h.get("role") == "tool" and h.get("linger"):
+            key = linger_skill_key(h)
+            if key not in seen_skills:
+                seen_skills.add(key)
+                if turns_after < turns:
+                    alive.add(i)
     return alive
 
 
@@ -591,7 +615,8 @@ async def _run_turn(
         print(f"[Runner] RAG: {len(rag)} chars")
 
     archive = await archive_for(deps, session_id, message, recall_history.ARCHIVE_TIMEOUT_S)
-    messages = build_messages(deps, session_id, message, history, rag, llm_config, archive=archive)
+    board = deps.get_board(session_id) if deps.get_board is not None else None
+    messages = build_messages(deps, session_id, message, history, rag, llm_config, archive=archive, board=board)
     print(f"[Runner] messages built: {len(messages)} (system+history+user)")
 
     # Multimodal: если в этом turn пришли картинки (drag/paste/attach в
@@ -741,4 +766,11 @@ async def _run_turn(
         **({IGNORE: ignore} if ignore else {}),
         "system": (_system_call and not final) or not persist_reply,
     })
+    if board is not None and not _system_call:
+        had_ttl = any(getattr(s, "pin_zone", "") == "bottom" and getattr(s, "ttl_turns", None) is not None for s in board.slots)
+        expired = board.tick_turn()
+        if had_ttl or expired:
+            board.save()
+        if expired:
+            print(f"[Runner] board pin_down TTL expired ({session_id}): {expired}")
     return final

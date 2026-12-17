@@ -249,19 +249,22 @@ class ContextThreadRepo:
         try:
             self.col.update_one(
                 {"_id": msg_id},
-                {"$set": {
-                    "role": "summary",
-                    "content": self._scrub(summary_text),
-                    "time_from": time_from,
-                    "time_to": time_to,
-                    "time_range": time_range,
-                    "is_summary": True,
-                    "compression_level": compression_level,
-                    **({SUMMARY_CHANNEL: channel} if channel else {}),
-                    **({"ts_from": ts_from} if ts_from else {}),
-                    **({"ts_to": ts_to} if ts_to else {}),
-                    **({"source_msgs": int(source_msgs)} if source_msgs else {}),
-                }},
+                {
+                    "$set": {
+                        "role": "summary",
+                        "content": self._scrub(summary_text),
+                        "time_from": time_from,
+                        "time_to": time_to,
+                        "time_range": time_range,
+                        "is_summary": True,
+                        "compression_level": compression_level,
+                        **({SUMMARY_CHANNEL: channel} if channel else {}),
+                        **({"ts_from": ts_from} if ts_from else {}),
+                        **({"ts_to": ts_to} if ts_to else {}),
+                        **({"source_msgs": int(source_msgs)} if source_msgs else {}),
+                    },
+                    "$unset": {"linger": "", "tool_name": "", "tool_args": "", "tool_calls": ""},
+                },
             )
         except Exception:
             pass

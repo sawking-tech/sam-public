@@ -443,3 +443,67 @@ async def test_runaway_bad_head_retries_once_with_smart_model():
     assert out == clean
     [event] = deps.event_bus.by_name("assistant_reply")
     assert event["content"] == clean and IGNORE not in event
+
+
+@pytest.mark.parametrize("tail, expected_alive_indices", [
+    ([{"role": "summary", "content": "диалог", "source_msgs": 4}] * 3, set()),
+    ([{"role": "summary", "content": "мысли", "summary_channel": "thoughts", "source_msgs": 10},
+      {"role": "user", "content": "повтори"}], {0}),
+    ([{"role": "tool", "tool_name": "load_skill", "content": "Скилл radar: radar_where(person)\nновая версия", "linger": True}], {1}),
+], ids=["talk-summaries-expire", "thoughts-summary-ignored", "duplicate-skill-keeps-newest"])
+def test_lingering_counts_talk_summaries_and_dedups_same_skill(tail, expected_alive_indices):
+    history = [SKILL, *tail]
+    assert runner.lingering(history, turns=runner.LINGER_TURNS) == expected_alive_indices
+
+
+async def test_run_turn_injects_pin_down_and_ticks_ttl_only_on_user_turns(tmp_path):
+    from cortex.core.working_board import PIN_BOTTOM, PIN_NONE, WorkingBoard
+
+    board_path = tmp_path / "workpc.json"
+    board = WorkingBoard(path=board_path, max_chars=8_000)
+    board.pin_down("editing_file", "line1()\nline2()", ttl_turns=2)
+    board.save()
+
+    seen_messages = []
+
+    async def _llm():
+        return {"source": "test", "model": "tm", "prompt_format": "standard"}
+
+    async def _guard(msg, cfg):
+        return True
+
+    async def _loop(messages, cfg, names, session_id="default", max_turns=20):
+        seen_messages.append(messages)
+        return "принято", set()
+
+    deps = runner.RunnerDeps(
+        event_bus=FakeEventBus(),
+        get_best_llm=_llm,
+        get_session_history=lambda sid, limit: [],
+        get_rag_context=lambda q, limit: "",
+        guard_check=_guard,
+        agent_loop=_loop,
+        system_prompt="ROOT SYS",
+        main_tool_names=["remember"],
+        speech_of=transparent_speech,
+        get_board=lambda sid: WorkingBoard.load(board_path),
+    )
+
+    # Системный вызов видит pin_down в хвосте, но НЕ тикает TTL
+    await runner.run_turn(deps, "[TASK_DONE:t1] ок", device_id="workpc", _system_call=True)
+    reloaded = WorkingBoard.load(board_path)
+    assert reloaded.slots[0].ttl_turns == 2 and reloaded.slots[0].pin_zone == PIN_BOTTOM
+    assert "<pinned_bottom>" in seen_messages[0][-1]["content"]
+    assert "editing_file" not in seen_messages[0][0]["content"]
+
+    # Первый пользовательский ход уменьшает ttl_turns 2 -> 1
+    await runner.run_turn(deps, "поправь строку 2", device_id="workpc")
+    reloaded = WorkingBoard.load(board_path)
+    assert reloaded.slots[0].ttl_turns == 1 and reloaded.slots[0].pin_zone == PIN_BOTTOM
+    assert seen_messages[1][0] == seen_messages[0][0]
+
+    # Второй пользовательский ход размораживает слот в обычный blob
+    await runner.run_turn(deps, "проверь ещё", device_id="workpc")
+    reloaded = WorkingBoard.load(board_path)
+    assert reloaded.slots[0].pin_zone == PIN_NONE and reloaded.slots[0].pinned is False
+    assert reloaded.slots[0].ttl_turns is None

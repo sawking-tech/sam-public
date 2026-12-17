@@ -183,7 +183,8 @@ async def run_voice_turn(
                                            line=line, capabilities=deps.capabilities(), prepared=prepared)
         else:
             archive = await archive_for(rd, session_id, text, recall_history.ARCHIVE_TIMEOUT_S)
-            messages = build_messages(rd, session_id, text, context, rag, llm_config, archive=archive)
+            board = rd.get_board(session_id) if rd.get_board is not None else None
+            messages = build_messages(rd, session_id, text, context, rag, llm_config, archive=archive, board=board)
             _add_notes(messages, deps.notes(session_id))
         handoff = fast and deps.responder_for(text) == phrase_class.MAIN
         if handoff and verdict.to == addressee.ME and deps.pause is not None:

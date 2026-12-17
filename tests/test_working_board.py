@@ -124,3 +124,74 @@ def test_working_board_cli_supports_multiline_stdin_put_move_pack_and_render(tmp
     assert "### [L1:PIN:code_ref]" in r5.stdout
     assert 'return "quoted \'text\' <xml> & $var"' in r5.stdout
     assert "### [L1:done_steps]" in r5.stdout
+
+
+def test_working_board_pin_down_budget_fifo_survival_and_ttl_tick() -> None:
+    from cortex.core.working_board import BoardSlot, PIN_BOTTOM, PIN_NONE, PIN_TOP
+
+    board = WorkingBoard(
+        max_chars=380,
+        max_pinned_chars=150,
+        max_pinned_slots=2,
+        max_pinned_bottom_chars=160,
+        max_pinned_bottom_slots=2,
+    )
+    board.put("top_ref", "T" * 60, pinned=True, position="top")
+    board.put("old_blob", "B" * 150, pinned=False)
+    board.put("mid_blob", "M" * 150, pinned=False)
+
+    # pin_down защищён от FIFO-вытеснения и не попадает в render_pinned / render_blobs
+    hot = board.pin_down("hot_file", "F" * 120, ttl_turns=2)
+    assert hot.pinned is True and hot.pin_zone == PIN_BOTTOM and hot.ttl_turns == 2
+    assert [s.id for s in board.slots] == ["top_ref", "mid_blob", "hot_file"]
+    assert "### [PIN:hot_file]" not in board.render_pinned()
+    assert "### [BLOB:hot_file]" not in board.render_blobs()
+    assert "hot_file" not in board.render_pinned()
+    assert "### [PIN_DOWN:hot_file (ttl=2)]" in board.render_pinned_bottom()
+    assert "PIN_DOWN:hot_file(120,ttl=2)" in board.toc()
+    assert "pin_down 120/160 (1/2)" in board.pressure_summary()
+
+    # Отдельная квота pin_down: превышение max_pinned_bottom_chars даёт BoardBudgetError без порчи состояния
+    with pytest.raises(BoardBudgetError):
+        board.pin_down("hot_2", "G" * 50)
+    assert [s.id for s in board.slots] == ["top_ref", "mid_blob", "hot_file"]
+
+    # clear_blobs сохраняет как PIN_TOP, так и PIN_BOTTOM
+    assert board.clear_blobs() == 1
+    assert [s.id for s in board.slots] == ["top_ref", "hot_file"]
+
+    # tick_turn уменьшает ttl и автоматически размораживает слот на 0 -> PIN_NONE
+    assert board.tick_turn() == []
+    assert board.slots[1].ttl_turns == 1 and board.slots[1].pin_zone == PIN_BOTTOM
+    assert board.tick_turn() == ["hot_file"]
+    assert board.slots[1].pinned is False and board.slots[1].pin_zone == PIN_NONE and board.slots[1].ttl_turns is None
+
+    # Обратная совместимость старого формата снимка без pin_zone
+    legacy = BoardSlot.from_dict({"id": "old", "content": "abc", "pinned": True})
+    assert legacy.pin_zone == PIN_TOP and legacy.pinned is True
+    with pytest.raises(BoardError):
+        board.put("bad", "x", pinned=True, ttl_turns=2)
+
+
+def test_working_board_cli_pin_down_and_tick(tmp_path: Path) -> None:
+    board_file = tmp_path / "pin-down-board.json"
+
+    def run_cli(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-m", "cortex.core.working_board", "--file", str(board_file), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+
+    assert run_cli("put", "draft", "--content", "v1").returncode == 0
+    r_down = run_cli("pin-down", "draft", "--ttl", "1")
+    assert r_down.returncode == 0 and "PIN_DOWN:draft(2,ttl=1)" in r_down.stdout
+    r_put_down = run_cli("put", "live_cfg", "--content", "cfg v1", "--pin-down", "--ttl", "2")
+    assert r_put_down.returncode == 0 and "PIN_DOWN:live_cfg(6,ttl=2)" in r_put_down.stdout
+    r_tick = run_cli("tick")
+    assert r_tick.returncode == 0 and "expired=draft" in r_tick.stdout and "PIN_DOWN:live_cfg(6,ttl=1)" in r_tick.stdout
+    r_bad = run_cli("put", "bad", "--content", "x", "--pin", "--pin-down")
+    assert r_bad.returncode == 2

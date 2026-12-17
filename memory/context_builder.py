@@ -13,6 +13,7 @@
 - Динамический хвост (`role: user`, не ломает KV-кэш блоков `1..4`):
   - `5.  board_blobs` — незакреплённые слоты `WorkingBoard` (выводы тулзов, файлы, большие копипасты) + `toc()`
   - `6.  recommendations` — `rag`, `archive`, подсказки скиллов/тулзов (активно почти всегда, и в `alone`-workflow)
+  - `6b. pinned_bottom` — горячий фокус внизу (`pin_down`), редактируемый перед ходом без сброса KV-кэша [1..4]
   - `7.  turn_context` — `memory_pressure_line`, `time_line`, `session_break`, `own_work`, `dialogue_notes`, сообщение
 """
 from __future__ import annotations
@@ -22,7 +23,7 @@ from typing import Any, Iterable
 
 from common.env import env_int
 from cortex.core.task_compaction import offload_tool_result
-from cortex.core.working_board import WorkingBoard
+from cortex.core.working_board import PIN_TOP, WorkingBoard
 
 MODE_NORMAL = "normal"
 MODE_ISOLATED_WORKFLOW = "isolated_workflow"
@@ -165,6 +166,14 @@ def build_context_blocks(inp: ContextInput) -> list[ContextBlock]:
     if rec_parts:
         blocks.append(ContextBlock("6_recommendations", "user", "\n\n".join(rec_parts), cacheable=False))
 
+    # ── [6b] Горячий фокус внизу (PIN_BOTTOM, не сдвигает KV-кэш блоков 1..4) ─
+    if inp.board is not None:
+        pinned_bottom = inp.board.render_pinned_bottom()
+        if pinned_bottom:
+            blocks.append(
+                ContextBlock("6b_pinned_bottom", "user", f"<pinned_bottom>\n{pinned_bottom}\n</pinned_bottom>", cacheable=False)
+            )
+
     # ── [7] Контекст текущего хода ──────────────────────────────────────────
     tail_parts: list[str] = []
     pressure = memory_pressure_line(
@@ -235,7 +244,7 @@ def build_context_with_segments(inp: ContextInput) -> tuple[list[dict[str, Any]]
     idx.add_zone_texts(ZONE_THREAD, [str(m.get("content") or "") for m in turns], split=False)
 
     if inp.board is not None:
-        blob_texts = [s.content for s in inp.board.slots if not s.pinned]
+        blob_texts = [s.content for s in inp.board.slots if s.pin_zone != PIN_TOP]
         idx.add_zone_texts(ZONE_BOARD, blob_texts, split=True)
 
     assoc_texts = [t for t in (inp.rag, inp.archive, inp.tool_hints) if t and t.strip()]

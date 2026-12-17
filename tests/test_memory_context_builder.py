@@ -138,3 +138,57 @@ def test_pre_turn_evict_acked_removes_confirmed_ids_from_any_depth(tmp_path: Pat
     remaining = store.peek_tail(10)
     assert [r["id"] for r in remaining] == [ids[1], ids[3]]
     assert [r["content"] for r in remaining] == ["ответ 1", "ответ 2"]
+
+
+@pytest.mark.parametrize(
+    "pin_down_sequence",
+    [
+        ("v1 файла", "v2 с правкой", None),
+        ("alpha.py код", "beta.py новый файл", "gamma.py третья замена"),
+    ],
+    ids=["edit-same-file", "swap-edited-files"],
+)
+def test_pin_down_keeps_system_prefix_and_thread_byte_identical(pin_down_sequence) -> None:
+    """KV-кэш инвариант pin_down: правка, замена и снятие файла внизу НЕ меняют system и историю треда."""
+    board = WorkingBoard(max_chars=10_000)
+    board.put("sys_contract", "неизменный контракт", pinned=True)
+    chat = [{"role": "user", "content": "привет"}, {"role": "assistant", "content": "готов к работе"}]
+
+    def _snap(msg: str) -> list[dict]:
+        return build_context_messages(
+            ContextInput(
+                identity="Я SAM",
+                rules=("Не врать",),
+                household="Дом: Володя",
+                infra="CLI",
+                board=board,
+                summaries=("Ранняя сводка",),
+                chat_turns=chat,
+                rag="Факт из памяти",
+                time_line="2026-12-18 03:40",
+                message=msg,
+            )
+        )
+
+    board.pin_down("active_file", pin_down_sequence[0], ttl_turns=3)
+    m0 = _snap("шаг 0")
+    assert "### [PIN:sys_contract]" in m0[0]["content"]
+    assert "active_file" not in m0[0]["content"]
+    assert "<pinned_bottom>" in m0[-1]["content"]
+    assert pin_down_sequence[0] in m0[-1]["content"]
+    assert "### [BLOB:active_file]" not in m0[-1]["content"]
+    assert m0[-1]["content"].index("<pinned_bottom>") < m0[-1]["content"].index("шаг 0")
+
+    for step_idx, next_val in enumerate(pin_down_sequence[1:], start=1):
+        if next_val is None:
+            board.drop("active_file")
+        else:
+            board.pin_down("active_file", next_val)
+        mk = _snap(f"шаг {step_idx}")
+        assert mk[0] == m0[0]
+        assert mk[1:-1] == m0[1:-1]
+        if next_val is None:
+            assert "<pinned_bottom>" not in mk[-1]["content"]
+        else:
+            assert next_val in mk[-1]["content"]
+            assert pin_down_sequence[step_idx - 1] not in mk[-1]["content"]

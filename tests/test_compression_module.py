@@ -1026,3 +1026,115 @@ async def test_redundant_remember_tool_call_with_talk_does_not_spawn_duplicate_t
         assert len(thought_calls) == 0 and len(th_summaries) == 0
         archived = list(mongo_db.sessions_archive.find({"session_id": "s1"}))
         assert any(d.get("msg_id") == "m-tc1" for d in archived)
+
+
+@pytest.mark.parametrize("tail, expect_alive", [
+    ([{"role": "summary", "content": "talk", "source_msgs": 4}] * 3, False),
+    ([{"role": "summary", "content": "talk", "source_msgs": 12}], False),
+    ([{"role": "summary", "content": "thought", "summary_channel": "thoughts", "source_msgs": 10},
+      {"role": "user", "content": "привет"}], True),
+    ([{"role": "tool", "tool_name": "load_skill", "content": "# self-recovery\nтело 2", "linger": True}], False),
+], ids=["talk-summaries-expire", "single-big-talk-summary-expires", "thoughts-summary-does-not-expire", "newer-duplicate-expires-old"])
+def test_linger_alive_counts_talk_summaries_and_dedups_skills(tail, expect_alive):
+    skill = {"_id": "sk0", "role": "tool", "tool_name": "load_skill", "content": "# self-recovery\nтело 1", "linger": True}
+    msgs = [skill, *tail]
+    assert compression._linger_alive(msgs, 0) is expect_alive
+
+
+def test_select_b0_eviction_expires_linger_across_summaries_and_drains_warm_overflow():
+    spec = compression.BucketSpec(level=0, max_msgs=6, max_tokens=1200)
+    old_skill = {"_id": "sk0", "role": "tool", "tool_name": "load_skill", "content": "# self-recovery\nинструкция", "linger": True}
+    old_sum = [
+        {"_id": f"sum-{i}", "role": "summary", "content": "ранее", "compression_level": 1, "source_msgs": 4}
+        for i in range(3)
+    ]
+    # В B0 лишь 1 user после скилла, но в all_msgs после скилла ещё 3 talk-сводки -> скилл должен уйти
+    b0_with_expired_skill = [
+        old_skill,
+        {"_id": "u0", "role": "user", "content": "проверь стенд"},
+        {"_id": "a0", "role": "assistant", "content": "проверяю"},
+        {"_id": "u1", "role": "user", "content": "дальше"},
+        {"_id": "a1", "role": "assistant", "content": "готово"},
+    ]
+    all_msgs = [b0_with_expired_skill[0], *old_sum, *b0_with_expired_skill[1:]]
+    ev = compression._select_b0_eviction(b0_with_expired_skill, spec, total_msgs=8, total_limit=30, force=False, all_msgs=all_msgs)
+    assert any(m["_id"] == "sk0" for m in ev)
+
+    # Тёплый B0 15/6 с жирным первым сообщением сбрасывает >= 9 записей за один проход и возвращает B0 <= 6
+    fat_first = {"_id": "fat", "role": "user", "content": "большой текст " * 400}
+    warm_b0 = [fat_first] + [{"_id": f"m{i}", "role": "user" if i % 2 == 0 else "assistant", "content": f"ход {i}"} for i in range(14)]
+    ev_warm = compression._select_b0_eviction(
+        warm_b0, spec, total_msgs=18, total_limit=30, force=False, all_msgs=[*old_sum, *warm_b0],
+    )
+    assert len(ev_warm) >= 9 and len(warm_b0) - len(ev_warm) <= spec.max_msgs
+
+
+@pytest.mark.parametrize("text, duplicate, expect_rescued", [
+    ("Оффтоп_2 ага, просто мимо прохожу", False, False),
+    ("ага", False, False),
+    ("повтори ещё раз ровно это", True, False),
+    ("Не тупи а делай нормально блять .. размышлаяя", False, True),
+    ("Почему?", False, True),
+    ("чинить тут http://localhost:8000/apps?lang=en", False, True),
+], ids=["short-offtopic-allowed", "filler-allowed", "literal-dup-allowed", "critique-rescued", "question-rescued", "url-rescued"])
+async def test_plan_slice_rescues_protected_user_messages_from_ignore(text, duplicate, expect_rescued):
+    items = [
+        {"role": "user", "content": text},
+        {"role": "assistant", "content": "принято"},
+        {"role": "user", "content": text if duplicate else "другой вопрос по делу"},
+    ]
+
+    async def bad_planner(batch, src, dst, cfg):
+        return {"ignore": [0], "ignore_blocks": {}, "defer": [], "groups": [[1, 2]]}
+
+    plan = await compression._plan_slice(items, 0, 1, LLM, bad_planner, session_id="s1")
+    if expect_rescued:
+        assert 0 not in plan.ignore and any(0 in g for g in plan.groups)
+        assert all(compression.GROUP_MIN <= len(g) <= compression.GROUP_MAX for g in plan.groups)
+    else:
+        assert 0 in plan.ignore
+
+
+async def test_unforced_compress_passes_all_msgs_to_expire_linger_and_drain_warm_b0(mongo_db, deps):
+    # Реальный сбой из 100/3 прогона: основной цикл compress_session_history (force=False) обязан
+    # передавать all_msgs в _evict_b0_to_b1, чтобы протухший из-за B1-сводок linger-скилл уходил из B0.
+    mongo_db.sessions.insert_one({
+        **_msg("sk-old", "# self-recovery\nинструкция", role="tool", minute=0),
+        "tool_name": "load_skill",
+        "linger": True,
+    })
+    for i in range(3):
+        mongo_db.sessions.insert_one(_msg(
+            f"b1-{i}", f"Разговорный блок {i}", role="summary", minute=10 + i,
+            is_summary=True, compression_level=1, source_msgs=4, time_range=f"10:0{i} - 10:0{i}",
+        ))
+    topics = [
+        ("Настрой nginx для прокси на порт 8080", "Прокси nginx настроен на порт 8080."),
+        ("Проверь размер базы данных SQLite на диске", "База занимает 12 мегабайт."),
+        ("Добавь ротацию логов шлюза по 5 мегабайт", "Ротация логов настроена успешно."),
+        ("Какая температура процессора под нагрузкой?", "Температура держится на уровне 58 градусов."),
+    ]
+    for i in range(8):
+        text = topics[i // 2][i % 2]
+        mongo_db.sessions.insert_one(_msg(
+            f"r-{i}", text, role="user" if i % 2 == 0 else "assistant", minute=20 + i,
+        ))
+
+    async def merger(texts, cfg, prior):
+        return "слитая B2: " + "; ".join(texts)
+
+    async def thought_sum(msgs, cfg, prior):
+        return "Мысль: прочитан скилл self-recovery"
+
+    await compression.compress_session_history(
+        "s1", LLM, summarizer=_summarizer("сводка"), merger=merger,
+        thought_summarizer=thought_sum, force=False, **deps,
+    )
+    remaining = SessionRepo(mongo_db).get_all_for_compression("s1")
+    parts = compression.partition_buckets(remaining)
+    assert not any(m.get("linger") for m in parts[0])
+    assert len(parts[0]) <= compression.build_bucket_matrix()[0].max_msgs
+    assert not any(
+        d.get("role") == "summary" and any(k in d for k in ("linger", "tool_name", "tool_args", "tool_calls"))
+        for d in remaining
+    )
