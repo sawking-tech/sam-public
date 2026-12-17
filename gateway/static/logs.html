@@ -243,12 +243,12 @@ const STATE_LABELS = {
 };
 
 const AUDIT_LABELS = {
-  lease_granted: 'Аварийная аренда выдана',
-  lease_revoked: 'Аварийная аренда снята',
+  lease_granted: 'Начат ремонт',
+  lease_revoked: 'Ремонт завершён',
   halted_needs_human: 'Остановлен до сброса',
-  halt_reset: 'Сброс остановки',
-  mission_failed: 'Сбой восстановления',
-  mission_succeeded: 'Восстановление успешно',
+  halt_reset: 'Остановка сброшена',
+  mission_failed: 'Сбой ремонта',
+  mission_succeeded: 'Ремонт успешен',
 };
 
 async function loadRecovery() {
@@ -262,7 +262,7 @@ async function loadRecovery() {
       <div class="kpi"><div class="kpi-lbl">Состояние надзора</div><div class="kpi-val ${stCls}" title="${esc(st)}">${esc(stLabel)}</div></div>
       <div class="kpi"><div class="kpi-lbl">Цепочка SHA-256</div><div class="kpi-val ${d.audit_chain_ok ? 'ok' : 'bad'}">${d.audit_chain_ok ? 'цела' : 'нарушена'}</div></div>
       <div class="kpi"><div class="kpi-lbl">Записей аудита</div><div class="kpi-val">${d.audit_total || 0}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Аварийная аренда</div><div class="kpi-val">${d.lease && d.lease.active ? 'активна' : 'нет'}</div></div>`;
+      <div class="kpi"><div class="kpi-lbl">Режим ремонта</div><div class="kpi-val">${d.lease && d.lease.active ? 'идёт' : 'нет'}</div></div>`;
     const tbody = document.getElementById('rec-audit');
     const items = (d.recent_audit || []).slice().reverse();
     if (!items.length) { tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">Аудит пуст</td></tr>'; return; }
