@@ -25,7 +25,7 @@ from openai import AsyncOpenAI
 
 from pathlib import Path
 
-from . import cooldown_store, llm_monitor, reasoning, token_usage
+from . import cooldown_store, llm_monitor, llm_trace, reasoning, token_usage
 from .llm_gate import PriorityGate
 from common.env import env_bool, env_float, env_int
 
@@ -298,7 +298,9 @@ async def make_llm_call(
                     result, attempt.on_delta, source=source,
                     first_timeout_s=first_left, delta_timeout_s=DELTA_TIMEOUT_S, stop_when=stop_when,
                 )
-            token_usage.record_call(cfg, result, int((time.monotonic() - started) * MS_PER_SECOND))
+            latency_ms = int((time.monotonic() - started) * MS_PER_SECOND)
+            token_usage.record_call(cfg, result, latency_ms)
+            llm_trace.record(cfg, kw, result, latency_ms)
             _register_success(source)
             return result
 

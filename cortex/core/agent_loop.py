@@ -200,6 +200,8 @@ class AgentLoopDeps:
     offered: Callable[[list[str]], frozenset[str]] = frozenset
     # Совет инструмента, чей вызов обрезан пределом ответа (SAM-210): как разделить его аргументы; нет совета - общий
     split_hints: Mapping[str, str] = field(default_factory=dict)
+    # Какие сессии ограничены по длине озвучки (голосовые); None - как раньше, только ROLE_MAIN
+    voice_limits_for: Callable[[str], bool] | None = None
 
 
 async def run_agent_loop(
@@ -248,7 +250,9 @@ async def _run_agent_loop(
     outcomes: dict[str, int] = {}   # вызов вместе с результатом -> сколько раз (SAM-80)
     no_progress = False
     runaways = 0   # оборванных стражем ответов агента подряд: первый - замечание и повтор, второй - итог без модели
-    voice = token_usage.role_for_session(session_id) == token_usage.ROLE_MAIN   # голосовые пороги длины - только основной
+    is_main = token_usage.role_for_session(session_id) == token_usage.ROLE_MAIN
+    voice = deps.voice_limits_for(session_id) if deps.voice_limits_for is not None else is_main   # голосовые пороги длины - только живой голос
+    agent_max_chars = 0 if is_main else runaway.AGENT_TEXT_MAX_CHARS
     is_harmony = llm_config.get("prompt_format") == "harmony"
 
     # Harmony: добавляем каналы в system
@@ -332,7 +336,7 @@ async def _run_agent_loop(
             except Exception:
                 pass
 
-        watch = runaway.Watch(voice_limits=voice)
+        watch = runaway.Watch(voice_limits=voice, agent_max_chars=agent_max_chars)
         resp = await deps.llm_client.make_llm_call(
             llm_config, on_delta=_on_delta, on_reset=_on_reset, stop_when=watch.feed, **call_kwargs,
         )
@@ -360,7 +364,7 @@ async def _run_agent_loop(
             deps.event_bus.emit("generation_runaway", {"session": session_id, "model": model, "sign": sign.sign,
                                                        "detail": sign.detail, "chars": len(msg.content or ""),
                                                        "stage": "stream"})
-            if not voice:   # основной ответ дальше обрезает runner до здорового начала; агенту - замечание и повтор
+            if not is_main:   # основной ответ дальше обрезает runner до здорового начала; агенту - замечание и повтор
                 runaways += 1
                 if runaways > 1:
                     return RUNAWAY_REPLY.format(detail=sign.detail), tools_used

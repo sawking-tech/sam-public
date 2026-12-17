@@ -102,3 +102,11 @@ async def test_llm_client_applies_policy_by_call_role(monkeypatch, fake_llm_resp
         await llm_client.make_llm_call(cfg, messages=messages, max_tokens=600)
     assert sent[0]["extra_body"] == OFF_LMSTUDIO and sent[0]["max_tokens"] == 600
     assert "extra_body" not in sent[1] and sent[1]["max_tokens"] == 600 + reasoning.RESERVE_TOKENS
+
+
+@pytest.mark.parametrize("enabled, expected", [(True, True), (False, False)], ids=["voice-brief", "text-full"])
+def test_brief_scope_controls_zai_brief_instruction(enabled, expected):
+    with reasoning.brief_scope(enabled):
+        out = _apply("zai", token_usage.ROLE_MAIN)
+    sys_msg = out["messages"][0]["content"]
+    assert (reasoning.INSTRUCTION in sys_msg) is expected

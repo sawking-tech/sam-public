@@ -458,7 +458,7 @@ class SupervisorRunner:
         clock: Callable[[], float] = time.time,
         stale_s: float = bus_health.STALE_S,
         silence_probe_s: float = SILENCE_PROBE_S,
-        log: Callable[[str], None] = print,
+        log: Callable[[str], None] = lambda msg: print(msg, flush=True),
     ) -> None:
         self._bus_dir = bus_dir
         self._repo_root = repo_root
@@ -940,6 +940,11 @@ def run_forever(poll_s: float = DEFAULT_POLL_S) -> None:
         lambda: {"pid": os.getpid(), "state": runner.fsm.state.value},
     )
     print(f"[cortex-supervisor] запущен, PID {os.getpid()}", flush=True)
+    if runner.fsm.state == SupervisorState.HALTED:
+        print(
+            f"[cortex-supervisor] HALTED (остановлен до ручного сброса --reset-halt): {runner._last_reason or 'без причины'}",
+            flush=True,
+        )
     while True:
         mark["tick"] = time.time()
         try:

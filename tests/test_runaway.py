@@ -18,8 +18,10 @@ LOOP = "Я проверю это сейчас. " * 4
     (f"{SHORT}<plan>{LONG}</plan>", None),
     (BREAD + " " + BREAD + " Привет", runaway.LATIN),
     ("Ключ API_KEY=abc123 лежит в файле config.py", None),      # короткая латиница в русском тексте законна
+    ("Команды и скиллы: `app-runtime`, `cooking-help`, `get_devices`, `update_memory`, `list_memories`, "
+     "`forget_topic`, `sync_skills` и файл `gateway/runner.py` готовы к работе.", None),
     (LOOP, runaway.REPEATED),
-], ids=["short", "empty", "long", "think-block", "meta-block", "latin", "code-names", "loop"])
+], ids=["short", "empty", "long", "think-block", "meta-block", "latin", "code-names", "skill-mcp-names", "loop"])
 def test_detect(text, sign):
     found = runaway.detect(text)
     assert (found.sign if found else None) == sign
@@ -102,3 +104,31 @@ def test_watch_keeps_the_first_sign_and_stops_collecting():
     watch = runaway.Watch(check_chars=10)
     first = _feed(watch, "这是一个测试" * 10)
     assert watch.feed("ещё текст") is first
+
+
+def test_text_session_without_voice_limits_allows_long_replies_and_identifiers():
+    """Текстовый чат (workpc) не ограничивается 500 знаками и именами команд/скиллов, но ловит CJK и зацикливание."""
+    watch = runaway.Watch(voice_limits=False, check_chars=100, agent_max_chars=0)
+    rows = [
+        ("app-runtime", "docker", "выбор базового образа контейнера"),
+        ("cooking-help", "search_web", "подбор рецепта по продуктам"),
+        ("disk-space-help", "run_command", "анализ занятого места на диске"),
+        ("html-design", "app_make", "вёрстка светлой и тёмной темы"),
+        ("memory-curation", "remember", "сохранение фактов о близких"),
+        ("people-memory", "update_memory", "ведение генеалогического дерева"),
+        ("sam-harness-verify", "mcp_call", "проверка логов и стенда в SQLite"),
+        ("sam-self", "load_skill", "чтение собственного устройства системы"),
+        ("sandbox", "sandbox_exec", "изолированный запуск скриптов расчёта"),
+        ("self-recovery", "restart_component", "восстановление контура после сбоя"),
+        ("plan-and-iterate", "list_memories", "ведение пошаговой очереди плана"),
+        ("code-review", "get_devices", "интерактивное ревью пулл-реквеста"),
+    ]
+    long_ok = "Скиллы и инструменты:\n" + "\n".join(
+        f"{i}. `{sk}` (`{cmd}`) - {desc}." for i, (sk, cmd, desc) in enumerate(rows, 1)
+    )
+    assert _feed(watch, long_ok) is None
+    assert runaway.detect(long_ok, voice_limits=False) is None
+    assert runaway.detect("Привет. " + LOOP, voice_limits=False).sign == runaway.REPEATED
+    trimmed = runaway.trim("Привет. Поехали. " + LOOP, voice_limits=False)
+    assert len(trimmed) < len("Привет. Поехали. " + LOOP)
+    assert runaway.detect(trimmed, voice_limits=False) is None

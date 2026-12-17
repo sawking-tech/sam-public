@@ -13,7 +13,9 @@
 """
 from __future__ import annotations
 
+import contextvars
 import os
+from contextlib import contextmanager
 
 from . import token_usage
 from common.env import env_int
@@ -49,6 +51,19 @@ _DASHSCOPE_OFF = {"enable_thinking": False}
 # SAM_REASONING_ZAI_<УРОВЕНЬ>, по умолчанию low для обоих
 ZAI_EFFORT_ENV_PREFIX = "SAM_REASONING_ZAI_"
 ZAI_DEFAULT_EFFORT = "low"
+
+
+_BRIEF_PROMPT: contextvars.ContextVar[bool] = contextvars.ContextVar("sam_brief_reasoning", default=True)
+
+
+@contextmanager
+def brief_scope(enabled: bool):
+    """Управляет вставкой brief-инструкции в system prompt на время текстового или голосового хода."""
+    token = _BRIEF_PROMPT.set(enabled)
+    try:
+        yield
+    finally:
+        _BRIEF_PROMPT.reset(token)
 
 
 def level_for(role: str) -> str:
@@ -95,6 +110,6 @@ def apply(llm_config: dict, role: str, kwargs: dict, reserve: int = RESERVE_TOKE
         out["extra_body"] = {**(out.get("extra_body") or {}), **params}
     if not off and isinstance(out.get("max_tokens"), int):
         out["max_tokens"] += reserve
-    if level == LEVEL_MIN and source in prompt_sources() and out.get("messages"):
+    if level == LEVEL_MIN and _BRIEF_PROMPT.get() and source in prompt_sources() and out.get("messages"):
         out["messages"] = with_instruction(out["messages"])
     return out

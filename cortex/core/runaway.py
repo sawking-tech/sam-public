@@ -35,6 +35,13 @@ TOO_LONG, LATIN, REPEATED, CJK = "spoken_too_long", "latin_in_russian", "repeate
 AGENT_TOO_LONG = "agent_text_too_long"
 # Диапазоны CJK: унифицированные иероглифы, расширение A, каны, хангыль
 CJK_RANGES = ((0x4E00, 0x9FFF), (0x3400, 0x4DBF), (0x3040, 0x30FF), (0xAC00, 0xD7AF))
+# Имена файлов, модулей, команд, URL и идентификаторов с _/-/=/:/./ — законные технические токены в русской речи
+_CODE_TOKEN_RE = re.compile(
+    r"`[^`\n]+`"
+    r"|https?://\S+"
+    r"|\b[A-Za-z][A-Za-z0-9]*(?:[_\-/=:][A-Za-z0-9_.\-/=:]+)+"
+    r"|\b[A-Za-z][A-Za-z0-9]*\.[A-Za-z0-9]{1,8}\b"
+)
 
 
 @dataclass(frozen=True)
@@ -53,7 +60,8 @@ def sentences(text: str) -> list[str]:
 
 
 def _latin_share(text: str) -> tuple[float, int]:
-    letters = [c for c in text if c.isalpha()]
+    cleaned = _CODE_TOKEN_RE.sub(" ", text)
+    letters = [c for c in cleaned if c.isalpha()]
     if not letters:
         return 0.0, 0
     latin = sum(1 for c in letters if c.isascii())
@@ -118,8 +126,10 @@ class Watch:
     """Страж потока: копит дельты и раз в STREAM_CHECK_CHARS знаков проверяет весь текст. feed отдаёт признак, когда
     поток пора оборвать; после первого признака отдаёт его же, текст не копит."""
 
-    def __init__(self, voice_limits: bool = True, check_chars: int = STREAM_CHECK_CHARS):
+    def __init__(self, voice_limits: bool = True, check_chars: int = STREAM_CHECK_CHARS,
+                 agent_max_chars: int = AGENT_TEXT_MAX_CHARS):
         self._voice_limits, self._step = voice_limits, max(check_chars, 1)
+        self._agent_max_chars = agent_max_chars
         self._parts: list[str] = []
         self._size = self._checked = 0
         self.sign: Runaway | None = None
@@ -130,18 +140,22 @@ class Watch:
             self._size += len(piece)
             if self._size - self._checked >= self._step:
                 self._checked = self._size
-                self.sign = detect_stream("".join(self._parts), self._voice_limits)
+                self.sign = detect_stream("".join(self._parts), self._voice_limits, self._agent_max_chars)
         return self.sign
 
 
-def trim(text: str, keep_chars: int = KEEP_CHARS, max_sentences: int = MAX_SENTENCES) -> str:
-    """Здравое начало: целые предложения, пока влезают в keep_chars и max_sentences и текст не показывает признаков
-    разноса; первое предложение остаётся целиком, даже если длиннее."""
+def trim(text: str, keep_chars: int = KEEP_CHARS, max_sentences: int = MAX_SENTENCES,
+         voice_limits: bool = True) -> str:
+    """Здравое начало: целые предложения, пока влезают в keep_chars и max_sentences (для голоса) и текст не показывает
+    признаков разноса; первое предложение остаётся целиком, даже если длиннее."""
     kept: list[str] = []
     for sentence in sentences(text):
         candidate = kept + [sentence]
         joined = " ".join(candidate)
-        if kept and (len(joined) > keep_chars or len(candidate) > max_sentences or detect(joined, max_sentences) is not None):
+        if kept and (
+            (voice_limits and (len(joined) > keep_chars or len(candidate) > max_sentences))
+            or detect(joined, max_sentences, voice_limits=voice_limits) is not None
+        ):
             break
         kept = candidate
     return " ".join(kept)
