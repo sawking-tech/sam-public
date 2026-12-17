@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from pathlib import Path
 
 from common import privilege_key, secret_mask
@@ -17,7 +18,12 @@ LOGS_DIR = Path(os.getenv("SAM_LOGS_DIR", str(REPO_ROOT / "logs")))
 DEFAULT_TAIL_LINES = 80
 MAX_TAIL_LINES = 500
 MAX_TAIL_BYTES = 32768  # 32 КБ: достаточно для среза стектрейса без перегрузки контекста LLM
+LOG_ROTATE_MAX_BYTES = 20 * 1024 * 1024  # 20 МБ: порог ротации активного лога на лету
+LOG_STALE_DAYS = 7  # архивные .log.1 старше недели удаляются часовой уборкой
 SAFE_LOG_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+_LINE_TS_RE = re.compile(
+    r"^(?:\[?(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?|\d{2}:\d{2}:\d{2})\]?\s+)"
+)
 
 # Маскировка секретов в логах перед отдачей в API или LLM (defense-in-depth).
 _PEM_RE = re.compile(
@@ -99,6 +105,40 @@ def list_logs(logs_dir: Path = LOGS_DIR) -> list[str]:
     return sorted(names)
 
 
+def _split_line_ts(line: str) -> tuple[str, str]:
+    """Отделить префикс времени HH:MM:SS от тела строки для свёртки повторов."""
+    m = _LINE_TS_RE.match(line)
+    if not m:
+        return "", line
+    raw = m.group(1)
+    hhmmss = raw[11:19] if len(raw) >= 19 else raw[:8]
+    return hhmmss, line[m.end():]
+
+
+def collapse_repeated_lines(lines: list[str]) -> list[str]:
+    """Свернуть подряд идущие одинаковые строки (без учёта префикса времени) в одну с бейджем [×N] и интервалом."""
+    if not lines:
+        return []
+    groups: list[list] = []  # [first_line, body, first_ts, last_ts, count]
+    for line in lines:
+        ts, body = _split_line_ts(line)
+        if groups and groups[-1][1] == body:
+            groups[-1][4] += 1
+            if ts:
+                groups[-1][3] = ts
+        else:
+            groups.append([line, body, ts, ts, 1])
+    out: list[str] = []
+    for first_line, _body, first_ts, last_ts, count in groups:
+        if count == 1:
+            out.append(first_line)
+        elif first_ts and last_ts and first_ts != last_ts:
+            out.append(f"{first_line}  [{first_ts}-{last_ts} · ×{count}]")
+        else:
+            out.append(f"{first_line}  [×{count}]")
+    return out
+
+
 def read_log_tail(
     name: str,
     *,
@@ -106,9 +146,12 @@ def read_log_tail(
     lines: int = DEFAULT_TAIL_LINES,
     max_bytes: int = MAX_TAIL_BYTES,
     mask_secrets: bool = True,
+    collapse_repeats: bool = True,
 ) -> str | None:
     """Прочитать последние `lines` строк файла `logs_dir/<name>.log` (не более `max_bytes` с конца).
 
+    При `collapse_repeats=True` подряд идущие одинаковые строки сворачиваются до обрезки по `lines`,
+    чтобы ИИ и UI не теряли реальные ошибки за сотнями повторов.
     Возвращает `None`, если файл не найден. Выбрасывает `ValueError` при невалидном имени или симлинке.
     """
     clean = sanitize_log_name(name)
@@ -145,9 +188,60 @@ def read_log_tail(
         nl = text.find("\n")
         if nl != -1:
             text = text[nl + 1:]
-    tail_lines = text.splitlines()[-clamped_lines:]
+    raw_lines = text.splitlines()
+    processed = collapse_repeated_lines(raw_lines) if collapse_repeats else raw_lines
+    tail_lines = processed[-clamped_lines:]
     joined = "\n".join(tail_lines)
     return scrub_log_text(joined) if mask_secrets else joined
+
+
+def sweep_logs(
+    logs_dir: Path = LOGS_DIR,
+    *,
+    max_bytes: int = LOG_ROTATE_MAX_BYTES,
+    stale_days: int = LOG_STALE_DAYS,
+    now: float | None = None,
+) -> dict[str, list[str]]:
+    """Ротация переросших `.log` на лету (копия хвоста/замена на `.log.1`) и чистка старых `.log.1`."""
+    rotated: list[str] = []
+    removed: list[str] = []
+    if not logs_dir.is_dir():
+        return {"rotated": rotated, "removed": removed}
+    ts_now = time.time() if now is None else now
+    cutoff = ts_now - max(1, stale_days) * 86400
+    try:
+        entries = list(logs_dir.iterdir())
+    except OSError:
+        return {"rotated": rotated, "removed": removed}
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        if entry.name.endswith(".log.1") and st.st_mtime < cutoff:
+            try:
+                entry.unlink()
+                removed.append(entry.name)
+            except OSError:
+                pass
+            continue
+        if entry.suffix == ".log" and SAFE_LOG_NAME_RE.match(entry.stem) and st.st_size > max_bytes:
+            backup = entry.with_name(entry.name + ".1")
+            try:
+                # Copy-truncate работает даже если файл открыт другим процессом на Windows
+                keep_tail = min(st.st_size, MAX_TAIL_BYTES * 2)
+                with entry.open("rb") as src:
+                    src.seek(max(0, st.st_size - keep_tail))
+                    tail_data = src.read()
+                backup.write_bytes(tail_data)
+                with entry.open("wb") as dst:
+                    dst.write(tail_data)
+                rotated.append(entry.name)
+            except OSError:
+                pass
+    return {"rotated": rotated, "removed": removed}
 
 
 def component_log_tail(

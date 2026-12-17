@@ -584,19 +584,20 @@ async def stand_logs_list():
 
 
 @app.get("/sam/stand/logs/{name}")
-async def stand_logs_tail(name: str, lines: int = 80):
-    """Хвост лога компонента с обязательной маскировкой секретов (ADR-030)."""
+async def stand_logs_tail(name: str, lines: int = 80, dedup: int = 1):
+    """Хвост лога компонента с обязательной маскировкой секретов и свёрткой повторов (ADR-030, #73)."""
     from common import log_tail
     try:
         clean = log_tail.sanitize_log_name(name)
         clamped = max(1, min(int(lines), log_tail.MAX_TAIL_LINES))
-        content = log_tail.read_log_tail(clean, lines=clamped, mask_secrets=True)
+        extra = {"collapse_repeats": False} if not dedup else {}
+        content = log_tail.read_log_tail(clean, lines=clamped, mask_secrets=True, **extra)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if content is None:
         raise HTTPException(status_code=404, detail=f"лог {clean!r} не найден")
     return JSONResponse(
-        {"name": clean, "lines": clamped, "content": content},
+        {"name": clean, "lines": clamped, "dedup": bool(dedup), "content": content},
         headers={"Cache-Control": "no-store"},
     )
 
@@ -1455,48 +1456,34 @@ async def logs_page():
 
 
 @app.get("/sam/stand/tokens")
-async def stand_tokens(limit: int = 40):
-    """Последние вызовы LLM и статистика KV-кэша для приложения «Логи / Траектория» (#67)."""
-    n = max(1, min(int(limit), 100))
-    rows: list[dict] = []
+async def stand_tokens(
+    period: str = "7d",
+    role: str = "",
+    model: str = "",
+    page: int = 1,
+    page_size: int | None = None,
+    limit: int | None = None,
+):
+    """Аналитика вызовов LLM и KV-кэша для модуля «Монитор» (#67, #73): группировка, p50/p95, тренд, пагинация."""
+    from . import token_analytics
+    effective_size = page_size if page_size is not None else (limit if limit is not None else token_analytics.DEFAULT_PAGE_SIZE)
+    _period_key, since = token_analytics.period_since(period)
+    docs: list[dict] = []
     if _db is not None:
         try:
-            since = datetime.utcnow() - timedelta(days=7)
-            docs = list(_token_usage_repo_for(_db).rows_since(since))
-            docs.sort(key=lambda d: str(d.get("timestamp") or ""), reverse=True)
-            for d in docs[:n]:
-                ts = d.get("timestamp")
-                rows.append({
-                    "ts": ts.isoformat() if hasattr(ts, "isoformat") else str(ts or ""),
-                    "session": d.get("session_id") or "",
-                    "role": d.get("role") or "",
-                    "source": d.get("source") or "",
-                    "model": d.get("model") or "",
-                    "input_tokens": int(d.get("input_tokens") or 0),
-                    "cached_input_tokens": int(d.get("cached_input_tokens") or 0),
-                    "output_tokens": int(d.get("output_tokens") or 0),
-                    "latency_ms": int(d.get("latency_ms") or 0),
-                })
+            since_naive = since.replace(tzinfo=None)
+            docs = list(_token_usage_repo_for(_db).rows_since(since_naive))
         except Exception as e:
             return JSONResponse({"ok": False, "error": str(e), "rows": []}, headers={"Cache-Control": "no-store"})
-    tot_in = sum(r["input_tokens"] for r in rows)
-    tot_cached = sum(r["cached_input_tokens"] for r in rows)
-    avg_lat = int(round(sum(r["latency_ms"] for r in rows) / len(rows))) if rows else 0
-    cache_pct = round((tot_cached / tot_in) * 100.0, 1) if tot_in else 0.0
-    return JSONResponse(
-        {
-            "ok": True,
-            "summary": {
-                "calls": len(rows),
-                "input_tokens": tot_in,
-                "cached_input_tokens": tot_cached,
-                "cache_pct": cache_pct,
-                "avg_latency_ms": avg_lat,
-            },
-            "rows": rows,
-        },
-        headers={"Cache-Control": "no-store"},
+    payload = token_analytics.summarize(
+        docs,
+        period=period,
+        role=role,
+        model=model,
+        page=page,
+        page_size=effective_size,
     )
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
 # Радар присутствия (SAM-105) - отдельное приложение (radar/); шлюз зовёт только его функции (gateway/radar_client.py)
@@ -1724,6 +1711,10 @@ async def _sweep_sessions() -> None:
                         await asyncio.to_thread(_sqlite_tasks.purge_expired, db)
                     if ids:
                         print(f"[Sessions] убрано {len(ids)}: {', '.join(ids)}")
+                from common import log_tail
+                log_sweep = await asyncio.to_thread(log_tail.sweep_logs)
+                if log_sweep["rotated"] or log_sweep["removed"]:
+                    print(f"[Logs] ротация: {log_sweep['rotated']}, удалено: {log_sweep['removed']}")
             except Exception as e:   # уборка не роняет шлюз: строка в лог, следующая попытка через период
                 print(f"[Sessions] уборка не прошла: {type(e).__name__}: {e}")
             await asyncio.sleep(SESSION_SWEEP_S)

@@ -93,8 +93,8 @@ def test_nav_lists_monitor_apps_and_an_installed_radar(tmp_path):
     builtin_apps.ensure(tmp_path, builtin_apps.defaults(ENV))
     items = shell_config.nav(tmp_path, 8000)
     assert items == [{"key": "apps", "name": "Приложения", "port": 8000, "path": "/apps"},     # страница шлюза
-                     {"key": "monitor", "name": "Монитор", "port": 8000, "path": "/monitor"},
-                     {"key": "logs", "name": "Логи", "port": 8000, "path": "/logs"},
+                     {"key": "monitor", "name": "Рабочее окно", "port": 8000, "path": "/monitor"},
+                     {"key": "logs", "name": "Монитор", "port": 8000, "path": "/logs"},
                      {"key": "radar", "name": "Радар", "port": 8000, "path": "/apps/radar/"}]     # радар - через шлюз
     js = shell_config.config_js(items)
     assert js.startswith('window.SITE = {"key": "sam"};') and '"name": "Радар"' in js

@@ -24,8 +24,8 @@ def nav(root: Path, gateway_port: int | None) -> list[dict]:
     - на шлюзе (приложения - его страница с SAM-204)."""
     builtins = {b.slug: b for b in builtin_apps.scan(root)[0]}
     items = [{"key": APPS_KEY, "name": APPS_TITLE, "port": gateway_port, "path": builtin_apps.APPS_PATH},
-             {"key": MONITOR_KEY, "name": "Монитор", "port": gateway_port, "path": builtin_apps.MONITOR_PATH},
-             {"key": LOGS_KEY, "name": "Логи", "port": gateway_port, "path": builtin_apps.LOGS_PATH}]
+             {"key": MONITOR_KEY, "name": "Рабочее окно", "port": gateway_port, "path": builtin_apps.MONITOR_PATH},
+             {"key": LOGS_KEY, "name": "Монитор", "port": gateway_port, "path": builtin_apps.LOGS_PATH}]
     radar = builtins.get(apps.RADAR_SLUG)
     if radar:                       # радар - отдельный процесс, шлюз отдаёт его по /apps/radar/ (gateway/builtin_proxy.py)
         items.append({"key": radar.slug, "name": radar.name, "port": gateway_port, "path": builtin_apps.page_path(radar)})

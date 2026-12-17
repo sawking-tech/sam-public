@@ -49,7 +49,8 @@ def test_logs_page_and_stand_tokens_endpoint(monkeypatch):
 
     r_page = client.get("/logs")
     assert r_page.status_code == 200
-    assert ">Логи<" in r_page.text
+    assert ">Монитор<" in r_page.text
+    assert "mon-side-nav" in r_page.text
 
     r_tok = client.get("/sam/stand/tokens?limit=10")
     assert r_tok.status_code == 200
@@ -59,4 +60,8 @@ def test_logs_page_and_stand_tokens_endpoint(monkeypatch):
     assert data["summary"]["calls"] == 2
     assert data["summary"]["cache_pct"] == 85.0
     assert data["summary"]["avg_latency_ms"] == 1200
+    assert data["summary"]["p50_latency_ms"] == 1200
+    assert len(data["by_group"]) == 1
+    assert data["by_group"][0]["model"] == "glm-5.3"
+    assert data["pagination"]["total_rows"] == 2
     assert len(data["rows"]) == 2

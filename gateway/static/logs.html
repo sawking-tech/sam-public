@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SAM / логи</title>
+<title>SAM / Монитор</title>
 <link rel="preload" href="/static/shell/fonts/onest-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/shell/shell.css">
 <link rel="stylesheet" href="/static/shell/sam.css">
@@ -11,49 +11,70 @@
 <script src="/static/shell/boot.js"></script>
 <script src="/static/shell/shell.js" defer data-page="logs"></script>
 <style>
-  .logs-page { padding-block: 1.4rem 2.6rem; min-height: calc(100dvh - var(--barh)); display: flex; flex-direction: column; gap: 1.2rem; }
-  .logs-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 0.8rem; }
-  .logs-head p { margin: 0.25rem 0 0; color: var(--muted); font-size: 14px; }
-  .tabs-bar { display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid var(--line); padding-bottom: 8px; }
-  .tab-btn { padding: 6px 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel);
-    color: var(--muted); font: inherit; font-size: 13.5px; cursor: pointer; transition: border-color .15s, color .15s; }
-  .tab-btn:hover { color: var(--text); border-color: var(--ice); }
-  .tab-btn.active { color: var(--text); border-color: var(--ice); background: color-mix(in srgb, var(--ice) 12%, var(--panel)); font-weight: 600; }
+  .mon-page { padding-block: 1.2rem 2.4rem; min-height: calc(100dvh - var(--barh)); display: flex; flex-direction: column; gap: 1.1rem; }
+  .mon-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 0.8rem; }
+  .mon-head p { margin: 0.25rem 0 0; color: var(--muted); font-size: 13.5px; }
+
+  /* Навигация разделов в боковой панели каркаса SAMShell */
+  .side-nav { display: flex; flex-direction: column; gap: 4px; padding: 4px 0; }
+  .side-nav-btn { display: flex; align-items: center; justify-content: space-between; width: 100%; text-align: left;
+    padding: 8px 12px; border-radius: var(--radius-sam); border: 1px solid transparent; background: none;
+    color: var(--muted); font: inherit; font-size: 13.5px; cursor: pointer; transition: background .15s, color .15s, border-color .15s; }
+  .side-nav-btn:hover { color: var(--text); background: var(--panel-2); }
+  .side-nav-btn.active { color: var(--text); font-weight: 600; border-color: color-mix(in srgb, var(--ice) 50%, transparent);
+    background: color-mix(in srgb, var(--ice) 12%, var(--panel)); }
+  .side-nav-hint { font-size: 11.5px; color: var(--muted); padding: 8px 12px 0; line-height: 1.45; }
 
   .pane[hidden] { display: none; }
   .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 0.9rem; }
-  .file-pills { display: flex; flex-wrap: wrap; gap: 6px; }
-  .file-pill { padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: none;
+  .file-pills, .seg-group { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+  .file-pill, .seg-btn { padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: none;
     color: var(--muted); font: inherit; font-size: 12.5px; cursor: pointer; }
-  .file-pill.active { color: var(--text); border-color: var(--amber); background: color-mix(in srgb, var(--amber) 12%, transparent); }
-  .filter-inp { flex: 1; min-width: 180px; max-width: 320px; padding: 5px 10px; border-radius: var(--radius-sam);
+  .file-pill.active, .seg-btn.active { color: var(--text); border-color: var(--ice); background: color-mix(in srgb, var(--ice) 12%, transparent); font-weight: 600; }
+  .filter-inp, .filter-sel { padding: 5px 10px; border-radius: var(--radius-sam);
     border: 1px solid var(--line); background: var(--panel); color: var(--text); font: inherit; font-size: 13px; }
+  .filter-inp { flex: 1; min-width: 180px; max-width: 320px; }
+  .dedup-lbl { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); cursor: pointer; user-select: none; }
+
   .log-box { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sam);
     padding: 12px 14px; font-family: var(--font-num); font-size: 12.5px; line-height: 1.5;
-    max-height: 62dvh; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+    max-height: 66dvh; overflow: auto; white-space: pre-wrap; word-break: break-word; }
   .log-err { color: var(--alarm); }
   .log-warn { color: var(--amber); }
   .log-bus { color: var(--ice); }
   .log-dup { display: inline-block; margin-left: 8px; padding: 0 7px; border-radius: 999px;
     font-size: 11px; border: 1px solid var(--amber); color: var(--amber); background: color-mix(in srgb, var(--amber) 10%, transparent); }
-  .dedup-lbl { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); cursor: pointer; user-select: none; }
 
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 1rem; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px; margin-bottom: 1rem; }
   .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sam); padding: 12px 14px; }
   .kpi-lbl { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
-  .kpi-val { font-family: var(--font-num); font-variant-numeric: tabular-nums; font-size: 22px; font-weight: 600; color: var(--text); }
+  .kpi-val { font-family: var(--font-num); font-variant-numeric: tabular-nums; font-size: 21px; font-weight: 600; color: var(--text); }
   .kpi-val.ok { color: var(--ice); }
-  .kpi-val.bad { color: var(--alarm); }
-  .kpi-val.warn { color: var(--amber); }
+  .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; font-family: var(--font-num); }
+  .kpi-bar { height: 4px; border-radius: 999px; background: var(--line); margin-top: 8px; overflow: hidden; }
+  .kpi-bar-fill { display: block; height: 100%; background: var(--ice); }
+  .kpi-status { margin-top: 4px; }
+  .kpi-status .badge { font-size: 13px; padding: 3px 11px; }
 
+  .chart-card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sam); padding: 12px 14px; margin-bottom: 1rem; }
+  .chart-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; font-size: 13px; font-weight: 600; }
+  .chart-legend { display: inline-flex; gap: 12px; font-size: 12px; font-weight: 400; color: var(--muted); }
+  .leg-dot { display: inline-block; width: 8px; height: 8px; border-radius: 999px; margin-right: 5px; vertical-align: middle; }
+  .trend-svg { width: 100%; height: 150px; display: block; }
+
+  .sec-title { font-size: 13px; font-weight: 600; color: var(--muted); margin: 0.9rem 0 0.45rem; }
   .tbl-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-sam); background: var(--panel); }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }
   th { font-weight: 600; color: var(--muted); font-size: 12px; white-space: nowrap; }
   td.num { font-family: var(--font-num); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
   tr:last-child td { border-bottom: 0; }
-  .bar-bg { display: inline-block; width: 56px; height: 6px; border-radius: 999px; background: var(--line); vertical-align: middle; margin-right: 6px; overflow: hidden; }
+  .bar-bg { display: inline-block; width: 52px; height: 6px; border-radius: 999px; background: var(--line); vertical-align: middle; margin-right: 6px; overflow: hidden; }
   .bar-fill { display: block; height: 100%; background: var(--ice); }
+
+  .pager { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; font-size: 12.5px; color: var(--muted); }
+  .pager-btns { display: inline-flex; gap: 6px; align-items: center; }
+
   .badge { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px;
     font-size: 12px; font-weight: 500; line-height: 1.4; border: 1px solid var(--line); color: var(--text); white-space: nowrap; }
   .badge::before { content: ""; width: 6px; height: 6px; border-radius: 999px; background: var(--muted); flex: none; }
@@ -64,27 +85,29 @@
   .badge.warn { border-color: color-mix(in srgb, var(--amber) 55%, transparent); color: var(--amber); background: color-mix(in srgb, var(--amber) 10%, transparent); }
   .badge.warn::before { background: var(--amber); }
   .badge.dim { color: var(--muted); background: transparent; }
-  .kpi-status { margin-top: 4px; }
-  .kpi-status .badge { font-size: 13px; padding: 3px 11px; }
 </style>
 </head>
 <body>
-<main class="wrap logs-page">
-  <div class="logs-head">
+<!-- Разделы Монитора: переносятся в боковую панель SAMShell -->
+<div hidden>
+  <div id="mon-side-nav" class="side-nav" role="navigation" aria-label="Разделы Монитора">
+    <button type="button" class="side-nav-btn" data-tab="services">Сервисы</button>
+    <button type="button" class="side-nav-btn" data-tab="tokens">Токены и кэш</button>
+    <button type="button" class="side-nav-btn" data-tab="recovery">Надзор</button>
+    <div class="side-nav-hint">Разделы открываются по прямой ссылке (?tab=…) и сохраняются после обновления.</div>
+  </div>
+</div>
+
+<main class="wrap mon-page">
+  <div class="mon-head">
     <div>
-      <h1 class="sam-h1" style="margin:0">Логи</h1>
-      <p>Вывод сервисов, расход токенов и журнал надзора.</p>
+      <h1 class="sam-h1" style="margin:0" id="page-title">Монитор</h1>
+      <p id="page-sub">Вывод сервисов, расход токенов и журнал надзора.</p>
     </div>
     <button type="button" class="sam-btn" id="btn-refresh">Обновить</button>
   </div>
 
-  <div class="tabs-bar" role="tablist">
-    <button type="button" class="tab-btn active" data-tab="service-logs">Сервисы</button>
-    <button type="button" class="tab-btn" data-tab="tokens">Токены и кэш</button>
-    <button type="button" class="tab-btn" data-tab="recovery">Надзор</button>
-  </div>
-
-  <section class="pane" id="pane-service-logs">
+  <section class="pane" id="pane-services">
     <div class="controls">
       <div class="file-pills" id="log-files"></div>
       <input type="search" class="filter-inp" id="log-filter" placeholder="Фильтр строк (ERROR, Bus, Tool…)">
@@ -94,7 +117,37 @@
   </section>
 
   <section class="pane" id="pane-tokens" hidden>
+    <div class="controls">
+      <div class="seg-group" id="period-group">
+        <button type="button" class="seg-btn" data-period="today">Сегодня</button>
+        <button type="button" class="seg-btn" data-period="24h">24ч</button>
+        <button type="button" class="seg-btn active" data-period="7d">7д</button>
+        <button type="button" class="seg-btn" data-period="30d">30д</button>
+      </div>
+      <select id="tok-role" class="filter-sel" aria-label="Роль"><option value="">Все роли</option></select>
+      <select id="tok-model" class="filter-sel" aria-label="Модель"><option value="">Все модели</option></select>
+    </div>
     <div class="cards" id="token-kpis"></div>
+    <div class="chart-card">
+      <div class="chart-head">
+        <span>Тренд использования</span>
+        <span class="chart-legend">
+          <span><i class="leg-dot" style="background:var(--amber)"></i>Входные токены</span>
+          <span><i class="leg-dot" style="background:var(--ice)"></i>Из KV-кэша</span>
+        </span>
+      </div>
+      <div id="token-chart"></div>
+    </div>
+    <div class="sec-title">Сводка по модели и роли</div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr><th>Модель</th><th>Роль</th><th class="num">Вызовов</th><th class="num">KV-кэш</th><th class="num">Медиана</th><th class="num">p95</th><th class="num">Сред. вход</th><th class="num">Выход</th></tr>
+        </thead>
+        <tbody id="token-groups"></tbody>
+      </table>
+    </div>
+    <div class="sec-title">Последние вызовы</div>
     <div class="tbl-wrap">
       <table>
         <thead>
@@ -102,6 +155,13 @@
         </thead>
         <tbody id="token-rows"></tbody>
       </table>
+    </div>
+    <div class="pager" id="token-pager">
+      <span id="pager-info"></span>
+      <div class="pager-btns">
+        <button type="button" class="sam-btn" id="page-prev">← Назад</button>
+        <button type="button" class="sam-btn" id="page-next">Вперёд →</button>
+      </div>
     </div>
   </section>
 
@@ -120,73 +180,108 @@
 
 <script>
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-let activeTab = 'service-logs';
-let activeLog = '';
+const VALID_TABS = ['services', 'tokens', 'recovery'];
+const TAB_META = {
+  services: ['Монитор · Сервисы', 'Логи сервисов со свёрткой повторов на сервере.'],
+  tokens: ['Монитор · Токены и кэш', 'Группировка по моделям, медианы задержки, тренд KV-кэша и пагинация.'],
+  recovery: ['Монитор · Надзор', 'Состояние автономного надзора и журнал проверок SHA-256.'],
+};
+
+const ROLE_LABELS = {
+  main: 'Основная', judge: 'Оценка', guard: 'Страж', workflow: 'Сценарий',
+  worker: 'Воркер', summarize: 'Сжатие', fast: 'Быстрая',
+};
+const STATE_META = {
+  green: ['Норма', 'ok'], degraded: ['Деградация', 'warn'], degraded_supervisor: ['Сбой надзора', 'warn'],
+  recovering: ['Восстановление', 'warn'], halted: ['Заблокирован', 'bad'], stopped: ['Выключен', 'dim'],
+};
+const AUDIT_META = {
+  lease_granted: ['Запуск ремонта', 'warn'], lease_revoked: ['Ремонт завершён', 'ok'],
+  halted_needs_human: ['Блокировка', 'bad'], halt_reset: ['Сброс блокировки', 'ok'],
+  mission_failed: ['Сбой ремонта', 'bad'], mission_succeeded: ['Ремонт успешен', 'ok'],
+};
+const statusBadge = (label, tone, raw = '') =>
+  `<span class="badge ${tone}"${raw ? ` title="${esc(raw)}"` : ''}>${esc(label)}</span>`;
+
+let state = { tab: 'services', log: '', period: '7d', role: '', model: '', page: 1, totalPages: 1 };
 let rawLogLines = [];
 
-document.querySelectorAll('.tab-btn').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    activeTab = btn.dataset.tab;
-    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
-    document.querySelectorAll('.pane').forEach((p) => { p.hidden = p.id !== 'pane-' + activeTab; });
-    refreshActive();
-  });
-});
-
-const TS_RE = /^(?:\[?(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?|\d{2}:\d{2}:\d{2})\]?\s+)/;
-
-function splitLineTs(line) {
-  const m = line.match(TS_RE);
-  if (!m) return { ts: '', body: line };
-  const raw = m[1];
-  const hhmmss = raw.length >= 19 ? raw.slice(11, 19) : raw.slice(0, 8);
-  return { ts: hhmmss, body: line.slice(m[0].length) };
+function readUrlState() {
+  const sp = new URLSearchParams(location.search);
+  const tab = sp.get('tab');
+  state.tab = VALID_TABS.includes(tab) ? tab : 'services';
+  state.log = sp.get('log') || '';
+  const p = sp.get('period');
+  if (['today', '24h', '7d', '30d'].includes(p)) state.period = p;
+  state.role = sp.get('role') || '';
+  state.model = sp.get('model') || '';
+  state.page = Math.max(1, parseInt(sp.get('page') || '1', 10) || 1);
 }
 
-function collapseRepeats(lines) {
-  const groups = [];
-  for (const line of lines) {
-    const { ts, body } = splitLineTs(line);
-    const prev = groups[groups.length - 1];
-    if (prev && prev.body === body) {
-      prev.count += 1;
-      if (ts) prev.lastTs = ts;
-    } else {
-      groups.push({ line, body, firstTs: ts, lastTs: ts, count: 1 });
-    }
+function syncUrl(push = false) {
+  const sp = new URLSearchParams(location.search);
+  sp.set('tab', state.tab);
+  if (state.tab === 'services' && state.log) sp.set('log', state.log); else sp.delete('log');
+  if (state.tab === 'tokens') {
+    sp.set('period', state.period);
+    if (state.role) sp.set('role', state.role); else sp.delete('role');
+    if (state.model) sp.set('model', state.model); else sp.delete('model');
+    if (state.page > 1) sp.set('page', String(state.page)); else sp.delete('page');
+  } else {
+    ['period', 'role', 'model', 'page'].forEach((k) => sp.delete(k));
   }
-  return groups;
+  const next = `${location.pathname}?${sp.toString()}`;
+  if (push) history.pushState({ tab: state.tab }, '', next);
+  else history.replaceState({ tab: state.tab }, '', next);
 }
+
+function applyTabUi() {
+  document.querySelectorAll('.side-nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
+  document.querySelectorAll('.pane').forEach((p) => { p.hidden = p.id !== 'pane-' + state.tab; });
+  const [title, sub] = TAB_META[state.tab] || ['Монитор', ''];
+  document.getElementById('page-title').textContent = title;
+  document.getElementById('page-sub').textContent = sub;
+  document.querySelectorAll('#period-group .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.period === state.period));
+}
+
+function switchTab(tab, push = true) {
+  if (!VALID_TABS.includes(tab)) return;
+  state.tab = tab;
+  applyTabUi();
+  syncUrl(push);
+  refreshActive();
+}
+
+const DUP_SUFFIX_RE = /\s+\[((?:\d{2}:\d{2}:\d{2}-\d{2}:\d{2}:\d{2}\s+·\s+)?×\d+)\]$/;
 
 function renderLogLines() {
   const q = document.getElementById('log-filter').value.trim().toLowerCase();
-  const dedup = document.getElementById('log-dedup').checked;
   const box = document.getElementById('log-content');
   const filtered = q ? rawLogLines.filter((l) => l.toLowerCase().includes(q)) : rawLogLines;
   if (!filtered.length) { box.textContent = 'Нет строк.'; return; }
-  const items = dedup ? collapseRepeats(filtered) : filtered.map((line) => ({ line, count: 1, firstTs: '', lastTs: '' }));
-  box.innerHTML = items.map(({ line, count, firstTs, lastTs }) => {
-    const cls = /error|exception|traceback|fail/i.test(line) ? 'log-err'
-      : /warn|timeout|halted|остановлен/i.test(line) ? 'log-warn'
-      : /\[bus\]|\[tool\]/i.test(line) ? 'log-bus' : '';
-    const range = firstTs && lastTs && firstTs !== lastTs ? `${firstTs}–${lastTs} · ` : '';
-    const badge = count > 1 ? `<span class="log-dup" title="Повторялось подряд ${count} раз">${range}×${count}</span>` : '';
-    const text = cls ? `<span class="${cls}">${esc(line)}</span>` : esc(line);
-    return text + badge;
+  box.innerHTML = filtered.map((line) => {
+    const m = line.match(DUP_SUFFIX_RE);
+    const mainText = m ? line.slice(0, m.index) : line;
+    const badge = m ? `<span class="log-dup">${esc(m[1])}</span>` : '';
+    const cls = /error|exception|traceback|fail/i.test(mainText) ? 'log-err'
+      : /warn|timeout|halted|остановлен/i.test(mainText) ? 'log-warn'
+      : /\[bus\]|\[tool\]/i.test(mainText) ? 'log-bus' : '';
+    const html = cls ? `<span class="${cls}">${esc(mainText)}</span>` : esc(mainText);
+    return html + badge;
   }).join('\n');
   box.scrollTop = box.scrollHeight;
 }
-document.getElementById('log-filter').addEventListener('input', renderLogLines);
-document.getElementById('log-dedup').addEventListener('change', renderLogLines);
 
-async function loadLogFile(name) {
-  activeLog = name;
+async function loadLogFile(name, updateUrl = false) {
+  state.log = name;
+  if (updateUrl) syncUrl(false);
   document.querySelectorAll('.file-pill').forEach((b) => b.classList.toggle('active', b.dataset.name === name));
+  const dedup = document.getElementById('log-dedup').checked ? 1 : 0;
   const box = document.getElementById('log-content');
   try {
-    const r = await fetch(`/sam/stand/logs/${encodeURIComponent(name)}?lines=180`);
+    const r = await fetch(`/sam/stand/logs/${encodeURIComponent(name)}?lines=180&dedup=${dedup}`);
     const d = await r.json();
-    rawLogLines = String(d.tail || d.content || '').split(/\r?\n/).filter(Boolean);
+    rawLogLines = String(d.content || d.tail || '').split(/\r?\n/).filter(Boolean);
     renderLogLines();
   } catch (e) {
     box.textContent = 'Не удалось прочитать лог: ' + e;
@@ -200,79 +295,122 @@ async function loadLogsList() {
     const d = await r.json();
     const names = (d.logs || d.files || []).map((x) => (typeof x === 'string' ? x : x.name)).filter(Boolean);
     if (!names.length) { wrap.textContent = 'Логов пока нет'; return; }
-    if (!activeLog || !names.includes(activeLog)) activeLog = names.includes('gateway') ? 'gateway' : names[0];
-    wrap.innerHTML = names.map((n) => `<button type="button" class="file-pill${n === activeLog ? ' active' : ''}" data-name="${esc(n)}">${esc(n)}</button>`).join('');
-    wrap.querySelectorAll('.file-pill').forEach((b) => b.addEventListener('click', () => loadLogFile(b.dataset.name)));
-    await loadLogFile(activeLog);
+    if (!state.log || !names.includes(state.log)) state.log = names.includes('gateway') ? 'gateway' : names[0];
+    wrap.innerHTML = names.map((n) => `<button type="button" class="file-pill${n === state.log ? ' active' : ''}" data-name="${esc(n)}">${esc(n)}</button>`).join('');
+    wrap.querySelectorAll('.file-pill').forEach((b) => b.addEventListener('click', () => loadLogFile(b.dataset.name, true)));
+    await loadLogFile(state.log, false);
   } catch (e) {
     document.getElementById('log-content').textContent = 'Ошибка загрузки списка логов: ' + e;
   }
 }
 
-const ROLE_LABELS = {
-  main: 'Основная',
-  judge: 'Оценка',
-  guard: 'Страж',
-  workflow: 'Сценарий',
-  worker: 'Воркер',
-  summarize: 'Сжатие',
-  fast: 'Быстрая',
-};
+function renderTrendSvg(points) {
+  const el = document.getElementById('token-chart');
+  if (!points || !points.length || points.every((p) => !p.input_tokens)) {
+    el.innerHTML = '<div style="color:var(--muted);font-size:12.5px;padding:24px 0;text-align:center">Недостаточно данных за выбранный период</div>';
+    return;
+  }
+  const W = 720, H = 140, padL = 44, padR = 12, padT = 10, padB = 22;
+  const maxV = Math.max(1, ...points.map((p) => p.input_tokens));
+  const stepX = (W - padL - padR) / Math.max(1, points.length - 1);
+  const yOf = (v) => padT + (H - padT - padB) * (1 - v / maxV);
+  const xOf = (i) => padL + i * stepX;
+  const poly = (key) => points.map((p, i) => `${xOf(i).toFixed(1)},${yOf(p[key]).toFixed(1)}`).join(' ');
+  const area = (key) => `${xOf(0).toFixed(1)},${H - padB} ${poly(key)} ${xOf(points.length - 1).toFixed(1)},${H - padB}`;
+  const fmtK = (v) => v >= 1000 ? `${Math.round(v / 1000)}k` : String(v);
+  const ticks = [0, 0.5, 1].map((f) => {
+    const y = yOf(maxV * f);
+    return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--line)" stroke-dasharray="3 3"/>
+      <text x="${padL - 6}" y="${y + 4}" text-anchor="end" fill="var(--muted)" font-size="10">${fmtK(Math.round(maxV * f))}</text>`;
+  }).join('');
+  const labels = points.map((p, i) => (i % Math.ceil(points.length / 6) === 0 || i === points.length - 1)
+    ? `<text x="${xOf(i)}" y="${H - 5}" text-anchor="middle" fill="var(--muted)" font-size="10">${esc(p.label)}</text>` : '').join('');
+  el.innerHTML = `<svg class="trend-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+    ${ticks}
+    <polygon points="${area('input_tokens')}" fill="var(--amber)" fill-opacity="0.12"/>
+    <polygon points="${area('cached_input_tokens')}" fill="var(--ice)" fill-opacity="0.18"/>
+    <polyline points="${poly('input_tokens')}" fill="none" stroke="var(--amber)" stroke-width="2"/>
+    <polyline points="${poly('cached_input_tokens')}" fill="none" stroke="var(--ice)" stroke-width="2"/>
+    ${labels}
+  </svg>`;
+}
 
-const statusBadge = (label, tone, raw = '') =>
-  `<span class="badge ${tone}"${raw ? ` title="${esc(raw)}"` : ''}>${esc(label)}</span>`;
+function syncSelectOptions(sel, values, current, allLabel, labelMap) {
+  const prev = current || '';
+  const opts = [`<option value="">${allLabel}</option>`].concat(
+    values.map((v) => `<option value="${esc(v)}"${v === prev ? ' selected' : ''}>${esc(labelMap ? (labelMap[v] || v) : v)}</option>`)
+  );
+  sel.innerHTML = opts.join('');
+}
 
 async function loadTokens() {
   try {
-    const r = await fetch('/sam/stand/tokens?limit=50');
+    const qs = new URLSearchParams({
+      period: state.period, page: String(state.page), page_size: '15',
+    });
+    if (state.role) qs.set('role', state.role);
+    if (state.model) qs.set('model', state.model);
+    const r = await fetch(`/sam/stand/tokens?${qs.toString()}`);
     const d = await r.json();
     const s = d.summary || {};
+    const facets = d.facets || {};
+    syncSelectOptions(document.getElementById('tok-role'), facets.roles || [], state.role, 'Все роли', ROLE_LABELS);
+    syncSelectOptions(document.getElementById('tok-model'), facets.models || [], state.model, 'Все модели', null);
+
+    const pct = s.cache_pct ?? 0;
     document.getElementById('token-kpis').innerHTML = `
-      <div class="kpi"><div class="kpi-lbl">Запросов</div><div class="kpi-val">${s.calls || 0}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Попадание в кэш</div><div class="kpi-val ok">${s.cache_pct ?? 0}%</div></div>
-      <div class="kpi"><div class="kpi-lbl">Средняя задержка</div><div class="kpi-val">${s.avg_latency_ms || 0} мс</div></div>
-      <div class="kpi"><div class="kpi-lbl">Входных токенов</div><div class="kpi-val">${(s.input_tokens || 0).toLocaleString('ru-RU')}</div></div>`;
+      <div class="kpi"><div class="kpi-lbl">Запросов</div><div class="kpi-val">${(s.calls || 0).toLocaleString('ru-RU')}</div>
+        <div class="kpi-sub">Выход: ${(s.output_tokens || 0).toLocaleString('ru-RU')} ток.</div></div>
+      <div class="kpi"><div class="kpi-lbl">Попадание в кэш</div><div class="kpi-val ok">${pct}%</div>
+        <div class="kpi-bar"><span class="kpi-bar-fill" style="width:${Math.min(100, pct)}%"></span></div></div>
+      <div class="kpi"><div class="kpi-lbl">Медиана задержки</div><div class="kpi-val">${s.p50_latency_ms || 0} мс</div>
+        <div class="kpi-sub">p95: ${s.p95_latency_ms || 0} мс · сред. ${s.avg_latency_ms || 0} мс</div></div>
+      <div class="kpi"><div class="kpi-lbl">Входных токенов</div><div class="kpi-val">${(s.input_tokens || 0).toLocaleString('ru-RU')}</div>
+        <div class="kpi-sub">Из кэша: ${(s.cached_input_tokens || 0).toLocaleString('ru-RU')}</div></div>`;
+
+    renderTrendSvg(d.trend || []);
+
+    const gBody = document.getElementById('token-groups');
+    const groups = d.by_group || [];
+    gBody.innerHTML = groups.length ? groups.map((g) => `<tr>
+      <td>${esc(g.model)}</td>
+      <td>${statusBadge(ROLE_LABELS[g.role] || g.role, g.role === 'main' ? 'ok' : 'dim', g.role)}</td>
+      <td class="num">${g.calls}</td>
+      <td class="num"><span class="bar-bg"><span class="bar-fill" style="width:${g.cache_pct}%"></span></span>${g.cache_pct}%</td>
+      <td class="num">${g.p50_latency_ms} мс</td>
+      <td class="num">${g.p95_latency_ms} мс</td>
+      <td class="num">${g.avg_input_tokens.toLocaleString('ru-RU')}</td>
+      <td class="num">${g.output_tokens.toLocaleString('ru-RU')}</td>
+    </tr>`).join('') : '<tr><td colspan="8" style="color:var(--muted)">Нет данных за период</td></tr>';
+
     const tbody = document.getElementById('token-rows');
     const rows = d.rows || [];
-    if (!rows.length) { tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted)">Записей пока нет</td></tr>'; return; }
-    tbody.innerHTML = rows.map((row) => {
-      const pct = row.input_tokens ? Math.round((row.cached_input_tokens / row.input_tokens) * 100) : 0;
+    tbody.innerHTML = rows.length ? rows.map((row) => {
+      const rp = row.input_tokens ? Math.round((row.cached_input_tokens / row.input_tokens) * 100) : 0;
       const t = row.ts ? row.ts.slice(11, 19) : '';
-      const roleCode = String(row.role || '');
-      const roleLbl = ROLE_LABELS[roleCode] || roleCode;
+      const rc = String(row.role || '');
       return `<tr>
         <td class="num">${esc(t)}</td>
         <td>${esc(row.session)}</td>
-        <td>${statusBadge(roleLbl, roleCode === 'main' ? 'ok' : 'dim', roleCode)}</td>
+        <td>${statusBadge(ROLE_LABELS[rc] || rc, rc === 'main' ? 'ok' : 'dim', rc)}</td>
         <td>${esc(row.model)}</td>
         <td class="num">${row.input_tokens.toLocaleString('ru-RU')}</td>
-        <td class="num"><span class="bar-bg"><span class="bar-fill" style="width:${pct}%"></span></span>${pct}%</td>
+        <td class="num"><span class="bar-bg"><span class="bar-fill" style="width:${rp}%"></span></span>${rp}%</td>
         <td class="num">${row.output_tokens}</td>
         <td class="num">${row.latency_ms} мс</td>
       </tr>`;
-    }).join('');
+    }).join('') : '<tr><td colspan="8" style="color:var(--muted)">Записей пока нет</td></tr>';
+
+    const pg = d.pagination || { page: 1, total_pages: 1, total_rows: rows.length };
+    state.page = pg.page;
+    state.totalPages = pg.total_pages;
+    document.getElementById('pager-info').textContent = `Страница ${pg.page} из ${pg.total_pages} · всего ${pg.total_rows}`;
+    document.getElementById('page-prev').disabled = pg.page <= 1;
+    document.getElementById('page-next').disabled = pg.page >= pg.total_pages;
   } catch (e) {
     document.getElementById('token-rows').innerHTML = `<tr><td colspan="8" class="log-err">${esc(e)}</td></tr>`;
   }
 }
-
-const STATE_META = {
-  green: ['Норма', 'ok'],
-  degraded: ['Деградация', 'warn'],
-  degraded_supervisor: ['Сбой надзора', 'warn'],
-  recovering: ['Восстановление', 'warn'],
-  halted: ['Заблокирован', 'bad'],
-  stopped: ['Выключен', 'dim'],
-};
-
-const AUDIT_META = {
-  lease_granted: ['Запуск ремонта', 'warn'],
-  lease_revoked: ['Ремонт завершён', 'ok'],
-  halted_needs_human: ['Блокировка', 'bad'],
-  halt_reset: ['Сброс блокировки', 'ok'],
-  mission_failed: ['Сбой ремонта', 'bad'],
-  mission_succeeded: ['Ремонт успешен', 'ok'],
-};
 
 async function loadRecovery() {
   try {
@@ -307,14 +445,37 @@ async function loadRecovery() {
 }
 
 function refreshActive() {
-  if (activeTab === 'service-logs') loadLogsList();
-  else if (activeTab === 'tokens') loadTokens();
-  else if (activeTab === 'recovery') loadRecovery();
+  if (state.tab === 'services') loadLogsList();
+  else if (state.tab === 'tokens') loadTokens();
+  else if (state.tab === 'recovery') loadRecovery();
 }
 
+document.querySelectorAll('.side-nav-btn').forEach((btn) => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab, true));
+});
+document.querySelectorAll('#period-group .seg-btn').forEach((btn) => {
+  btn.addEventListener('click', () => { state.period = btn.dataset.period; state.page = 1; applyTabUi(); syncUrl(false); loadTokens(); });
+});
+document.getElementById('tok-role').addEventListener('change', (e) => { state.role = e.target.value; state.page = 1; syncUrl(false); loadTokens(); });
+document.getElementById('tok-model').addEventListener('change', (e) => { state.model = e.target.value; state.page = 1; syncUrl(false); loadTokens(); });
+document.getElementById('page-prev').addEventListener('click', () => { if (state.page > 1) { state.page -= 1; syncUrl(false); loadTokens(); } });
+document.getElementById('page-next').addEventListener('click', () => { if (state.page < state.totalPages) { state.page += 1; syncUrl(false); loadTokens(); } });
+document.getElementById('log-filter').addEventListener('input', renderLogLines);
+document.getElementById('log-dedup').addEventListener('change', () => { if (state.log) loadLogFile(state.log, false); });
 document.getElementById('btn-refresh').addEventListener('click', refreshActive);
-refreshActive();
-setInterval(refreshActive, 5000);
+addEventListener('popstate', () => { readUrlState(); applyTabUi(); refreshActive(); });
+
+addEventListener('DOMContentLoaded', () => {
+  const navNode = document.getElementById('mon-side-nav');
+  if (window.SAMShell && SAMShell.enabled && navNode) {
+    SAMShell.setDefaultPanel('Монитор', navNode);
+  }
+  readUrlState();
+  applyTabUi();
+  syncUrl(false);
+  refreshActive();
+  setInterval(refreshActive, 5000);
+});
 </script>
 </body>
 </html>
