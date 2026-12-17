@@ -70,9 +70,8 @@ NO_PROGRESS_LIMIT = env_int("SAM_NO_PROGRESS_LIMIT", 3)
 # повторов (provider_transform.sampling_for_provider), предел только ограничивает цену такого сбоя. Выше 8192 не
 # поднимать без проверки поставщика: у gemini-2.0-flash потолок вывода 8192, больший max_tokens - ответ 400.
 MAX_TOKENS_TOOLS = env_int("SAM_LOOP_MAX_TOKENS", 8192)
-# Ход только с ответом (tool_choice="none"): аргументов в нём нет, остаётся прежняя отсечка против repetition
-# collapse у gemma и qwen
-MAX_TOKENS_TEXT = env_int("SAM_LOOP_MAX_TOKENS_TEXT", 2048)
+# Ход только с ответом (tool_choice="none"): у GLM reasoning входит в выход, поэтому 4096 вместо 2048
+MAX_TOKENS_TEXT = env_int("SAM_LOOP_MAX_TOKENS_TEXT", 4096)
 TRUNCATED_FINISH = "length"   # finish_reason OpenAI-совместимого ответа, упёршегося в max_tokens
 TRUNCATED_CALL = "Вызов {name} обрезан по длине ответа (предел {limit} токенов): {advice}."
 TRUNCATED_REPLY = "Ответ обрезан по длине (предел {limit} токенов): {advice}."   # вызов из текста, имени не видно

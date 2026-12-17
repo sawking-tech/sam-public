@@ -1,6 +1,6 @@
 """Сессии монитора: вид по признакам (gateway/session_kinds.py), удаление со всеми следами и уборка умерших агентов
 и старых проверок (gateway/session_purge.py), ручки GET и DELETE /sam/sessions. История - на mongomock."""
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -41,6 +41,22 @@ def test_selector_rows_are_fresh_first_and_old_checks_are_stale():
                      "homepc": False}                                  # канал человека не устаревает
     assert {r["id"] for r in got if r["protected"]} == {"voice", "homepc"}
     assert [r["id"] for r in got if r["default"]] == ["homepc"]
+
+
+@pytest.mark.parametrize("now_dt,row_dt", [
+    (NOW, NOW.replace(tzinfo=timezone.utc) - timedelta(hours=2)),
+    (NOW.replace(tzinfo=timezone.utc), NOW - timedelta(hours=2)),
+    (NOW, NOW.replace(tzinfo=timezone.utc) - timedelta(days=3)),
+])
+def test_describe_and_merge_handle_mixed_naive_and_aware_datetimes(now_dt, row_dt):
+    merged = sk.merge_summaries(
+        [{"id": "fast-1", "last": row_dt, "count": 2}],
+        [{"id": "fast-1", "last": NOW - timedelta(hours=1), "count": 3}],
+    )
+    assert merged[0]["count"] == 5
+    got = sk.describe([{"id": "fast-1", "last": row_dt, "count": 2}], PEOPLE, PROTECTED, "homepc", now_dt, FRESH)
+    assert got[0]["id"] == "fast-1"
+    assert isinstance(got[0]["stale"], bool)
 
 
 def test_purge_removes_every_trace_of_the_session(mongo_db):

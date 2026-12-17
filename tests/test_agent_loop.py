@@ -214,7 +214,7 @@ async def test_loop_limit_tools_turn_and_text_turn(monkeypatch):
     assert [(c["tool_choice"], c["max_tokens"]) for c in llm.calls] == [("auto", 8000)] * 5 + [("none", 1000)]
 
 
-@pytest.mark.parametrize("env, expected", [({}, (8192, 2048)),
+@pytest.mark.parametrize("env, expected", [({}, (8192, 4096)),
                                            ({"SAM_LOOP_MAX_TOKENS": "12000", "SAM_LOOP_MAX_TOKENS_TEXT": "900"},
                                             (12000, 900))], ids=["default", "from_env"])
 def test_loop_limits_come_from_env(env, expected):

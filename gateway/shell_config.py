@@ -14,17 +14,18 @@ from pathlib import Path
 from . import apps, builtin_apps
 
 STORAGE_KEY = "sam"                 # префикс памяти браузера: тема, сторона и открытость панели
-MONITOR_KEY, APPS_KEY = apps.MONITOR_SLUG, apps.APPS_SLUG
+MONITOR_KEY, APPS_KEY, LOGS_KEY = apps.MONITOR_SLUG, apps.APPS_SLUG, apps.LOGS_SLUG
 APPS_TITLE = "Приложения"
 
 
 def nav(root: Path, gateway_port: int | None) -> list[dict]:
     """Страницы SAM по порядку (docs/features/shell.md): «Приложения» - домашний экран, затем закреплённые:
-    монитор, радар (если поставлен), свои закреплённые - новые первыми. Список строится из манифестов; все страницы
+    монитор, логи, радар (если поставлен), свои закреплённые - новые первыми. Список строится из манифестов; все страницы
     - на шлюзе (приложения - его страница с SAM-204)."""
     builtins = {b.slug: b for b in builtin_apps.scan(root)[0]}
     items = [{"key": APPS_KEY, "name": APPS_TITLE, "port": gateway_port, "path": builtin_apps.APPS_PATH},
-             {"key": MONITOR_KEY, "name": "Монитор", "port": gateway_port, "path": builtin_apps.MONITOR_PATH}]
+             {"key": MONITOR_KEY, "name": "Монитор", "port": gateway_port, "path": builtin_apps.MONITOR_PATH},
+             {"key": LOGS_KEY, "name": "Логи", "port": gateway_port, "path": builtin_apps.LOGS_PATH}]
     radar = builtins.get(apps.RADAR_SLUG)
     if radar:                       # радар - отдельный процесс, шлюз отдаёт его по /apps/radar/ (gateway/builtin_proxy.py)
         items.append({"key": radar.slug, "name": radar.name, "port": gateway_port, "path": builtin_apps.page_path(radar)})

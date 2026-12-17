@@ -61,8 +61,12 @@ setInterval(refreshHistoryOff, HISTORY_OFF_POLL_MS);
 /* Каркас: статус и кнопки - в полосу, задачи, настройки, душа и фильтр - вкладками панели */
 addEventListener('DOMContentLoaded', () => {
   if (!window.SAMShell || !SAMShell.enabled) return;
-  SAMShell.setStatus(document.getElementById('mon-status'));
-  SAMShell.setTools(...document.getElementById('mon-tools').children);
+  const monStatus = document.getElementById('mon-status');
+  const monTools = document.getElementById('mon-tools');
+  monStatus.hidden = false;
+  monTools.hidden = false;
+  SAMShell.setStatus(monStatus);
+  SAMShell.setTools(...monTools.children);
   const tasksTitle = document.createElement('span');
   tasksTitle.append('Задачи');
   SAMShell.setDefaultPanel('Монитор', [

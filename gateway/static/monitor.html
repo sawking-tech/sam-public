@@ -50,7 +50,7 @@
     .status-pill.dim { color: var(--muted); background: transparent; max-width: 240px; }
     .status-pill.warn { border-color: var(--amber); color: var(--amber); }
     .status-pill.bad { border-color: var(--alarm); color: var(--alarm); }
-    .status-pill[hidden], #compression[hidden], #history-off[hidden] { display: none; }
+    .status-pill[hidden], #history-off[hidden], #mon-status[hidden], #mon-tools[hidden] { display: none; }
     #main-model, #history-off { flex: none; }
     #conn { display: inline-flex; align-items: center; gap: 8px; }
     #ev-count { color: var(--muted); }
@@ -289,15 +289,12 @@
 </head>
 <body>
 
-<!-- в полосу каркаса (statusbar/tools ниже переносит скрипт): чистые пилюли по центру, связь, счётчик и STOP справа -->
-<span class="mon-status" id="mon-status">
+<!-- в полосу каркаса (statusbar/tools ниже переносит скрипт): только модель, связь и STOP; скрыты до переноса -->
+<span class="mon-status" id="mon-status" hidden>
   <span id="main-model" class="status-pill" title="Активная модель SAM">…</span>
-  <span id="disabled-mods" class="status-pill dim" hidden title="Модули, выключенные в настройках (config/features.json / .env)"></span>
-  <span id="cortex-sup" class="status-pill warn" hidden title="Статус автономного надзора CortexSup (/sam/stand/recovery)"></span>
-  <span id="compression" class="status-pill dim" hidden title="Сжатие истории по сессиям из /health"></span>
   <span id="history-off" class="status-pill bad" hidden title="Настройки: «Отладка: не сохранять историю»">история выкл</span>
 </span>
-<span id="mon-tools" style="display:contents">
+<span id="mon-tools" hidden style="display:contents">
   <span id="conn" title="Связь монитора со шлюзом"><span id="conn-dot" class="sam-live"></span><span id="conn-lbl">нет связи</span>
     <span id="ev-count" class="sam-num" title="событий в ленте"></span></span>
   <button class="bar-btn" type="button" id="tasks-open" onclick="SAMShell.openPanel({tab: 'tasks'})"
