@@ -416,3 +416,38 @@ def test_near_identical_facts_do_not_both_reach_the_turn(mongo_db, fake_qdrant, 
     monkeypatch.setattr(rag_module, "_store", lambda: store)
     lines = rag_module.get_rag_context("кто гуляет", limit=2).splitlines()
     assert len(lines) == 2 and f"- {other}" in lines
+
+
+def test_qdrant_client_initializes_once_under_concurrency_and_closes(mongo_db):
+    """_get_qdrant() потокобезопасен (клиент создаётся 1 раз), а close() закрывает его и сбрасывает кэш."""
+    created = []
+    closed = []
+    barrier = threading.Barrier(4)
+
+    class _FakeLocalQdrant:
+        def close(self):
+            closed.append(True)
+
+    def factory():
+        created.append(1)
+        return _FakeLocalQdrant()
+
+    store = RAGStore(memory_repo=MemoryRepo(mongo_db), qdrant_client_factory=factory)
+
+    def worker():
+        barrier.wait()
+        return store._get_qdrant()
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(created) == 1
+    assert store._get_qdrant() is not None
+    store.close()
+    assert closed == [True] and store._qdrant is None
+    # Повторное обращение после close() создаёт новый экземпляр
+    store._get_qdrant()
+    assert len(created) == 2

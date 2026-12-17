@@ -604,6 +604,39 @@ async def stand_logs_tail(name: str, lines: int = 80, dedup: int = 1):
 
 _log_alert_cooldowns: dict[str, float] = {}
 LOG_ALERTS_INTERVAL_S = env_int("SAM_LOG_ALERTS_INTERVAL_S", 30)
+_POLL_NOISE_PATHS = (
+    "/health",
+    "/sam/stand/logs",
+    "/sam/stand/tokens",
+    "/sam/stand/alerts",
+    "/sam/stand/recovery",
+    "/sam/client/heartbeat",
+)
+
+
+class _PollingAccessFilter(logging.Filter):
+    """Отсекает успешный 200-й поллинг монитора/хелсчеков из access-лога, чтобы не раздувать log-storm."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5:
+            try:
+                status = int(args[4])
+            except (TypeError, ValueError):
+                status = 0
+            if status != 200:
+                return True
+            path = str(args[2]).split("?", 1)[0]
+            return not any(path == p or path.startswith(p + "/") for p in _POLL_NOISE_PATHS)
+
+        msg = record.getMessage()
+        if '" 200' not in msg:
+            return True
+        for p in _POLL_NOISE_PATHS:
+            for sep in (" ", "?", '"', "/"):
+                if f" {p}{sep}" in msg:
+                    return False
+        return True
 
 
 @app.get("/sam/stand/alerts")
@@ -611,7 +644,7 @@ async def stand_alerts_list():
     """Список правил-хелсчеков по логам с текущим статусом оценки (#74)."""
     from common import log_alerts as _la
     store = _la.LogAlertStore()
-    statuses, _ = await asyncio.to_thread(_la.evaluate_rules, store.list_rules(), state=_log_alert_cooldowns)
+    statuses, _ = await asyncio.to_thread(_la.evaluate_rules, store.list_rules(), state=dict(_log_alert_cooldowns))
     firing = sum(1 for s in statuses if s["status"] == "firing")
     enabled = sum(1 for s in statuses if s["enabled"])
     by_sam = sum(1 for s in statuses if s.get("created_by") == "sam")
@@ -722,6 +755,13 @@ async def _stop_warm_sandboxes() -> None:
 async def _close_builtin_proxy() -> None:
     from . import builtin_proxy
     await builtin_proxy.close()
+
+
+@app.on_event("shutdown")
+async def _close_rag_qdrant() -> None:
+    """Освобождает файловый lock Qdrant (data/qdrant/.lock) при остановке шлюза."""
+    from . import rag
+    await asyncio.to_thread(rag.close)
 
 
 @app.post("/sam/event")
@@ -925,17 +965,26 @@ async def get_tasks_for_monitor(limit: int = 0):
 # ─── Compress API ─────────────────────────────────────────────────────────────
 
 @app.post("/sam/sessions/{session_id}/compress")
-async def compress_session_endpoint(session_id: str):
-    """Явное сжатие истории сессии."""
+async def compress_session_endpoint(session_id: str, force: bool = True):
+    """Явное сжатие истории сессии по матрице бакетов B0..B3 (force=true запускает лавину вверх)."""
     if not _mongo_ok:
         raise HTTPException(status_code=503, detail="MongoDB unavailable")
 
-    from .agent import compress_session_history
+    from .agent import compress_session_history, session_repo
+    from . import compression
     from .llm_router import get_service_llm
 
     llm_config = await get_service_llm()   # сводку пишет служебная модель, как в фоне (SAM-226)
-    result = await compress_session_history(session_id, llm_config)
-    return {"status": "ok", "result": result}
+    result = await compress_session_history(session_id, llm_config, force=force)
+    specs = compression.build_bucket_matrix()
+    msgs = session_repo.get_all_for_compression(session_id)
+    return {
+        "status": "ok",
+        "result": result,
+        "limit": sum(s.max_msgs for s in specs),
+        "total_msgs": len(msgs),
+        "buckets": compression.bucket_stats(msgs, specs),
+    }
 
 
 # ─── Tasks API ────────────────────────────────────────────────────────────────
@@ -1189,7 +1238,7 @@ async def health():
     body["quiet"] = await asyncio.to_thread(_quiet_book.active)   # тихие сессии (gateway/quiet_mode.py)
     try:
         from common import log_alerts as _la
-        _statuses, _ = await asyncio.to_thread(_la.evaluate_rules, _la.LogAlertStore().list_rules(), state=_log_alert_cooldowns)
+        _statuses, _ = await asyncio.to_thread(_la.evaluate_rules, _la.LogAlertStore().list_rules(), state=dict(_log_alert_cooldowns))
         _firing = [s for s in _statuses if s["status"] == "firing"]
         body["log_alerts"] = {
             "total": len(_statuses),
@@ -1790,6 +1839,9 @@ async def _sweep_sessions() -> None:
 @app.on_event("startup")
 async def _watch_log_alerts() -> None:
     """Периодическая оценка правил по логам (#74): новые срабатывания уходят событием log_alert_fired в EventBus."""
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _PollingAccessFilter) for f in access_logger.filters):
+        access_logger.addFilter(_PollingAccessFilter())
     if not env_bool("SAM_LOG_ALERTS_EVAL", True):
         return
 
@@ -1810,6 +1862,23 @@ async def _watch_log_alerts() -> None:
     asyncio.create_task(run(), name="log-alerts-eval")
 
 
+def _run_startup_warmup(rag_mod, sync_fn) -> None:
+    """Прогревает Qdrant/эмбеддер и независимо запускает сверку скиллов даже при сбое Qdrant."""
+    try:
+        rag_mod.ensure_collection()
+    except Exception as exc:
+        print(f"[RAG] коллекция не готова: {exc}")
+    try:
+        rag_mod.embed("warmup")
+        print("[RAG] эмбеддер прогрет")
+    except Exception as exc:
+        print(f"[RAG] прогрев эмбеддера не удался, загрузится на первом ходе: {exc}")
+    try:
+        print(f"[Skills] сверка с памятью: {sync_fn()}")   # факты скиллов - даже если Qdrant заблокирован
+    except Exception as exc:
+        print(f"[Skills] сверка с памятью не удалась: {exc}")
+
+
 @app.on_event("startup")
 async def _warm_embedder() -> None:
     """Эмбеддер памяти грузится в фоне на старте, а не на первом ходе.
@@ -1822,17 +1891,8 @@ async def _warm_embedder() -> None:
     if not env_bool("SAM_WARM_EMBEDDER", True):
         return
 
-    def warm() -> None:
-        rag.ensure_collection()
-        rag.embed("warmup")
-        print(f"[Skills] сверка с памятью: {sync_skills()}")   # факты скиллов - после прогрева, без ожидания хода
-
     async def run() -> None:
-        try:
-            await asyncio.to_thread(warm)
-            print("[RAG] эмбеддер прогрет")
-        except Exception as exc:
-            print(f"[RAG] прогрев эмбеддера не удался, загрузится на первом ходе: {exc}")
+        await asyncio.to_thread(_run_startup_warmup, rag, sync_skills)
 
     asyncio.create_task(run(), name="warm-embedder")
 

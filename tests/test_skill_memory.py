@@ -74,3 +74,47 @@ def test_skill_sync_skips_when_memory_down(memory):
     store, repo, _ = memory
     assert "error" in skill_memory.sync([RADAR], store, repo, lambda: False)
     assert repo.find_one({"tags": "skill"}) is None
+
+
+@pytest.mark.parametrize("db_kind, expected", [
+    ("sqlite", True),
+    ("mongo", True),
+    ("none", False),
+    ("sqlite_broken", False),
+    ("mongo_broken", False),
+], ids=["sqlite-ok", "mongo-ok", "none", "sqlite-error", "mongo-error"])
+def test_agent_memory_alive_supports_sqlite_and_mongo(monkeypatch, tmp_path, db_kind, expected):
+    """_memory_alive должен проверять и SqliteStore (SELECT 1), и Mongo (command ping), не ломая sync_skills на SQLite."""
+    from gateway import agent
+    from gateway.sqlite_store import SqliteStore
+
+    store = None
+    if db_kind == "sqlite":
+        store = SqliteStore(tmp_path / "alive.db")
+        fake_db = store
+    elif db_kind == "mongo":
+        class _FakeMongo:
+            def command(self, name):
+                assert name == "ping"
+                return {"ok": 1}
+        fake_db = _FakeMongo()
+    elif db_kind == "sqlite_broken":
+        class _BrokenSqlite:
+            def fetchone(self, sql):
+                raise RuntimeError("sqlite down")
+        fake_db = _BrokenSqlite()
+    elif db_kind == "mongo_broken":
+        class _BrokenMongo:
+            def command(self, name):
+                raise ConnectionError("mongo down")
+        fake_db = _BrokenMongo()
+    else:
+        fake_db = None
+
+    monkeypatch.setattr(agent, "_db", fake_db)
+    monkeypatch.setattr(agent, "_storage", None)
+    try:
+        assert agent._memory_alive() is expected
+    finally:
+        if store is not None:
+            store.close()

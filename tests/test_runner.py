@@ -98,7 +98,7 @@ def _skill_history(users_after: int) -> list[dict]:
     ("workpc", [], "", ["Устройство сессии (инициатор, дефолт для create_task): workpc"], []),
     ("s", [], "факт1\nфакт2", ["Из памяти (используй активно):\nфакт1\nфакт2"], []),
     ("s", [{"role": "summary", "content": "обсуждали кофе", "time_range": "10:00-11:00"}], "",
-     ["[Сжатая история предыдущего диалога]:\n[10:00-11:00] обсуждали кофе"], []),
+     ["[Сводка B1 | 10:00-11:00] обсуждали кофе"], []),
     ("s", _skill_history(2), "", ["radar_where(person)"], []),
     ("s", _skill_history(runner.LINGER_TURNS), "", [], ["radar_where(person)"]),
     ("s", [{"role": "tool", "tool_name": "radar_where", "content": "кухня"}], "", [], ["кухня"]),
@@ -106,7 +106,12 @@ def _skill_history(users_after: int) -> list[dict]:
 async def test_system_prompt_carries_device_memory_summary_and_skill(session, history, rag, present, absent):
     deps = runner_deps(said("Ок."), history=history, rag=rag)
     await runner.run_turn(deps, "дальше", device_id=session)
-    assert _first_request(deps)[0]["content"].startswith("ROOT SYS")
+    req = _first_request(deps)
+    assert req[0]["content"].startswith("ROOT SYS")
+    if history and history[0].get("role") == "summary":
+        # Сводка должна жить инлайн в треде (для KV-кэша), а не в system-промпте
+        assert "обсуждали кофе" not in req[0]["content"]
+        assert any("обсуждали кофе" in m["content"] for m in req[1:])
     text = _all_text(deps)
     assert all(p in text for p in present)
     assert not any(a in text for a in absent)
@@ -168,6 +173,22 @@ async def test_native_history_gives_past_calls_as_tool_calls_not_text():
     assert [m["tool_call_id"] for m in answers] == ids and all(m["content"] == runner.HISTORY_RESULT for m in answers)
     roles = [m["role"] for m in sent]
     assert roles[roles.index("tool") + 2] == "assistant"                       # итог хода - после ответов инструмента
+
+
+def test_native_tool_turns_uses_stable_ids_across_window_shift():
+    """Сдвиг истории сверху (удаление/скрытие старого) не меняет tool_call_id оставшихся вызовов (KV-кэш)."""
+    calls = [
+        {"msg_id": "m-aaa", "tool_name": "search_web", "tool_args": {"query": "x"}},
+        {"msg_id": "m-bbb", "tool_name": "remember", "tool_args": {"text": "y"}},
+        {"msg_id": "m-bbb", "tool_name": "quiet", "tool_args": {}},  # дубль msg_id не даёт коллизии в батче
+    ]
+    batch_a = runner.native_tool_turns(calls, start=2)
+    batch_b = runner.native_tool_turns(calls, start=10)
+    ids_a = [tc["id"] for tc in batch_a[0]["tool_calls"]]
+    ids_b = [tc["id"] for tc in batch_b[0]["tool_calls"]]
+    assert ids_a == ids_b
+    assert len(set(ids_a)) == 3
+    assert all(len(cid) == 9 and cid.startswith("h") and cid.isalnum() for cid in ids_a)
 
 
 @pytest.mark.parametrize("last, mark", [
@@ -384,3 +405,41 @@ async def test_reply_whose_head_is_also_bad_is_silent_and_hidden_from_models():
     assert await runner.run_turn(deps, "расскажи", device_id="s") == ""
     [event] = deps.event_bus.by_name("assistant_reply")
     assert event["voice"] == "" and event[IGNORE].startswith("runaway:")
+
+
+@pytest.mark.parametrize("voice_session, expect_trimmed", [
+    (True, True),
+    (False, False),
+], ids=["voice-trimmed", "text-chat-preserved"])
+async def test_text_session_does_not_drop_long_reply_or_skill_names(voice_session, expect_trimmed):
+    tail_items = [
+        "Память хранит факты о людях и привычках дома.",
+        "Устройства в локальной сети видны через клиентский агент.",
+        "Сжатие истории работает по матрице бакетов с инлайн-сводками.",
+        "Автономный надзор отслеживает пульс сервисов и ошибки логов.",
+        "Песочница позволяет считать графики и проверять скрипты.",
+        "Переключение модели выполняется на лету без рестарта.",
+    ]
+    reply = (
+        "Скиллы и команды: app-runtime, cooking-help, disk-space-help, html-design, "
+        "get_devices, update_memory, list_memories, forget_topic, sync_skills. "
+        + " ".join(tail_items)
+    ).strip()
+    deps = runner_deps(said(reply))
+    deps.voice_limits_for = lambda sid: voice_session
+    out = await runner.run_turn(deps, "имена скиллов и команды", device_id="workpc")
+    [event] = deps.event_bus.by_name("assistant_reply")
+    if expect_trimmed:
+        assert len(out) < len(reply) and deps.event_bus.by_name("generation_runaway")
+    else:
+        assert out == reply and event["content"] == reply and IGNORE not in event
+
+
+async def test_runaway_bad_head_retries_once_with_smart_model():
+    babble = ("Monster Boom Monitor Box announced the new Monitor Box with Boom Monster features и объявил. " * 8).strip()
+    clean = "Вот точный ответ без срыва."
+    deps = _make_deps(agent_loop_results=[(babble, set()), (clean, {"get_devices"})])
+    out = await runner.run_turn(deps, "покажи статус", device_id="s")
+    assert out == clean
+    [event] = deps.event_bus.by_name("assistant_reply")
+    assert event["content"] == clean and IGNORE not in event

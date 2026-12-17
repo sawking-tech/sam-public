@@ -7,8 +7,10 @@ CHECK_PREFIX, его сессии уборка снимает сама по ср
 from __future__ import annotations
 
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Iterable
+
+from common.timeutil import as_utc_naive
 
 KIND_PERSON, KIND_AGENT, KIND_CHECK = "person", "agent", "check"
 TASK_PREFIX = "task:"
@@ -57,22 +59,13 @@ def classify(session_id: str, people: frozenset[str]) -> str:
     return KIND_CHECK
 
 
-def _as_utc_naive(dt: datetime | None) -> datetime | None:
-    """Нормализует дату к UTC без tzinfo, чтобы сравнение и вычитание не падали на смеси naive/aware."""
-    if dt is None:
-        return None
-    if dt.tzinfo is not None:
-        return dt.astimezone(timezone.utc).replace(tzinfo=None)
-    return dt
-
-
 def merge_summaries(*parts: Iterable[dict]) -> list[dict]:
     """Сводки одной сессии из истории и архива - одной строкой: последняя запись - самая поздняя, записей - сумма."""
     out: dict[str, dict] = {}
     for rows in parts:
         for r in rows:
             cur = out.setdefault(r["id"], {"id": r["id"], "last": None, "count": 0})
-            last = _as_utc_naive(r.get("last"))
+            last = as_utc_naive(r.get("last"))
             if last and (cur["last"] is None or last > cur["last"]):
                 cur["last"] = last
             cur["count"] += r.get("count", 0)
@@ -83,9 +76,9 @@ def describe(rows: Iterable[dict], people: frozenset[str], protected: frozenset[
              now: datetime, fresh: timedelta) -> list[dict]:
     """Строки селектора из сводки сессий ({id, last, count}), свежие первыми. stale - проверка или агент без записей
     за `fresh`: монитор их сворачивает. Каналы людей не устаревают: голос молчит ночью, но остаётся каналом."""
-    now_naive = _as_utc_naive(now) or datetime.utcnow()
+    now_naive = as_utc_naive(now) or datetime.utcnow()
     out = []
-    normalized = [{**r, "last": _as_utc_naive(r.get("last"))} for r in rows]
+    normalized = [{**r, "last": as_utc_naive(r.get("last"))} for r in rows]
     for r in sorted(normalized, key=lambda r: r.get("last") or datetime.min, reverse=True):
         sid, last = r["id"], r.get("last")
         kind = classify(sid, people)

@@ -224,8 +224,9 @@ async def test_answer_without_a_real_call_is_rejected_by_the_gateway_tool():
     assert rig.task(task_id)["status"] == "done" and rig.task(task_id)["result"] == "калькулятор открыт"
 
 
-async def test_answer_without_any_action_never_becomes_the_result():
-    """workers 5: воркер, который только отчитывается «ОТВЕТ:», выдуманного итога не выдаёт."""
+async def test_repeated_answer_without_actions_is_rejected_once_then_accepted():
+    """workers 5 + worker_final: первый ОТВЕТ без действий получает [REJECT], но повтор принимается (чтобы
+    чисто текстовый воркер не жёг шаги на бессмысленные вызовы инструментов)."""
     from gateway import agent
 
     async def gateway_report(args):
@@ -235,7 +236,9 @@ async def test_answer_without_any_action_never_becomes_the_result():
     task_id = rig.new_task()
     await _run_task(rig, task_id)
 
-    assert rig.task(task_id)["result"] != "калькулятор открыт"
+    assert len(rig.llm.calls) == 2
+    assert rig.llm.calls[1]["messages"][-1]["content"].startswith("[REJECT]")
+    assert rig.task(task_id)["status"] == "done" and rig.task(task_id)["result"] == "калькулятор открыт"
 
 
 @pytest.mark.parametrize("result, says, hidden", [
@@ -340,3 +343,26 @@ def test_agent_timeout_is_configurable_and_used_by_the_gateway(monkeypatch):
         importlib.reload(worker_module)
     from gateway import agent
     assert agent._get_worker_deps().timeout_seconds == worker_module.AGENT_TIMEOUT_S
+
+
+@pytest.mark.parametrize(
+    "state_dict, expected_prefix",
+    [
+        ({"real_calls": 0, "premature_rejects": 0}, "[REJECT]"),
+        ({"real_calls": 0, "premature_rejects": 1}, "[STOP_WORKER]"),
+        ({"real_calls": 1, "premature_rejects": 0}, "[STOP_WORKER]"),
+        (None, "[STOP_WORKER]"),
+    ],
+    ids=["zero-calls-first-reject", "zero-calls-second-accepts", "after-real-call", "no-state-fail-open"],
+)
+def test_impl_report_status_calls_imported_check_final(state_dict, expected_prefix):
+    """Прямой вызов _impl_report_status работает с импортированным check_final без NameError."""
+    from gateway import agent
+    from cortex.core.worker_ctx import worker_state_var
+
+    token = worker_state_var.set(dict(state_dict) if state_dict is not None else None)
+    try:
+        out = agent._impl_report_status({"message": "ОТВЕТ: готово"})
+    finally:
+        worker_state_var.reset(token)
+    assert out.startswith(expected_prefix)

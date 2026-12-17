@@ -270,3 +270,22 @@ def test_monitor_tasks_survive_a_mongo_error(app_client, monkeypatch):
     monkeypatch.setattr(main, "_db", _BrokenDb())
     r = client.get("/sam/tasks")
     assert r.status_code == 200 and r.json() == []
+
+
+def test_assistant_delta_delivers_events_without_stdout_spam(capsys):
+    """Стриминговые дельты не печатаются в stdout на каждый токен, но доходят до WS-подписчика и listener'а."""
+    bus = EventBus()
+    sub = bus.subscribe()
+    listened = []
+    bus.add_listener(lambda ev, data: listened.append((ev, data.get("session"))))
+    capsys.readouterr()
+
+    bus.emit("assistant_delta", {"text": "токен", "session": "s1"})
+    out_delta = capsys.readouterr().out
+    assert out_delta == ""
+    assert '"assistant_delta"' in sub.get_nowait()
+
+    bus.emit("user_message", {"content": "привет", "session": "s1"})
+    out_regular = capsys.readouterr().out
+    assert "[Bus] user_message subs=1" in out_regular
+    assert listened == [("assistant_delta", "s1"), ("user_message", "s1")]

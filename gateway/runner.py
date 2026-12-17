@@ -18,11 +18,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Awaitable, Callable
 
+from cortex.core import reasoning as _reasoning
 from .agent_loop import STEP_LIMIT_REPLY
 from .prompts import GUARD_BLOCK_MARK, GUARD_INLINE_RULES, GUARD_SECRET_RULES
 from .repos.session_repo import CHANNEL, IGNORE, SUMMARY_CHANNEL, TEXT_CHANNEL, THOUGHTS_CHANNEL
@@ -35,6 +37,7 @@ RAG_HEADER = "Из памяти (используй активно):"
 THOUGHTS_SUMMARY_MARK = "Мои решения и планы: "   # сводка канала мыслей среди сводок разговора (SAM-227)
 SUMMARIES_HEADER = "[Сжатая история предыдущего диалога]:"
 SUMMARY_SEP = "\n---\n"
+HISTORY_LIMIT = env_int("SAM_HISTORY_LIMIT", 30)
 # Разделитель частей последнего сообщения быстрой: память, время, фраза; фраза - после последнего разделителя
 PHRASE_SEP = "\n\n"
 # Задание быстрой после диалога (ADR-027, блок 9): фраза повторно - она не тонет за памятью и заготовками
@@ -115,7 +118,7 @@ class RunnerDeps:
     )
     session_break_threshold_sec: int = 1800
     rag_limit: int = 7
-    history_limit: int = 30
+    history_limit: int = HISTORY_LIMIT
     # Голосовой ход: в истории только сказанный текст, без мета-тегов и прочей разметки,
     # и у фразы человека - кто её сказал, иначе модель не отличает одного домашнего от другого. Текстовому чату не нужно
     history_speech_only: bool = False
@@ -132,6 +135,8 @@ class RunnerDeps:
     get_rag_pair: Callable[[str, int], tuple[str, str]] | None = None
     # Прошлые вызовы в истории нативными tool_calls (SAM-217); текстом - модели без нативных tools (Harmony, custom)
     native_tool_history: Callable[[dict], bool] = lambda cfg: cfg.get("prompt_format") not in ("harmony",)
+    # Голосовые ограничения длины и латиницы применяются только к голосовым сессиям; в текстовых остаются CJK и зацикливание
+    voice_limits_for: Callable[[str], bool] = lambda sid: True
 
 
 # Старые tool-имена → новые agent-имена. Если в session history (Mongo)
@@ -143,6 +148,20 @@ _TOOL_NAME_MIGRATIONS = {
     "send_to_task": "send_to_agent",
     "cancel_task":  "cancel_agent",
 }
+
+
+def _format_inline_summary(doc: dict) -> str:
+    """Форматирует сводку для показа прямо в треде на хронологическом месте (сохраняет KV-кэш system)."""
+    lvl = max(1, int(doc.get("compression_level") or 1))
+    meta = [f"B{lvl}"]
+    tr = str(doc.get("time_range") or "").strip()
+    if tr:
+        meta.append(tr)
+    src = int(doc.get("source_msgs") or 0)
+    if src > 0:
+        meta.append(f"{src} сообщ.")
+    ch_mark = THOUGHTS_SUMMARY_MARK if doc.get(SUMMARY_CHANNEL) == THOUGHTS_CHANNEL else ""
+    return f"[Сводка {' | '.join(meta)}] {ch_mark}{doc.get('content', '')}"
 
 
 def _history_text(deps: RunnerDeps, doc: dict, content: str) -> str:
@@ -165,9 +184,30 @@ HISTORY_RESULT = "итог этого прошлого вызова в исто�
 HISTORY_CALL_ID = "h{:08d}"   # 9 букв и цифр: такой id принимают и строгие поставщики (Mistral)
 
 
+def _history_call_id(call: dict, fallback_idx: int, used: set[str]) -> str:
+    """Стабильный 9-символьный id для прошлого вызова (от msg_id/_id), чтобы сдвиг сверху не менял id в хвосте."""
+    raw = str(call.get("msg_id") or call.get("_id") or "")
+    if raw:
+        cid = f"h{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:8]}"
+        salt = 1
+        while cid in used:
+            cid = f"h{hashlib.sha1(f'{raw}:{salt}'.encode('utf-8')).hexdigest()[:8]}"
+            salt += 1
+        used.add(cid)
+        return cid
+    idx = fallback_idx
+    cid = HISTORY_CALL_ID.format(idx)
+    while cid in used:
+        idx += 1
+        cid = HISTORY_CALL_ID.format(idx)
+    used.add(cid)
+    return cid
+
+
 def native_tool_turns(calls: list[dict], start: int) -> list[dict]:
     """Подряд идущие записи вызовов -> сообщение ассистента с tool_calls и по ответу инструмента на каждый."""
-    ids = [HISTORY_CALL_ID.format(start + n) for n in range(len(calls))]
+    used: set[str] = set()
+    ids = [_history_call_id(c, start + n, used) for n, c in enumerate(calls)]
     assistant = {"role": "assistant", "tool_calls": [   # та же форма, что у вызова внутри хода (agent_loop)
         {"id": cid, "type": "function", "function": {
             "name": _TOOL_NAME_MIGRATIONS.get(c.get("tool_name", ""), c.get("tool_name", "")),
@@ -352,9 +392,8 @@ def prompt_parts(
         if role != "tool_call":
             flush()
         if role == "summary" and content:
-            tr = h.get("time_range", "")
-            prefix = (f"[{tr}] " if tr else "") + (THOUGHTS_SUMMARY_MARK if h.get(SUMMARY_CHANNEL) == THOUGHTS_CHANNEL else "")
-            summary_parts.append(f"{prefix}{content}")
+            if not hide_secrets:
+                chat_turns.append({"role": "user", "content": _format_inline_summary(h)})
         elif role == "tool_call" and native:
             pending.append(h)
         elif role == "tool_call":
@@ -501,7 +540,10 @@ async def run_turn(
 ) -> str:
     """Один ход в рамке учёта внешнего текста (gateway/turn_taint.py): итог агента или системный ход - внешний
     вход, правка души в таком ходе не пройдёт."""
-    with turn_taint.turn_scope(turn_taint.external_input(message, _system_call)):
+    with (
+        turn_taint.turn_scope(turn_taint.external_input(message, _system_call)),
+        _reasoning.brief_scope(deps.voice_limits_for(device_id or "default")),
+    ):
         return await _run_turn(deps, message, device_id, user_id, _system_call, images, persist_reply)
 
 
@@ -660,18 +702,39 @@ async def _run_turn(
             # Не глушим — intro озвучивается (см. комментарий выше),
             # TASK_DONE даст второй voice с результатом.
 
-    sign = runaway.detect(raw)
+    voice_limits = deps.voice_limits_for(session_id)
+    sign = runaway.detect(raw, voice_limits=voice_limits)
     ignore = ""
     if sign:   # SAM-244, SAM-246: здравое начало остаётся ответом, хвост отбрасывается; начало негодное - как бред (SAM-92)
-        head = runaway.trim(final)
+        head = runaway.trim(final, voice_limits=voice_limits)
         deps.event_bus.emit("generation_runaway", {"session": session_id, "model": llm_config.get("model", ""),
                                                    "sign": sign.sign, "detail": sign.detail, "chars": len(raw),
                                                    "kept": len(head)})
-        if head and runaway.detect(head) is None:
+        if head and runaway.detect(head, voice_limits=voice_limits) is None:
             raw = final = head
         else:
-            raw = final = ""
-            ignore = f"runaway:{sign.sign}"   # модели реплику в истории не видят, монитор показывает с причиной
+            recovered_raw, recovered_final = "", ""
+            try:
+                retry_msgs = [*messages, {"role": "assistant", "content": raw}, {
+                    "role": "user",
+                    "content": f"[СИСТЕМА] Прошлый ответ отклонён ({sign.sign}: {sign.detail}). "
+                               "Дай чистый, связный ответ по сути без повторов и срыва.",
+                }]
+                raw2, tools2 = await deps.agent_loop(
+                    retry_msgs, llm_config, deps.main_tool_names,
+                    session_id=session_id, max_turns=2,
+                )
+                voice2 = deps.speech_of(raw2)
+                if voice2 and runaway.detect(raw2, voice_limits=voice_limits) is None:
+                    recovered_raw, recovered_final = raw2, voice2
+                    tools_used |= tools2
+            except Exception as e:
+                print(f"[Runner] runaway retry failed: {e}")
+            if recovered_final:
+                raw, final = recovered_raw, recovered_final
+            else:
+                raw = final = ""
+                ignore = f"runaway:{sign.sign}"   # модели реплику в истории не видят, монитор показывает с причиной
     deps.event_bus.emit("assistant_reply", {
         "content": raw, "voice": final,
         "session": session_id, "source": answer_source(llm_config),

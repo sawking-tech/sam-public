@@ -115,7 +115,8 @@ class Budgets:
         if account is None:
             return None
         account.spent += max(int(steps), 0)
-        if not account.warned and account.spent >= account.total * WARN_SHARE:
+        # Последний шаг без остатка подсказки не получает: «осталось 0» до начала работы агенту ни к чему
+        if not account.warned and account.left > 0 and account.spent >= account.total * WARN_SHARE:
             account.warned = True
             return WARN.format(left=account.left, total=account.total)
         return None
@@ -202,6 +203,10 @@ class Budgets:
         account = self._accounts.pop(task, None)
         if account and account.parent and account.parent in self._accounts:
             self._accounts[account.parent].total += account.left
+
+    def has(self, task: str) -> bool:
+        """Есть ли задача в учёте шагов: закрытая (агент закончил) - нет."""
+        return task in self._accounts
 
     def pool(self, task: str) -> int | None:
         """Пул шагов задачи сейчас (выдано всего) или None, если задачи нет в учёте."""

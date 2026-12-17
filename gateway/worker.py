@@ -210,7 +210,7 @@ async def run_worker(
         return "LLM не инициализирован", []
 
     worker_session_var.set(session_id)
-    worker_state_var.set({"real_calls": 0, "critic_blocks": 0})
+    worker_state_var.set({"real_calls": 0, "critic_blocks": 0, "premature_rejects": 0})
     worker_task_var.set(task)
 
     if prior_messages:

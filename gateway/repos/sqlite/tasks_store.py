@@ -120,8 +120,25 @@ def _update_doc(store: SqliteStore, task_id: str, mutator) -> bool:
 
 
 def update_fields(store: SqliteStore, task_id: str, fields: dict) -> bool:
+    return update_and_inc(store, task_id, fields=fields)
+
+
+def update_and_inc(
+    store: SqliteStore,
+    task_id: str,
+    fields: dict | None = None,
+    inc: dict[str, int] | None = None,
+) -> bool:
+    """Атомарно обновляет поля и инкрементирует счётчики документа задачи."""
+    if not fields and not inc:
+        return False
+
     def _mut(doc: dict) -> None:
-        doc.update(fields)
+        if fields:
+            doc.update(fields)
+        if inc:
+            for key, delta in inc.items():
+                doc[key] = int(doc.get(key) or 0) + delta
 
     return _update_doc(store, task_id, _mut)
 
@@ -220,4 +237,41 @@ def list_pending_tasks(store: SqliteStore, device: str | None = None) -> list[di
         rows = store.fetchall(
             "SELECT doc FROM tasks WHERE status IN ('pending', 'running') ORDER BY created_at ASC"
         )
+    return [_strip_tz(loads_doc(r["doc"])) for r in rows]
+
+
+def _status_clause(statuses: tuple[str, ...] | list[str] | None) -> tuple[str, tuple[Any, ...]]:
+    if not statuses:
+        return "", ()
+    placeholders = ", ".join("?" for _ in statuses)
+    return f"WHERE status IN ({placeholders})", tuple(statuses)
+
+
+def find_by_name(
+    store: SqliteStore,
+    name: str,
+    statuses: tuple[str, ...] | list[str] | None = None,
+) -> Optional[dict]:
+    """Самая свежая задача по имени name (опционально с фильтром по статусам)."""
+    _ensure(store)
+    where, params = _status_clause(statuses)
+    rows = store.fetchall(f"SELECT doc FROM tasks {where} ORDER BY created_at DESC", params)
+    for row in rows:
+        doc = _strip_tz(loads_doc(row["doc"]))
+        if doc.get("name") == name:
+            return doc
+    return None
+
+
+def list_by_statuses(
+    store: SqliteStore,
+    statuses: tuple[str, ...] | list[str],
+    limit: int = 5,
+) -> list[dict]:
+    """Последние `limit` задач со статусом из `statuses`, свежие первыми."""
+    if not statuses:
+        return []
+    _ensure(store)
+    where, params = _status_clause(statuses)
+    rows = store.fetchall(f"SELECT doc FROM tasks {where} ORDER BY created_at DESC LIMIT ?", (*params, limit))
     return [_strip_tz(loads_doc(r["doc"])) for r in rows]

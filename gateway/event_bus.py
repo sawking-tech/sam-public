@@ -10,6 +10,8 @@ from .repos.session_repo import CHANNEL, COMMAND, IGNORE
 
 # assistant_spoken - реплика голосового хода в той части, что прозвучала (gateway/spoken_history.py)
 _PERSIST = {"user_message", "assistant_reply", "assistant_spoken", "tool_call", "tool_result"}
+# Стриминговые дельты не печатаются в stdout построчно, чтобы не устраивать log-storm при потоке токенов
+_QUIET_LOG_EVENTS = frozenset({"assistant_delta"})
 # Пометки события, которые ложатся полем в запись реплики: монитор показывает их и после F5, сборка контекста читает;
 # ignore - фраза-фон сразу скрыта от модели (SAM-98)
 _MARKS = (CHANNEL, IGNORE, COMMAND)
@@ -196,7 +198,8 @@ class EventBus:
             },
             ensure_ascii=False,
         )
-        print(f"[Bus] {event_type} subs={len(self._subscribers)}")
+        if event_type not in _QUIET_LOG_EVENTS:
+            print(f"[Bus] {event_type} subs={len(self._subscribers)}")
 
         # 1. Broadcast to WS monitor
         dead = []

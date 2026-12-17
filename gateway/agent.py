@@ -37,6 +37,7 @@ from .event_bus import event_bus
 from . import llm_client
 from . import token_usage as _token_usage
 from . import llm_monitor as _llm_monitor
+from cortex.core import llm_trace as _llm_trace
 from functools import partial
 from .secret_mask import load_secrets, mask, scrub
 from . import command_auth as _command_auth
@@ -54,6 +55,7 @@ event_bus.set_scrubber(_scrub_secret)
 
 # Что уходит в LLM - в монитор событием llm_request; Mongo для этого не нужна
 _llm_monitor.set_sink(lambda ev: event_bus.emit(_llm_monitor.EVENT_TYPE, ev))
+_llm_trace.set_scrubber(_scrub_secret)
 from cortex.core import agent_loop as _core_agent_loop  # noqa: E402
 from . import plan_critic as _plan_critic, self_config as _self_config  # noqa: E402
 _core_agent_loop.register_plan_critic(_self_config.get_instance, _plan_critic)
@@ -69,6 +71,7 @@ from . import agent_budget as _agent_budget
 from .fast_backoff import FastBackoff as _FastBackoff
 from . import fast_voice_gate as _fast_voice_gate
 from . import restart as _restart
+from .worker_final import check_final
 
 # Заметки о разговоре (SAM-131): старше часа - прошлая тема, быстрой они только мешали бы; не замерено
 DIALOGUE_NOTES_MAX_AGE_S = env_float("SAM_DIALOGUE_NOTES_MAX_AGE_S", 3600.0)
@@ -208,16 +211,16 @@ _soul.configure(soul_service.load, copy=_soul.SoulCopy(_soul.copy_path()))   # �
 _soul.store().refresh()   # первый снимок - на старте, не в ходе
 
 
-def get_session_history(session_id: str, limit: int = 20) -> list:
-    """История сессии: limit последних сообщений, сводки контекста отдельно от лимита (SAM-224). Без развёртки
-    ссылок на архив: её получают дедуп STT, заметки и проверки, им давнее не нужно."""
-    return session_repo.get_recent(session_id, limit, summaries=_compression_module.SUMMARY_CEILING,
-                                   thought_summaries=_compression_module.THOUGHT_CEILING)
+def get_session_history(session_id: str, limit: int | None = None) -> list:
+    """История сессии: не больше limit видимых записей (сводки B3+B2+B1 и сырой хвост B0) по хронологии."""
+    eff_limit = _runner_module.HISTORY_LIMIT if limit is None else limit
+    return session_repo.get_recent(session_id, eff_limit)
 
 
-def turn_history(session_id: str, limit: int = 20) -> list:
+def turn_history(session_id: str, limit: int | None = None) -> list:
     """Контекст хода модели: история сессии, записи-ссылки развёрнуты в реплики архива (SAM-228)."""
-    return _recall_history.expand(get_session_history(session_id, limit), archive_repo.get_by_ids)
+    eff_limit = _runner_module.HISTORY_LIMIT if limit is None else limit
+    return _recall_history.expand(get_session_history(session_id, eff_limit), archive_repo.get_by_ids)
 
 
 def archive_context(session_id: str, phrase: str) -> str:
@@ -284,6 +287,8 @@ def _save_summary_cache(session_id: str, summary: str, compressed_up_to: int):
 
 # SAM-40: промпты вынесены в gateway/prompts/summarize.py
 from .prompts import (
+    BUCKET_LOCAL_COMPACT_PROMPT as _BUCKET_LOCAL_COMPACT_PROMPT,
+    BUFFER_PLAN_PROMPT as _BUFFER_PLAN_PROMPT,
     SUMMARIZE_BASE_PROMPT as _SUMMARIZE_BASE_PROMPT,
     SUMMARIZE_DIFF_PROMPT as _SUMMARIZE_DIFF_PROMPT,
     SUMMARIZE_MERGE_PROMPT as _SUMMARIZE_MERGE_PROMPT,
@@ -330,9 +335,10 @@ async def _summarize_thoughts(messages: list, llm_config: dict, prior_context: s
     return summary
 
 
-async def _merge_summaries(pair: list[str], llm_config: dict, background: str = "") -> str:
-    """Слияние пары соседних сводок (SAM-224): фон не пересказывается; пустой ответ - сбой, пара остаётся."""
-    first, second = pair
+async def _merge_summaries(items: list[str], llm_config: dict, background: str = "") -> str:
+    """Слияние группы из 2..4 соседних сводок (SAM-224): фон не пересказывается; пустой ответ - сбой."""
+    first = items[0]
+    second = "\n---\n".join(items[1:])
     prompt = _SUMMARIZE_MERGE_PROMPT.format(background=background.strip() or _NO_BACKGROUND, first=first,
                                             second=second)
     resp = await llm_client.make_llm_call(
@@ -343,6 +349,59 @@ async def _merge_summaries(pair: list[str], llm_config: dict, background: str = 
     if not merged:
         raise RuntimeError(f"пустое слияние сводок от {llm_config.get('source', '?')}/{llm_config['model']}")
     return merged
+
+
+async def _ask_planner_json(prompt: str, llm_config: dict) -> dict | None:
+    """Вызвать LLM-планировщик и извлечь JSON-объект из ответа (None при ошибке формата)."""
+    src = f"{llm_config.get('source', '?')}/{llm_config.get('model', '?')}"
+    try:
+        resp = await llm_client.make_llm_call(
+            llm_config, model=llm_config["model"], messages=[{"role": "user", "content": prompt}],
+            max_tokens=_SUMMARY_MAX_TOKENS,
+        )
+        raw = _strip_thinking(resp.choices[0].message.content or "").strip()
+        start, end = raw.find("{"), raw.rfind("}")
+        if start < 0 or end <= start:
+            print(f"[Compress/planner] {src}: в ответе нет JSON: {raw[:160]!r}")
+            return None
+        parsed = json.loads(raw[start:end + 1])
+        if not isinstance(parsed, dict):
+            print(f"[Compress/planner] {src}: JSON не объект ({type(parsed).__name__})")
+            return None
+        return parsed
+    except Exception as e:
+        print(f"[Compress/planner] {src}: ошибка {type(e).__name__}: {e}")
+        return None
+
+
+async def _plan_buffer_split(items: list[dict], src_level: int, dst_level: int, llm_config: dict) -> dict | None:
+    """ИИ-планировщик сжатия: помечает ignore/ignore_blocks/defer и делит оставшееся на группы 2..4 по темам."""
+    if not llm_config or len(items) < 2:
+        return None
+    items_text = _compression_module.format_items_for_planner(items)
+    prompt = _BUFFER_PLAN_PROMPT.format(src=src_level, dst=dst_level, items_text=items_text)
+    return await _ask_planner_json(prompt, llm_config)
+
+
+async def _plan_bucket_local_compact(items: list[dict], spec, slot_cap: int, llm_config: dict) -> dict | None:
+    """Локальное сжатие переполненного бакета Bl снизу вверх (ignore/ignore_blocks/пары <= slot_cap)."""
+    if not llm_config or len(items) < 2:
+        return None
+    items_text = _compression_module.format_items_for_planner(items)
+    cur_msgs = len(items)
+    cur_tokens = sum(_compression_module.message_tokens(m) for m in items)
+    next_level = min(3, spec.level + 1)
+    prompt = _BUCKET_LOCAL_COMPACT_PROMPT.format(
+        level=spec.level,
+        next_level=next_level,
+        cur_msgs=cur_msgs,
+        max_msgs=spec.max_msgs,
+        cur_tokens=cur_tokens,
+        max_tokens=spec.max_tokens,
+        slot_cap=slot_cap,
+        items_text=items_text,
+    )
+    return await _ask_planner_json(prompt, llm_config)
 
 
 # SAM-40: вынесено в gateway/text_utils.py
@@ -446,7 +505,9 @@ def schedule_background_compression(session_id: str, urgent: bool = False) -> bo
         session_id, get_service_llm,
         session_repo=session_repo, archive_repo=archive_repo, meta_repo=meta_repo,
         summarizer=_summarize_chunk, merger=_merge_summaries, thought_summarizer=_summarize_thoughts,
-        is_trivial_summary=_is_trivial_summary, event_emit=event_bus.emit, gate=_idle_gate.gate, urgent=urgent,
+        planner=_plan_buffer_split, local_planner=_plan_bucket_local_compact,
+        is_trivial_summary=_is_trivial_summary,
+        event_emit=event_bus.emit, gate=_idle_gate.gate, urgent=urgent,
         status=compression_watch, on_forget=_memory_autowriter(),
     )
 
@@ -502,8 +563,9 @@ async def compress_session_history(session_id: str, llm_config: dict, force: boo
         session_id, llm_config,
         session_repo=session_repo, archive_repo=archive_repo, meta_repo=meta_repo,
         summarizer=_summarize_chunk, merger=_merge_summaries, thought_summarizer=_summarize_thoughts,
-        is_trivial_summary=_is_trivial_summary, event_emit=event_bus.emit,
-        force=force,
+        planner=_plan_buffer_split, local_planner=_plan_bucket_local_compact,
+        is_trivial_summary=_is_trivial_summary,
+        event_emit=event_bus.emit, force=force,
     )
 
 # ─── Guard ────────────────────────────────────────────────────────────────────
@@ -717,11 +779,15 @@ async def set_agent_effort(task_id: str, direction: str = MORE, reason: str = ""
         handle.cancel()
     if direction == MORE and not _last_run_failed(full_id, current["model"]):   # провал уже записан - не второй раз
         _record_task_run(full_id, ESCALATED, current, 0.0)
-    _db.tasks.update_one({"id": full_id}, {"$set": {"source": cfg.get("source", ""), "model": cfg.get("model", "")}})
     reason = reason or f"создатель дал {how} силы"
     print(f"[Agents] силы агента {short_id}: {direction}, {current['source']}:{current['model']} -> "
           f"{cfg.get('source', '')}:{cfg.get('model', '')} ({reason})")
-    _db.tasks.update_one({"id": full_id}, {"$inc": {"effort_changes": 1}})
+    _tasks_module.update_task_fields(
+        _db,
+        full_id,
+        fields={"source": cfg.get("source", ""), "model": cfg.get("model", "")},
+        inc={"effort_changes": 1},
+    )
     _task_handles[full_id] = asyncio.create_task(
         _worker_runtime.resume_worker_task(_worker_deps_for(full_id), full_id,
                                            f"[SYSTEM] {reason}. Продолжай задачу с того места, где остановился.", cfg),
@@ -784,29 +850,16 @@ def _impl_report_status(params: dict) -> str:
     })
     # Захватываем финальный ответ воркера для _auto_respond
     if msg.startswith("ОТВЕТ:"):
-        # Блокируем ложный финал: если воркер не сделал ни одного реального
-        # tool call (только report_status'ы) — значит он соврал про
-        # "Запускаю...", "Открываю..." без действий. Возвращаем reject
-        # вместо STOP_WORKER, чтобы LLM продолжила и реально что-то сделала.
+        # Ложный финал без единого действия отклоняется один раз (gateway/worker_final.py): повтор принимается,
+        # иначе агенту, которому действия не нужны, пришлось бы жечь шаги на лишний вызов.
         try:
             from .worker import worker_state_var
             state = worker_state_var.get(None)
-            real_calls = state.get("real_calls", 0) if state else 999
         except Exception:
-            real_calls = 999  # fail-open
-        if real_calls == 0:
-            print(
-                f"[Worker/guard] REJECT premature ОТВЕТ: — 0 real tool calls "
-                f"made. msg={msg[:80]!r}"
-            )
-            return (
-                "[REJECT] Ты не сделал НИ ОДНОГО реального tool call "
-                "(search_web/mcp_call/claude_delegate). Нельзя писать "
-                "'ОТВЕТ:' — это финал. Сначала ВЫПОЛНИ работу через tool, "
-                "потом отчитывайся. Пример: mcp_call(\"homepc\", "
-                "\"run_command\", {\"command\": \"start calc.exe\"}) → "
-                "потом report_status(\"ОТВЕТ: Запустил.\")."
-            )
+            state = None  # fail-open
+        if rejection := check_final(state):
+            print(f"[Worker/guard] REJECT premature ОТВЕТ: 0 real tool calls, msg={msg[:80]!r}")
+            return rejection
         _set_last_answer(msg[6:].strip())
         return "[STOP_WORKER]"  # сигнал loop-у: финальный ответ получен, стоп
     # НЕ инжектируем в главный агент — он ответит только через TASK_DONE
@@ -882,11 +935,27 @@ def _impl_grant_steps(params: dict) -> str:
 def _grant_steps(granter: str, task_id: str, steps: int, reason: str) -> tuple[bool, str]:
     """Добавка шагов задаче из остатка выдающего; выданное агент узнаёт следующим шагом."""
     short_id = task_id.strip().removeprefix(_agents_tool.TASK_SESSION_PREFIX)[:_agents_tool.SHORT_ID_LEN]
+    message = _agent_budget.GRANTED.format(steps=steps, reason=reason or "по просьбе")
+    if not _budgets.has(short_id):   # агент закончил, дожидаясь выдачи (его просьба велит так): выдача его воскрешает
+        return _regrant_closed(granter, short_id, steps, message)
     ok, text = _budgets.grant(granter, short_id, steps)
     if ok:
-        event_bus.inject(_agents_tool.task_session(short_id),
-                         _agent_budget.GRANTED.format(steps=steps, reason=reason or "по просьбе"))
+        event_bus.inject(_agents_tool.task_session(short_id), message)
     return ok, text
+
+
+def _regrant_closed(granter: str, short_id: str, steps: int, message: str) -> tuple[bool, str]:
+    """Выдача агенту, чей счёт шагов закрыт: новый пул из остатка выдающего и воскрешение воркера с его историей.
+    Нет сессии воркера для воскрешения - прежний отказ: задачи нет в учёте."""
+    from . import worker_session as ws
+    session = ws.find_by_prefix(_db, short_id) if _mongo_ok else None
+    if steps <= 0 or not session or session.get("status") == "dead":
+        return False, _agent_budget.CLOSED.format(task=short_id)
+    owner = granter if granter and _budgets.has(granter) else _agent_budget.ROOT
+    pool, _ = _budgets.open(short_id, steps, owner)
+    _record_pool(short_id)
+    _schedule_resume(session["_id"], message)
+    return True, f"выдано {pool} шагов, агент {short_id} закончил раньше и воскрешён с прошлой историей"
 
 
 def grant_steps_external(task_id: str, steps: int, reason: str = "") -> tuple[bool, str]:
@@ -944,19 +1013,17 @@ def _impl_send_to_task(params: dict) -> str:
     else:
         # Поиск по name среди активных + idle worker_sessions
         if _mongo_ok:
-            found = _db.tasks.find_one(
-                {"name": cleaned, "status": {"$in": ["pending", "running", "done"]}},
-                sort=[("created_at", -1)],
+            found = _tasks_module.find_task_by_name(
+                _db, cleaned, statuses=("pending", "running", "done")
             )
             if found:
                 task_id_prefix = str(found.get("id", ""))[:8]
             else:
                 # Покажем доступные
                 opts = []
-                for t in _db.tasks.find(
-                    {"status": {"$in": ["pending", "running", "done"]}},
-                    limit=5,
-                ).sort("created_at", -1):
+                for t in _tasks_module.list_tasks_by_statuses(
+                    _db, ("pending", "running", "done"), limit=5
+                ):
                     nm = t.get("name", "")
                     desc = (t.get("description") or "")[:50]
                     opts.append(
@@ -966,8 +1033,7 @@ def _impl_send_to_task(params: dict) -> str:
                     "\nДоступные:\n" + "\n".join(opts) if opts
                     else "\nНет задач."
                 )
-                recent = {t.get("name", ""): t for t in _db.tasks.find({}, {"name": 1, "id": 1, "status": 1})
-                          .sort("created_at", -1).limit(_RECENT_NAMES)}
+                recent = {t.get("name", ""): t for t in _tasks_module.recent_task_names(_db, limit=_RECENT_NAMES)}
                 close = [f"{nm} (id {str(recent[nm].get('id', ''))[:8]}, {recent[nm].get('status')})"
                          for nm in _tasks_tool.closest_names(cleaned, recent)]
                 near = f" Похожее имя: {', '.join(close)}." if close else ""
@@ -1783,11 +1849,25 @@ class CreateTaskTool(BaseTool):
 
 
 async def _impl_compress_session(params: dict) -> str:
-    """Явное сжатие истории текущей сессии — компрессит ВСЁ."""
-    sid = params.get("session_id") or _current_session_id
-    if not _current_llm:
-        return "LLM не инициализирован"
-    return await compress_session_history(sid, _current_llm, force=True)
+    """Управление сжатием треда: матрица бакетов B0..B3, статус, ignore/cut_blocks/merge."""
+    from .tools import compression as _comp_tool
+
+    default_sid = _token_usage.current_scope()[0] or _current_session_id
+
+    async def _run_compress(sid: str, force: bool) -> str:
+        llm = await get_service_llm() or _current_llm
+        if not llm:
+            return "LLM не инициализирован"
+        return await compress_session_history(sid, llm, force=force)
+
+    return await _comp_tool.compress_session_impl(
+        params,
+        default_session=default_sid,
+        session_repo=session_repo,
+        archive_repo=archive_repo,
+        meta_repo=meta_repo,
+        compress_fn=_run_compress,
+    )
 
 
 @register_tool("recall_history")
@@ -1814,12 +1894,21 @@ def _impl_recall_history(params: dict) -> str:
 @register_tool("compress_session")
 class CompressSessionTool(BaseTool):
     description = (
-        "Сжать историю разговора: оставить 10 последних сообщений, "
-        "из предыдущих 20 сделать 5 резюме. Итого 15 записей в памяти. "
-        "Используй когда пользователь говорит 'сожми историю', 'почисти память', 'контекст большой'."
+        "Управление сжатием истории по матрице бакетов B0..B3 (сырые в B0 -> сводки B1 -> B2 -> B3, сохранение KV-кэша): "
+        "форсированно поднять старую порцию (60%, минимум 2; при 2 — обе) по бакетам вверх B2->B3, B1->B2, B0->B1 (compress), "
+        "показать раскладку по бакетам и токенам (status), скрыть оффтоп (ignore), "
+        "вырезать шумные подблоки с плейсхолдером (cut_blocks) или вручную слить сводки (merge). "
+        "Используй при просьбах «сожми историю», «покажи статус контекста/бакетов», «скрой оффтоп», «вырежи шумный блок»."
     )
     parameters = [
+        {"name": "action", "type": "string", "description": "Действие: compress (по умолчанию), status, ignore, cut_blocks, merge"},
         {"name": "session_id", "type": "string", "description": "ID сессии (пусто = текущая)"},
+        {"name": "force", "type": "boolean", "description": "Для compress: true — поднять старые 60% (min 2; 2->1 если осталось 2) по B2->B3, B1->B2, B0->B1 (по умолчанию true), false — только при переполнении"},
+        {"name": "target", "type": "string", "description": "ID или префикс msg_id (через запятую для ignore/merge, один для cut_blocks)"},
+        {"name": "blocks", "type": "string", "description": "Для cut_blocks: номера или диапазоны подблоков ('0,2' или '1-2')"},
+        {"name": "text", "type": "string", "description": "Для merge: готовый текст объединённой сводки"},
+        {"name": "level", "type": "integer", "description": "Для merge: целевой уровень бакета 1..3 (по умолчанию 1)"},
+        {"name": "reason", "type": "string", "description": "Для ignore: причина скрытия (опционально)"},
     ]
     def call(self, params, **kwargs):
         p = params if isinstance(params, dict) else json.loads(params)
@@ -2021,12 +2110,20 @@ class LogAlertTool(BaseTool):
 
 
 def _memory_alive() -> bool:
-    """Mongo отвечает сейчас: сверка скиллов с пустым ответом упавшей базы добавила бы всё заново."""
+    """Хранилище памяти отвечает сейчас: сверка скиллов с пустым ответом упавшей базы добавила бы всё заново."""
     if _db is None:
         return False
     try:
-        _db.command("ping")
-        return True
+        if hasattr(_db, "fetchone"):
+            _db.fetchone("SELECT 1")
+            return True
+        if hasattr(_db, "command"):
+            _db.command("ping")
+            return True
+        if _storage is not None:
+            _storage.health_probe()
+            return True
+        return False
     except Exception:
         return False
 
@@ -2403,11 +2500,11 @@ household_block = _household.CachedBlock(lambda: _household.members(_db) if _db 
 set_household(household_block)
 
 
-def _system_prompt(template: str | None = None) -> str:
+def _system_prompt(template: str | None = None, *, voice: bool = True) -> str:
     """Промпт в роде голоса (SAM-78): self_config voice_gender; по умолчанию - главного агента, из текущего снимка
     души: правка раздела доходит до следующего хода."""
     from .self_config import get_instance
-    template = system_prompt_template() if template is None else template
+    template = system_prompt_template(voice=voice) if template is None else template
     gender = get_instance().get("voice_gender", _identity.DEFAULT_GENDER)
     try:
         prompt = _identity.render(template, gender)
@@ -2465,6 +2562,11 @@ from . import provider_transform as _provider_transform_module
 from . import llm_client as _llm_client_module
 
 
+def _is_voice_session(session_id: str) -> bool:
+    from .voice_socket import is_voice_session
+    return is_voice_session(session_id)
+
+
 def _get_agent_loop_deps() -> _agent_loop_module.AgentLoopDeps:
     """Lazy deps — формируются после регистрации tool_impl и т.д."""
     return _agent_loop_module.AgentLoopDeps(
@@ -2491,6 +2593,7 @@ def _get_agent_loop_deps() -> _agent_loop_module.AgentLoopDeps:
         pending_reply=PENDING_REPLY,
         linger_tools=LINGER_TOOLS,
         split_hints=_apps_tool.SPLIT_HINTS,
+        voice_limits_for=_is_voice_session,
     )
 
 
@@ -3233,7 +3336,7 @@ def _on_session_change(session_id: str, llm_config: dict) -> None:
     _current_llm = llm_config
 
 
-def _get_runner_deps() -> _runner_module.RunnerDeps:
+def _get_runner_deps(session_id: str = "default") -> _runner_module.RunnerDeps:
     return _runner_module.RunnerDeps(
         event_bus=event_bus,
         get_best_llm=lambda: get_best_llm(task="turn"),   # ADR-022: главный ход может вести ACP-агент
@@ -3242,13 +3345,14 @@ def _get_runner_deps() -> _runner_module.RunnerDeps:
         get_archive_context=archive_context,
         guard_check=_guard_check,
         agent_loop=_agent_loop,
-        system_prompt=_with_skills(_system_prompt()),
+        system_prompt=_with_skills(_system_prompt(voice=_is_voice_session(session_id))),
         guard_inline=_guard_module.guard_inline(),
         main_tool_names=MAIN_TOOL_NAMES,
         speech_of=_transparent_speech,   # весь ответ без рассуждения и мета-блоков (ADR-003)
         on_session_change=_on_session_change,
         own_work=_own_work,
         native_tool_history=_native_tool_history,
+        voice_limits_for=_is_voice_session,
     )
 
 
@@ -3285,7 +3389,7 @@ class SAMAgentRunner:
         # Ход закрывает ворота простоя: фоновое сжатие не делит с ним GPU (SAM-62)
         with _token_usage.usage_scope(device_id or "default", _token_usage.ROLE_MAIN), _idle_gate.gate.activity():
             return await _runner_module.run_turn(
-                _get_runner_deps(), message,
+                _get_runner_deps(session_id=device_id or "default"), message,
                 device_id=device_id, user_id=user_id,
                 _system_call=_system_call,
                 images=images or [],

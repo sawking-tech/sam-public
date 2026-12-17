@@ -67,3 +67,70 @@ def test_stand_logs_and_recovery_endpoints(tmp_path: Path, monkeypatch) -> None:
     assert rec["state"] == "green"
     assert "recovery_order" in rec
     assert "ownership" in rec
+
+
+import logging
+import pytest
+
+
+@pytest.mark.parametrize(
+    "path, status, expected",
+    [
+        ("/health", 200, False),
+        ("/sam/stand/tokens?window=24h", 200, False),
+        ("/sam/stand/logs/gateway?lines=180", 200, False),
+        ("/health", 500, True),
+        ("/sam/stand/tokens", 503, True),
+        ("/chat", 200, True),
+        ("/sam/stand/tokens-extra", 200, True),
+    ],
+    ids=[
+        "health-200-drop",
+        "tokens-query-200-drop",
+        "logs-tail-200-drop",
+        "health-500-keep",
+        "tokens-503-keep",
+        "chat-200-keep",
+        "tokens-extra-200-keep",
+    ],
+)
+def test_polling_access_filter_handles_uvicorn_access_args(path: str, status: int, expected: bool) -> None:
+    """Фильтр access-лога отсекает только 200 OK на поллинг-путях в реальном формате uvicorn.access."""
+    from gateway.main import _PollingAccessFilter
+
+    flt = _PollingAccessFilter()
+    rec = logging.LogRecord(
+        name="uvicorn.access",
+        level=logging.INFO,
+        pathname="",
+        lineno=0,
+        msg='%s - "%s %s HTTP/%s" %d',
+        args=("127.0.0.1:5555", "GET", path, "1.1", status),
+        exc_info=None,
+    )
+    assert flt.filter(rec) is expected
+
+
+def test_startup_warmup_runs_sync_skills_even_when_qdrant_locked(capsys) -> None:
+    """Блокировка Qdrant в ensure_collection() не должна срывать embed и sync_skills() на старте шлюза."""
+    from types import SimpleNamespace
+    from gateway.main import _run_startup_warmup
+
+    calls = []
+
+    def ensure_collection():
+        raise RuntimeError("Storage folder data/qdrant is already accessed by another instance")
+
+    def embed(text: str):
+        calls.append(("embed", text))
+        return [0.1]
+
+    def sync_fn():
+        calls.append(("sync",))
+        return "ok=2"
+
+    _run_startup_warmup(SimpleNamespace(ensure_collection=ensure_collection, embed=embed), sync_fn)
+    out = capsys.readouterr().out
+    assert ("embed", "warmup") in calls
+    assert ("sync",) in calls
+    assert "коллекция не готова" in out and "[Skills] сверка с памятью: ok=2" in out

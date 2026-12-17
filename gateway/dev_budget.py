@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Iterable
 
+from common.timeutil import as_utc_naive
+
 from .env import env_float, env_int
 from .pricing import PriceBook
 from .usage_cost import row_cost
@@ -88,13 +90,14 @@ def spent_heavy(rows: Iterable[dict], book: PriceBook, now: datetime, limits: Li
     sources: чьи деньги считаются (по умолчанию SAM_BUDGET_SOURCES, то есть счёт с бюджетом); light_sessions: сессии
     лёгких задач (пул до LIGHT_TASK_STEPS), окно они не занимают, расход виден в общем счёте."""
     sources = budget_sources() if sources is None else sources
+    now = as_utc_naive(now)   # записи токенов приходят с поясом (SQLite) и без (Mongo): сравнивается всё в UTC без пояса
     edges = {"hour": now - timedelta(hours=1), "window": now - timedelta(hours=limits.window_h), "day": now - timedelta(days=1),
              "week": now - timedelta(days=DAYS_IN_WEEK), "month": now - timedelta(days=DAYS_IN_MONTH)}
     totals = dict.fromkeys(edges, 0.0)
     oldest: datetime | None = None
     oldest_hour: datetime | None = None
     for doc in rows:
-        stamp = doc.get("timestamp")
+        stamp = as_utc_naive(doc.get("timestamp"))
         if doc.get("role") not in HEAVY_ROLES or doc.get("source") not in sources or stamp is None or stamp > now:
             continue
         if doc.get("session_id") in light_sessions:
@@ -122,9 +125,10 @@ def is_heavy(description: str, steps: int | None = None) -> bool:
 def spent_all_month(rows: Iterable[dict], book: PriceBook, now: datetime, sources: frozenset[str] | None = None) -> float:
     """Расход всех ролей (быт и тяжёлая работа вместе) за 30 дней в рублях по счетам бюджета: против общего потолка."""
     sources = budget_sources() if sources is None else sources
+    now = as_utc_naive(now)
     edge, total = now - timedelta(days=DAYS_IN_MONTH), 0.0
     for doc in rows:
-        stamp = doc.get("timestamp")
+        stamp = as_utc_naive(doc.get("timestamp"))
         if doc.get("source") not in sources or stamp is None or stamp < edge or stamp > now:
             continue
         priced = row_cost(doc, book)

@@ -10,7 +10,7 @@ Task statuses:  pending → running → done | failed
 
 import uuid
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Optional
 
 from .repos.sqlite import tasks_store as _sqlite_tasks
 from .sqlite_store import SqliteStore
@@ -240,6 +240,60 @@ def recent_for_monitor(db, limit: int) -> list[dict]:
     return [{"task_id": t["id"][:8], **{k: t.get(k) for k in MONITOR_FIELDS},
              "created_at": _iso(t.get("created_at")), "started_at": _iso(t.get("started_at"))}
             for t in rows if t.get("id")]
+
+
+def update_task_fields(
+    db,
+    task_id: str,
+    fields: dict[str, Any] | None = None,
+    inc: dict[str, int] | None = None,
+) -> bool:
+    """Обновляет поля и счётчики задачи (поддерживает и SqliteStore, и MongoDB)."""
+    if isinstance(db, SqliteStore):
+        return _sqlite_tasks.update_and_inc(db, task_id, fields=fields, inc=inc)
+    ops: dict[str, Any] = {}
+    if fields:
+        ops["$set"] = fields
+    if inc:
+        ops["$inc"] = inc
+    if not ops:
+        return False
+    res = db.tasks.update_one(_id_filter(task_id), ops)
+    return res.matched_count > 0
+
+
+def find_task_by_name(
+    db,
+    name: str,
+    statuses: tuple[str, ...] | list[str] | None = None,
+) -> Optional[dict]:
+    """Самая свежая задача с именем `name` (опционально из указанных статусов)."""
+    if isinstance(db, SqliteStore):
+        return _sqlite_tasks.find_by_name(db, name, statuses=statuses)
+    query: dict[str, Any] = {"name": name}
+    if statuses:
+        query["status"] = {"$in": list(statuses)}
+    return db.tasks.find_one(query, {"_id": 0}, sort=[("created_at", -1)])
+
+
+def list_tasks_by_statuses(
+    db,
+    statuses: tuple[str, ...] | list[str],
+    limit: int = 5,
+) -> list[dict]:
+    """Последние `limit` задач со статусами из `statuses`, свежие первыми."""
+    if not statuses:
+        return []
+    if isinstance(db, SqliteStore):
+        return _sqlite_tasks.list_by_statuses(db, statuses, limit=limit)
+    return list(db.tasks.find({"status": {"$in": list(statuses)}}, {"_id": 0}).sort("created_at", -1).limit(limit))
+
+
+def recent_task_names(db, limit: int = 50) -> list[dict]:
+    """Недавние задачи для подсказки похожих имён (свежие первыми)."""
+    if isinstance(db, SqliteStore):
+        return _sqlite_tasks.recent_rows(db, limit)
+    return list(db.tasks.find({}, {"name": 1, "id": 1, "status": 1}).sort("created_at", -1).limit(limit))
 
 
 def list_pending_tasks(db, device: str = None) -> list[dict]:

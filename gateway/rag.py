@@ -181,8 +181,9 @@ class RAGStore:
         self._embedder_factory = embedder_factory or _default_embedder_factory
         self._embedder = None
         self.tag_min_score = parse_tag_min_score(os.getenv(TAG_MIN_SCORE_ENV, DEFAULT_TAG_MIN_SCORE))
-        # Одна загрузка эмбеддера на процесс: прогрев на старте и первый поиск не грузят модель дважды
+        # Одна загрузка эмбеддера и локального Qdrant-клиента на процесс
         self._embedder_lock = threading.Lock()
+        self._qdrant_lock = threading.Lock()
         self._qdrant = None
         self._collection_ready = False
 
@@ -190,8 +191,22 @@ class RAGStore:
 
     def _get_qdrant(self):
         if self._qdrant is None:
-            self._qdrant = self._qdrant_factory()
+            with self._qdrant_lock:
+                if self._qdrant is None:
+                    self._qdrant = self._qdrant_factory()
         return self._qdrant
+
+    def close(self) -> None:
+        """Закрывает клиент Qdrant и освобождает локальный файловый lock."""
+        with self._qdrant_lock:
+            client = self._qdrant
+            self._qdrant = None
+            self._collection_ready = False
+        if client is not None and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception as exc:
+                log.warning("Qdrant close failed: %s", exc)
 
     def _get_embedder(self):
         if self._embedder is None:
@@ -1135,6 +1150,12 @@ def ensure_collection() -> None:
     store = _store()
     if store is not None:
         store.ensure_collection()
+
+
+def close() -> None:
+    store = _store()
+    if store is not None:
+        store.close()
 
 
 def get_rag_context(query: str, limit: int = 5, *, memory_repo=None) -> str:
