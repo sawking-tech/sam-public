@@ -56,19 +56,31 @@ def _worker_and_system(bus):
         bus.emit("user_message", {"content": f"[TASK_DONE] {i}", "session": "voice", "system": True})
 
 
+def _warm_talk_then(pairs, session="voice"):
+    """Тёплый тред: 1 сводка в B1 (B0 ужимается до квоты B0=6) + pairs пар реплик."""
+    def _write(bus):
+        bus._db.sessions.insert_one({
+            "_id": "sum-warm-b1", "session_id": session, "role": "summary",
+            "is_summary": True, "compression_level": 1, "content": "ранний контекст",
+            "timestamp": datetime(2026, 10, 10, 0, 1), "msg_id": "sum-warm-b1",
+        })
+        _talk(bus, session, pairs)
+    return _write
+
+
 @pytest.mark.parametrize("busy, write, expected", [
-    # claude-code: реплики пишутся шиной (чат монитора, ответ ведущего), хода шлюза нет; 20 сообщений - всё в окне
+    # Холодный старт (B1..B3 пусты, L=30): 20 сообщений <= 30 — всё в кэше без сжатия
     ((), _talk_then(10), []),
-    # 24: за окном чанк - в паузе
-    ((), _talk_then(12), [("voice", False)]),
+    # Тёплый тред (есть B1, всего < 30): 4 пары (7-я и 8-я записи > квоты B0=6) — ставится сжатие в паузе
+    ((), _warm_talk_then(4), [("voice", False), ("voice", False)]),
     # уже ждёт паузы - вторая постановка не нужна
     ({"voice"}, _talk_then(20), []),
     # воркер и системные записи сжатие не ставят
     ((), _worker_and_system, []),
-    # потолок по несжатому в базе, а не по истории хода: 28 несжатых - сразу
-    ((), _talk_then(14), [("voice", False)] * 4 + [("voice", True)]),
-    # потолок по токенам: 6 длинных сообщений по ~730 токенов
-    ((), _talk_then(3, text="слово " * 400), "urgent-last"),
+    # потолок холодного старта по счёту: на 30-й записи (L=30) ставится urgent
+    ((), _talk_then(15), [("voice", True)]),
+    # потолок холодного старта по токенам: 6 сообщений по ~2000 токенов (>= 6000 ток.)
+    ((), _talk_then(3, text="слово " * 1100), "urgent-last"),
 ], ids=["inside-window", "chunk-beyond-window", "already-waiting", "worker-and-system", "ceiling-by-count",
         "ceiling-by-tokens"])
 async def test_history_write_schedules_compression(mongo_db, busy, write, expected):
@@ -126,7 +138,13 @@ async def test_compression_status_is_shown_in_health(mongo_db, app_client, monke
     real = CompressionWatch(SessionRepo(mongo_db).get_all_for_compression,
                             ArchiveRepo(mongo_db).last_compressed_at, _schedule)
     gate.touch()
-    _talk(_bus(mongo_db, real), "s-real", 12)
+    # Тёплый тред с 1 сводкой B1 и 8 сырыми > B0 (6), но < L (30) -> ждёт паузы у ворот
+    mongo_db.sessions.insert_one({
+        "_id": "s-real-sum", "session_id": "s-real", "role": "summary",
+        "is_summary": True, "compression_level": 1, "content": "начало",
+        "timestamp": datetime(2026, 10, 10, 0, 1), "msg_id": "s-real-sum",
+    })
+    _talk(_bus(mongo_db, real), "s-real", 4)
     await asyncio.sleep(0)
     assert real.status()["sessions"]["s-real"]["waiting_s"] is not None
     await next(t for t in asyncio.all_tasks() if t.get_name() == "compress:s-real")
@@ -143,17 +161,23 @@ async def test_compression_status_is_shown_in_health(mongo_db, app_client, monke
     monkeypatch.setattr(main, "_health_probes", lambda: {})
     monkeypatch.setattr(main, "compression_watch", watch)
     body = client.get("/health").json()
-    assert body["compression"]["ceiling_msgs"] == compression.CEILING_MSGS
+    assert body["compression"]["limit"] == compression.HISTORY_LIMIT
+    assert body["compression"]["max_tokens"] > 0
+    assert len(body["compression"]["buckets"]) == 4
+    assert all({"level", "max_msgs", "max_tokens", "evict_pct"} <= set(b) for b in body["compression"]["buckets"])
+    assert "ceiling_msgs" not in body["compression"] and "ceiling_tokens" not in body["compression"]
     assert body["compression"]["sessions"]["voice"]["pending_msgs"] == 30
+    assert body["compression"]["sessions"]["voice"]["total_msgs"] == 30
+    assert len(body["compression"]["sessions"]["voice"]["buckets"]) == 4
 
 
 # ─── лавина реплик ────────────────────────────────────────────────────────────
 
-async def _avalanche(mongo_db, writes: int, every_s: float, **watch_kw) -> list[int]:
-    """Поток записей через реальную постановку и сжатие без ворот (худший случай: каждый проход сразу);
-    проход успевает закончиться до следующей записи. Возвращает размеры кусков в вызовах сводки."""
+async def _avalanche(mongo_db, writes: int, every_s: float, **watch_kw) -> tuple[list[int], int]:
+    """Поток записей через реальную постановку и сжатие без ворот;
+    проход успевает закончиться до следующей записи. Возвращает (размеры кусков, число проходов)."""
     from gateway.repos.meta_repo import SessionMetaRepo
-    clock, calls = _Clock(), []
+    clock, calls, passes = _Clock(), [], [0]
     repo, archive = SessionRepo(mongo_db), ArchiveRepo(mongo_db)
     archive.ensure_indexes()
 
@@ -164,10 +188,17 @@ async def _avalanche(mongo_db, writes: int, every_s: float, **watch_kw) -> list[
         calls.append(len(messages))
         return f"сводка {len(calls)}"
 
+    async def _merge(items, llm_config, background):
+        return f"блок {len(items)}"
+
     def _schedule(sid, urgent):
-        return compression.schedule_background_compression(
+        ok = compression.schedule_background_compression(
             sid, _llm, session_repo=repo, archive_repo=archive, meta_repo=SessionMetaRepo(mongo_db),
-            summarizer=_summ, is_trivial_summary=lambda s: False, urgent=urgent, status=watch)
+            summarizer=_summ, merger=_merge, is_trivial_summary=lambda s: False,
+            urgent=urgent, status=watch)
+        if ok:
+            passes[0] += 1
+        return ok
     watch = CompressionWatch(repo.get_all_for_compression, archive.last_compressed_at, _schedule,
                              clock=clock, **watch_kw)
     bus = _bus(mongo_db, watch)
@@ -182,20 +213,57 @@ async def _avalanche(mongo_db, writes: int, every_s: float, **watch_kw) -> list[
         compression._compress_in_progress.clear()
         compression._failed_at.clear()
         compression._compress_hashes.clear()
-    return calls
+    return calls, passes[0]
 
 
 @pytest.mark.parametrize("watch_kw, few", [
-    # 200 записей по ~100 токенов каждые 3 с (~20 тыс. токенов): проход берёт за окном кусок, 19 вызовов
+    # 200 записей по ~100 токенов каждые 3 с: с мин. паузой проходов <= 25, матрица держит тред <= L
     ({}, True),
-    # без паузы между проходами (как до SAM-97): проход на каждые 2-3 записи, 94 вызова
+    # без паузы между проходами: срабатываний существенно больше
     ({"min_gap_s": 0}, False),
 ], ids=["with-gap", "without-gap"])
 async def test_avalanche_of_writes_compresses_in_few_passes(mongo_db, watch_kw, few):
-    calls = await _avalanche(mongo_db, 200, every_s=3.0, **watch_kw)
+    calls, passes = await _avalanche(mongo_db, 200, every_s=3.0, **watch_kw)
+    assert calls
+    visible = SessionRepo(mongo_db).get_all_for_compression("voice")
+    pending, _ = compression.pending_tail(visible)
     if few:
-        assert len(calls) <= 25
-        pending, _ = compression.pending_tail(SessionRepo(mongo_db).get_all_for_compression("voice"))
-        assert pending < compression.CEILING_MSGS
+        assert passes <= 25
+        assert len(visible) <= compression.HISTORY_LIMIT
+        assert pending < compression.HISTORY_LIMIT
     else:
-        assert len(calls) > 60
+        assert passes > 30
+
+
+async def test_above_ceiling_schedules_urgent_even_when_needs_compression_is_false(mongo_db):
+    """Если пачка linger-скиллов (>= L=30) сидит в окне и needs_compression=False, потолок всё равно ставит urgent."""
+    for i in range(compression.HISTORY_LIMIT):
+        mongo_db.sessions.insert_one({
+            "_id": f"sk{i}", "session_id": "voice", "role": "tool", "tool_name": "load_skill",
+            "content": "инструкция", "linger": True, "timestamp": datetime(2026, 10, 10, 1, i),
+        })
+    scheduled = []
+    watch = _watch(mongo_db, scheduled)
+    assert watch.on_history_write("voice") is True
+    assert scheduled == [("voice", True)]
+
+
+async def test_above_ceiling_duration_is_tracked_and_cleared(mongo_db):
+    """above_ceiling_s накапливается пока матрица перегружена и сбрасывается в None, когда упала ниже."""
+    clock = _Clock()
+    watch = _watch(mongo_db, [], clock=clock)
+    bus = _bus(mongo_db, watch)
+    _talk(bus, "voice", compression.HISTORY_LIMIT // 2)  # ровно потолок L=30
+    assert watch.status()["sessions"]["voice"]["above_ceiling"] is True
+    assert watch.status()["sessions"]["voice"]["above_ceiling_s"] == 0
+
+    clock.t += 420
+    st = watch.status()["sessions"]["voice"]
+    assert st["above_ceiling"] is True and st["above_ceiling_s"] == 420
+
+    # Убираем сообщения ниже потолка и завершаем сжатие
+    mongo_db.sessions.delete_many({"session_id": "voice"})
+    watch.finished("voice", None)
+    clock.t += 30
+    st2 = watch.status()["sessions"]["voice"]
+    assert st2["above_ceiling"] is False and st2["above_ceiling_s"] is None

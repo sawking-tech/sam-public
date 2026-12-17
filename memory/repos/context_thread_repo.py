@@ -131,7 +131,8 @@ class ContextThreadRepo:
             return list(self.col.find(
                 {"session_id": session_id, **_VISIBLE},
                 {"_id": 1, "role": 1, "content": 1, "timestamp": 1, "msg_id": 1, "tool_name": 1, "tool_args": 1,
-                 "tool_calls": 1, "linger": 1},
+                 "tool_calls": 1, "linger": 1, "is_summary": 1, "compression_level": 1, "summary_channel": 1,
+                 "time_from": 1, "time_to": 1, "time_range": 1, "ts_from": 1, "ts_to": 1, "source_msgs": 1},
                 sort=[("timestamp", 1)],
             ))
         except Exception:
@@ -190,11 +191,17 @@ class ContextThreadRepo:
             return 0
         return self.col.update_many({"_id": {"$in": ids}}, {"$set": {IGNORE: reason}}).modified_count
 
-    def extend_summary(self, summary_id, time_to: str, time_range: str) -> None:
+    def extend_summary(self, summary_id, time_to: str, time_range: str,
+                       ts_to: str | None = None, source_msgs: int | None = None) -> None:
         """Сводка (её _id) поглотила отрезок пары-повтора: отрезок растягивается до конца пары (SAM-224)."""
         if self._db is None:
             return
-        self.col.update_one({"_id": summary_id}, {"$set": {"time_to": time_to, "time_range": time_range}})
+        fields: dict[str, Any] = {"time_to": time_to, "time_range": time_range}
+        if ts_to is not None:
+            fields["ts_to"] = ts_to
+        if source_msgs is not None:
+            fields["source_msgs"] = source_msgs
+        self.col.update_one({"_id": summary_id}, {"$set": fields})
 
     def ignore_last(self, session_id: str, reason: str, roles: tuple[str, ...] = ("assistant",),
                     count: int = 1) -> list[str]:
@@ -232,6 +239,9 @@ class ContextThreadRepo:
         time_from: str, time_to: str, time_range: str,
         compression_level: int = 1,
         channel: str | None = None,
+        ts_from: str = "",
+        ts_to: str = "",
+        source_msgs: int = 0,
     ) -> None:
         """Превратить сообщение с данным _id в summary-документ; channel - канал мыслей (SAM-227), None - разговор."""
         if self._db is None:
@@ -248,6 +258,9 @@ class ContextThreadRepo:
                     "is_summary": True,
                     "compression_level": compression_level,
                     **({SUMMARY_CHANNEL: channel} if channel else {}),
+                    **({"ts_from": ts_from} if ts_from else {}),
+                    **({"ts_to": ts_to} if ts_to else {}),
+                    **({"source_msgs": int(source_msgs)} if source_msgs else {}),
                 }},
             )
         except Exception:

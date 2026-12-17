@@ -17,17 +17,59 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Sequence
 
+from common.env import env_int
+
 ZONE_THREAD = "t"
 ZONE_BOARD = "b"
 ZONE_ASSOCIATIONS = "a"
 VALID_ZONES = frozenset({ZONE_THREAD, ZONE_BOARD, ZONE_ASSOCIATIONS})
 
-DEFAULT_MAX_BLOCK_LINES = 35
-DEFAULT_MAX_BLOCK_CHARS = 1600
+DEFAULT_MAX_BLOCK_LINES = env_int("SAM_BLOCK_MAX_LINES", 35)
+DEFAULT_MAX_BLOCK_CHARS = env_int("SAM_BLOCK_MAX_CHARS", 1600)
 STDIN_SPLIT_MARKER = "\n---\n"
 
 _RANGE_RE = re.compile(r"^([a-z]+)(\d+)(?:-(\d+))?$")
+_INDEX_RANGE_RE = re.compile(r"^(\d+)(?:\s*-\s*(\d+))?$")
 _STDIN_RE = re.compile(r"^stdin(?::(\d+))?$")
+
+
+def parse_index_selector(spec: str | Sequence[int | str], total: int | None = None) -> list[int] | None:
+    """Разобрать 0-based селектор индексов/диапазонов ('0-2,4' или [0, '2-3']) -> sorted list[int] | None."""
+    if total is not None and total <= 0:
+        return None
+    if isinstance(spec, str):
+        tokens: list[int | str] = [t.strip() for t in spec.split(",") if t.strip()]
+    elif isinstance(spec, (list, tuple)):
+        tokens = list(spec)
+    else:
+        return None
+    if not tokens:
+        return None
+
+    picked: list[int] = []
+    seen: set[int] = set()
+    for item in tokens:
+        if isinstance(item, int) and not isinstance(item, bool):
+            indices = [item]
+        elif isinstance(item, str):
+            m = _INDEX_RANGE_RE.match(item.strip())
+            if not m:
+                return None
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) is not None else start
+            if end < start:
+                return None
+            indices = list(range(start, end + 1))
+        else:
+            return None
+
+        for idx in indices:
+            if idx < 0 or (total is not None and idx >= total) or idx in seen:
+                return None
+            seen.add(idx)
+            picked.append(idx)
+
+    return sorted(picked) if picked else None
 
 
 def split_semantic_blocks(

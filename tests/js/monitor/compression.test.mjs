@@ -21,11 +21,16 @@ test('compression line per session', () => {
     .endsWith('ждёт паузы 3 с, идёт 4 с, ошибка'));
 });
 
-test('header: red on an error or a ceiling without running compression, error in the tooltip', () => {
-  const ok = compressionHeader({sessions: {s: {pending_msgs: 2, last_ok_ago_s: 0}}, ceiling_msgs: 40, ceiling_tokens: 9000});
+test('header: red on an error or a ceiling without running compression, matrix in the tooltip', () => {
+  const ok = compressionHeader({
+    sessions: {s: {pending_msgs: 2, buckets: [{level: 0, msgs: 2, max_msgs: 6}, {level: 1, msgs: 3, max_msgs: 12}], last_ok_ago_s: 0}},
+    limit: 30,
+    max_tokens: 7185,
+    buckets: [{level: 0, max_msgs: 6, max_tokens: 1200}, {level: 1, max_msgs: 12, max_tokens: 1980}],
+  });
   assert.equal(ok.cls, 't-dim');
-  assert.ok(ok.text.startsWith('сжатие s: 2 сообщения'));
-  assert.ok(ok.title.includes('потолок 40 сообщений или 9000 токенов'));
+  assert.ok(ok.text.startsWith('сжатие s: B0 2/6 · B1 3/12'));
+  assert.ok(ok.title.includes('L=30 (B0: 6/1200т, B1: 12/1980т)'));
   const bad = compressionHeader({sessions: {s: {pending_msgs: 2, last_error: 'boom', last_error_at: 't'}}});
   assert.equal(bad.cls, 't-red');
   assert.equal(bad.title, 's: boom (t)');

@@ -10,10 +10,13 @@ import pytest
 from cortex.core import working_board as wb
 from memory.context_builder import ContextInput, build_context_with_segments
 from memory.segments import (
+    DEFAULT_MAX_BLOCK_CHARS,
+    DEFAULT_MAX_BLOCK_LINES,
     ZONE_ASSOCIATIONS,
     ZONE_BOARD,
     ZONE_THREAD,
     SegmentIndex,
+    parse_index_selector,
     split_semantic_blocks,
 )
 
@@ -134,3 +137,44 @@ def test_working_board_cli_put_from_snapshot_and_pin(tmp_path: Path, monkeypatch
         "--snapshot", str(snap_path),
     ])
     assert rc_bad == 2
+
+
+@pytest.mark.parametrize(
+    "spec,total,expected",
+    [
+        ("0-2,4", 6, [0, 1, 2, 4]),
+        ("3,1-2", 5, [1, 2, 3]),
+        ("1,1-2", 5, None),
+        ([2, "0-1"], 4, [0, 1, 2]),
+        ("0-1", None, [0, 1]),
+        ("", 5, None),
+        ("3-1", 5, None),
+        ("5", 5, None),
+        ("-1", 5, None),
+        ([True], 5, None),
+        ("abc", 5, None),
+    ],
+    ids=[
+        "range-and-point",
+        "unsorted",
+        "duplicate-rejected",
+        "mixed-sequence",
+        "no-upper-bound",
+        "empty",
+        "reversed-range",
+        "out-of-bounds",
+        "negative",
+        "bool-rejected",
+        "non-numeric",
+    ],
+)
+def test_parse_index_selector_handles_ranges_and_errors(spec, total, expected):
+    assert parse_index_selector(spec, total) == expected
+
+
+def test_default_block_width_is_positive_and_env_configurable():
+    assert DEFAULT_MAX_BLOCK_LINES >= 1
+    assert DEFAULT_MAX_BLOCK_CHARS >= 1
+    text = "\n".join(f"line_{i}" for i in range(DEFAULT_MAX_BLOCK_LINES + 5))
+    chunks = split_semantic_blocks(text)
+    assert len(chunks) == 2

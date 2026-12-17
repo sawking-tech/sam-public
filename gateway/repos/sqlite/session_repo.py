@@ -174,7 +174,11 @@ class SqliteSessionRepo:
     def get_all_for_compression(self, session_id: str) -> list[dict]:
         if self._store is None:
             return []
-        keep = {"_id", "role", "content", "timestamp", "msg_id", "tool_name", "tool_args", "tool_calls", "linger"}
+        keep = {
+            "_id", "role", "content", "timestamp", "msg_id", "tool_name", "tool_args", "tool_calls", "linger",
+            "is_summary", "compression_level", "summary_channel", "time_from", "time_to", "time_range",
+            "ts_from", "ts_to", "source_msgs",
+        }
         rows = self._store.fetchall(
             "SELECT doc FROM sessions WHERE session_id = ? AND ignored = 0 ORDER BY timestamp ASC, id ASC",
             (session_id,),
@@ -235,7 +239,8 @@ class SqliteSessionRepo:
                 modified += cur.rowcount
         return modified
 
-    def extend_summary(self, summary_id, time_to: str, time_range: str) -> None:
+    def extend_summary(self, summary_id, time_to: str, time_range: str,
+                       ts_to: str | None = None, source_msgs: int | None = None) -> None:
         if self._store is None:
             return
         with self._store.transaction() as conn:
@@ -245,6 +250,10 @@ class SqliteSessionRepo:
             doc = loads_doc(row["doc"])
             doc["time_to"] = time_to
             doc["time_range"] = time_range
+            if ts_to is not None:
+                doc["ts_to"] = ts_to
+            if source_msgs is not None:
+                doc["source_msgs"] = source_msgs
             conn.execute("UPDATE sessions SET doc = ? WHERE id = ?", (dumps_doc(doc), str(summary_id)))
 
     def ignore_last(self, session_id: str, reason: str, roles: tuple[str, ...] = ("assistant",),
@@ -279,7 +288,8 @@ class SqliteSessionRepo:
         return []
 
     def upsert_summary(self, msg_id, summary_text: str, time_from: str, time_to: str, time_range: str,
-                       compression_level: int = 1, channel: str | None = None) -> None:
+                       compression_level: int = 1, channel: str | None = None,
+                       ts_from: str = "", ts_to: str = "", source_msgs: int = 0) -> None:
         if self._store is None:
             return
         with self._store.transaction() as conn:
@@ -296,6 +306,9 @@ class SqliteSessionRepo:
                 "is_summary": True,
                 "compression_level": compression_level,
                 **({SUMMARY_CHANNEL: channel} if channel else {}),
+                **({"ts_from": ts_from} if ts_from else {}),
+                **({"ts_to": ts_to} if ts_to else {}),
+                **({"source_msgs": int(source_msgs)} if source_msgs else {}),
             })
             conn.execute(
                 "UPDATE sessions SET role = 'summary', is_summary = 1, summary_channel = ?, doc = ? WHERE id = ?",

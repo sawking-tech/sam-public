@@ -26,9 +26,12 @@ SPEECH_PART = "SPEECH"   # речь и тон раздельно: промпт �
 
 MAIN_ORDER = ("IDENTITY", "DOING", "CHARACTER", SPEECH_PART, "HEARING", "TIME_RULES", "NO_LIES", "NO_INVENTED_CONTENT",
               "TOOLS", "WHEN_WHAT", "TASK_NAMING", "ORAL_SPEECH")
+# Текстовый чат (workpc, монитор, API): без голосовых порогов длины и транслитерации в кириллицу
+TEXT_ORDER = ("IDENTITY", "DOING", "CHARACTER", "TONE", "TEXT_CHAT", "TIME_RULES", "NO_LIES", "NO_INVENTED_CONTENT",
+              "TOOLS", "WHEN_WHAT", "TASK_NAMING")
 # Разделы, которые модуль отдавал константами
 _SECTIONS = frozenset({"IDENTITY", "DOING", "CHARACTER", "HEARD", "TONE", "HEARING", "TIME_RULES", "NO_LIES",
-                       "NO_INVENTED_CONTENT", "TOOLS", "WHEN_WHAT", "TASK_NAMING", "ORAL_SPEECH"})
+                       "NO_INVENTED_CONTENT", "TOOLS", "WHEN_WHAT", "TASK_NAMING", "ORAL_SPEECH", "TEXT_CHAT"})
 
 
 def speech() -> str:
@@ -44,12 +47,12 @@ def join(names) -> str:
     return SECTION_BREAK.join(part(name) for name in names)
 
 
-def system_prompt_template() -> str:
-    return join(MAIN_ORDER)
+def system_prompt_template(voice: bool = True) -> str:
+    return join(MAIN_ORDER if voice else TEXT_ORDER)
 
 
-def system_prompt() -> str:
-    return fill(render(system_prompt_template(), DEFAULT_GENDER), meta())
+def system_prompt(voice: bool = True) -> str:
+    return fill(render(system_prompt_template(voice=voice), DEFAULT_GENDER), meta())
 
 
 _LAZY = {"SPEECH": speech, "SYSTEM_PROMPT_TEMPLATE": system_prompt_template, "SYSTEM_PROMPT": system_prompt}

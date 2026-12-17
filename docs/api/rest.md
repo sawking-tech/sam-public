@@ -16,7 +16,7 @@
 | GET | `/sam/tasks` | последние задачи агентов любого статуса, не больше `SAM_MONITOR_TASKS_LIMIT` (30) |
 | POST | `/sam/tasks/{id}/cancel` | отмена задачи; принимает 8-символьный префикс id |
 | GET | `/sam/monitor/history` | порция истории монитора раньше `before` и `before_id` |
-| POST | `/sam/sessions/{id}/compress` | явное сжатие истории |
+| POST | `/sam/sessions/{id}/compress` | явное сжатие истории: по умолчанию `force=true` (подъём 60%, min 2, вверх `B2->B3`, `B1->B2`, `B0->B1`); `?force=false` — только при переполнении; возвращает `buckets` и `limit` |
 | POST | `/sam/inject` | сообщение в сессию; `task:<id>` - работающему агенту в ход, закрытому - воскрешение с историей |
 | POST | `/sam/agents` | агент от основной модели вне шлюза; ключ привилегий |
 | POST | `/sam/agents/{id}/grant` | выдать агенту Cortex инструмент по его запросу; ключ привилегий |

@@ -6,7 +6,10 @@ import {line} from './row.js';
 const SECONDS_PER_MIN = 60;
 
 export function compressionText(sid, s) {
-  const parts = [`${sid}: ${s.pending_msgs} ${ruPlural(s.pending_msgs, 'сообщение', 'сообщения', 'сообщений')} без сжатия`];
+  const bucketSummary = Array.isArray(s.buckets) && s.buckets.length
+    ? s.buckets.filter(b => b.msgs > 0 || b.level === 0).map(b => `B${b.level} ${b.msgs}/${b.max_msgs}`).join(' · ')
+    : `${s.pending_msgs} ${ruPlural(s.pending_msgs, 'сообщение', 'сообщения', 'сообщений')} без сжатия`;
+  const parts = [`${sid}: ${bucketSummary}`];
   if (s.last_ok_ago_s != null) {
     const min = Math.round(s.last_ok_ago_s / SECONDS_PER_MIN);
     parts.push(min < 1 ? 'сжато только что' : `последнее сжатие ${min} мин назад`);
@@ -17,16 +20,18 @@ export function compressionText(sid, s) {
   return parts.join(', ');
 }
 
-// Шапка: текст по сессиям, красный - ошибка или потолок без идущего сжатия, подсказка - ошибки или потолки
+// Шапка: текст по сессиям, красный - ошибка или перегрузка без идущего сжатия, подсказка - ошибки или матрица бакетов
 export function compressionHeader(c) {
   const sessions = Object.entries(c.sessions || {});
   const bad = sessions.some(([, s]) => s.last_error || (s.above_ceiling && s.running_s == null));
+  const matrixHint = Array.isArray(c.buckets) && c.buckets.length
+    ? `Сжатие истории: L=${c.limit} (${c.buckets.map(b => `B${b.level}: ${b.max_msgs}/${b.max_tokens}т`).join(', ')})`
+    : 'Сжатие истории (матрица бакетов)';
   return {
     text: sessions.length ? 'сжатие ' + sessions.map(([sid, s]) => compressionText(sid, s)).join(' · ') : '',
     cls: bad ? 't-red' : 't-dim',
     title: sessions.filter(([, s]) => s.last_error)
-      .map(([sid, s]) => `${sid}: ${s.last_error} (${s.last_error_at})`).join('\n') ||
-      `Сжатие истории (SAM-97): потолок ${c.ceiling_msgs} сообщений или ${c.ceiling_tokens} токенов несжатого`,
+      .map(([sid, s]) => `${sid}: ${s.last_error} (${s.last_error_at})`).join('\n') || matrixHint,
   };
 }
 

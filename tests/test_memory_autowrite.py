@@ -55,10 +55,15 @@ async def _compress(mongo_db, session, on_forget, events):
     for i in range(SESSION_SIZE):
         mongo_db.sessions.insert_one(_msg(i, session))
     ArchiveRepo(mongo_db).ensure_indexes()
+    # Фиксируем матрицу с общим лимитом 20 (14+6) и сбросом 13% (ровно 4 сообщения из 24)
+    test_buckets = (
+        compression.BucketSpec(0, 14, 999_999, evict_pct=13),
+        compression.BucketSpec(1, 6, 999_999),
+    )
     return await compression.compress_session_history(
         session, {}, on_forget=on_forget, session_repo=SessionRepo(mongo_db), archive_repo=ArchiveRepo(mongo_db),
         meta_repo=SessionMetaRepo(mongo_db), summarizer=_summary, is_trivial_summary=lambda t: False,
-        event_emit=lambda k, d: events.append((k, d)))
+        event_emit=lambda k, d: events.append((k, d)), buckets=test_buckets)
 
 
 async def test_compression_writes_facts_of_the_forgotten_chunk(mongo_db):

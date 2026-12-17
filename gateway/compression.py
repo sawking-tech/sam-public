@@ -17,11 +17,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import re
 import time
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Awaitable, Callable, Protocol
+
+from memory.segments import parse_index_selector, split_semantic_blocks
 
 from . import token_usage
 from .env import env_float, env_int
@@ -31,65 +35,70 @@ from .runner import LINGER_TURNS
 from .speech_meta import strip_meta
 from .spoken_history import strip_fate_mark
 
-# ─── Константы плавающего окна ────────────────────────────────────────────────
+# ─── Матрица бакетов (B0 -> B1 -> B2 -> B3) и плавающее окно ────────────────
 
-# Сырое окно по числу: не больше K последних. Было 10; с окном в токенах короткие реплики держатся дольше,
-# а окно плюс чанк (24) остаются ниже потолка SAM_COMPRESS_CEILING (28), чтобы фоновое сжатие в паузе
-# успевало раньше срочного
+HISTORY_LIMIT = env_int("SAM_HISTORY_LIMIT", 30)
+B3_MAX_MSGS = env_int("SAM_COMPRESS_B3_MAX", 5)
+B0_SHARE_PCT = env_int("SAM_COMPRESS_B0_PCT", 20)
+B1_MID_RATIO = env_float("SAM_COMPRESS_B1_RATIO", 0.65)
+EVICT_PCT = env_int("SAM_COMPRESS_EVICT_PCT", 60)
+
+B0_TOKENS_PER_SLOT = env_int("SAM_COMPRESS_B0_TOKENS_PER_MSG", 200)
+B1_TOKENS_PER_SLOT = env_int("SAM_COMPRESS_B1_TOKENS_PER_MSG", 165)
+B2_TOKENS_PER_SLOT = env_int("SAM_COMPRESS_B2_TOKENS_PER_MSG", 215)
+B3_BASE_TOKENS = env_int("SAM_COMPRESS_B3_TOKENS", 2500)
+
+COMPRESS_BLOCK_MAX_LINES = env_int("SAM_COMPRESS_BLOCK_MAX_LINES", 12)
+COMPRESS_BLOCK_MAX_CHARS = env_int("SAM_COMPRESS_BLOCK_MAX_CHARS", 500)
+BLOCK_OMITTED_ONE = "[… опущено как неважное; оригинал в архиве]"
+BLOCK_OMITTED_MANY = "[… опущено как неважное ({n} бл.); оригинал в архиве]"
+BLOCK_CUT_INTO = "блоки вырезаны в {msg_id}"
+
+GROUP_MIN = 2
+GROUP_MAX = 4
+DEFAULT_GROUP_SIZE = 3
+IGNORED_OFFTOPIC = "оффтоп/неважное при сжатии"
+
 COMPRESS_KEEP = 20
-COMPRESS_CHUNK = 4           # за окном накопилось CHUNK - сжимать; и наименьший кусок на один вызов сводки
-# Потолок сводок в контексте модели (SAM-224): больше - соседние сводки сливаются попарно каскадом, от старых
+COMPRESS_CHUNK = 4
 SUMMARY_CEILING = env_int("SAM_COMPRESS_SUMMARY_CEILING", 4)
-# Сколько предшествующих сводок вызов слияния получает фоном: линия беседы видна, вход вызова не растёт
 MERGE_BACKGROUND = env_int("SAM_COMPRESS_MERGE_BACKGROUND", 3)
-# Причины скрытия слитых сводок (поле ignore): сводка остаётся в истории и мониторе, в контекст не идёт
 MERGED_INTO = "слита в сводку {msg_id}"
 REPEATS = "повторяет сводку {msg_id}"
 RANGE_SEP = " – "
-MERGE_SEP = "\n---\n"   # между сводками фона в вызове слияния
-# Канал мыслей (SAM-227, compression.md «Два канала»): неозвученные блоки, вызовы и тела скиллов - своё небольшое
-# окно, своя цепочка сводок с меньшим потолком; разговор в приоритете и места им не уступает
+TIME_RANGE_SEP = " - "
+MERGE_SEP = "\n---\n"
 TALK = "talk"
-# Окно мыслей: четверть окна разговора (600) - последний ход с вызовами и его мысль дословно; тело живого скилла
-# держится сверх него (linger), пока после него меньше LINGER_TURNS реплик человека
 THOUGHT_KEEP_TOKENS = env_int("SAM_COMPRESS_THOUGHT_KEEP_TOKENS", 150)
-# Потолок сводок мыслей: половина потолка разговора - мысли сжимаются раньше и сильнее (compression.md, «Два канала»)
+THOUGHT_KEEP_MAX = env_int("SAM_COMPRESS_THOUGHT_KEEP_MAX", 6)
+TOOL_ARG_BRIEF_CHARS = 160
+TOOL_ARG_PRIORITY_KEYS = ("component", "name", "task", "description", "query", "command", "session", "path", "url", "text")
 THOUGHT_CEILING = env_int("SAM_COMPRESS_THOUGHT_CEILING", 2)
+REDUNDANT_MEMORY_THOUGHT_TOOLS = frozenset({"remember", "update_memory", "list_memories", "forget"})
 
-# Окно и порог в токенах (SAM-62): длинные сообщения уходят из сырого окна раньше, короткие
-# держатся до COMPRESS_KEEP. Замер 9 окт на записях разговоров (5881 реплика, токенизатор
-# Gemma 4, o200k даёт то же): фраза человека медиана 11 токенов, p90 32; ответ медиана 33, p90 79;
-# 3,3 символа на токен. Окно 600 - 10 сообщений по p90 (~56 на сообщение), порог чанка 250 - 4 таких.
-# Токены считаются по символам: usage поставщика (SAM-48) приходит на вызов, а не на сообщение
 CHARS_PER_TOKEN = env_float("SAM_CHARS_PER_TOKEN", 3.3)
 KEEP_TOKENS = env_int("SAM_COMPRESS_KEEP_TOKENS", 600)
 CHUNK_TOKENS = env_int("SAM_COMPRESS_CHUNK_TOKENS", 250)
-KEEP_MIN = 2                 # последний обмен (фраза и ответ) дословно при любой длине
-# Потолок несжатого в базе (SAM-97): выше него сжатие идёт сразу, не дожидаясь паузы. Считается по сообщениям
-# сессии в Mongo, а не по истории хода, обрезанной лимитом. 28 - окно (20) плюс чанк (4) и запас 4 на паузу,
-# ниже лимита истории хода (30, runner.history_limit)
-CEILING_MSGS = env_int("SAM_COMPRESS_CEILING", 28)
-# Кусок на один вызов сводки (SAM-97): до 1500 токенов сообщений. По 4 сообщения хвост в 334 сообщения после
-# рестарта шёл ~80 вызовами по несколько секунд, и каждый - строкой в мониторе. Вход вызова: промпт сводки
-# (~630 токенов o200k, gateway/prompts/summarize.py), 3 прошлые сводки prior_chain (~450) и кусок 1500 -
-# около 2,6 тыс., ответ max_tokens=600 (agent._summarize_chunk); окно любой модели роутера (от 8 тыс.) это держит
+KEEP_MIN = 2
+CEILING_MSGS = env_int("SAM_COMPRESS_CEILING", HISTORY_LIMIT)
 CHUNK_MAX_TOKENS = env_int("SAM_COMPRESS_CHUNK_MAX_TOKENS", 1500)
-# Потолок в токенах - окно плюс полный кусок (SAM-97). Было два окна (1200): в потоке реплик срочный проход
-# начинался, как только за окном набиралось ~600 токенов, и каждый такой проход платил вызов сводки, слияние
-# level 1 и автозапись фактов - сжатие шло проход за проходом по свежему хвосту
 CEILING_TOKENS = env_int("SAM_COMPRESS_CEILING_TOKENS", KEEP_TOKENS + CHUNK_MAX_TOKENS)
-# Предел ожидания паузы (SAM-97): после него сжатие идёт без паузы. Ход, повисший внутри activity(), держит
-# ворота закрытыми бесконечно; 5 минут - в живом разговоре (реплики через 5-20 с) потолок наступит раньше
 IDLE_WAIT_MAX_S = env_float("SAM_COMPRESS_IDLE_MAX_S", 300.0)
-# Событие хода сжатия перед каждым вызовом сводки (SAM-97): монитор держит одну строку на сжатие вместо строки
-# llm_request на вызов. Этапы: куски (level 1) и слияние сводок (level 2)
-# Пауза после сбоя фонового сжатия сессии (SAM-226): иначе каждая реплика снова зовёт автозапись фактов и сводку,
-# которые снова упадут на той же модели; 2 минуты - несколько реплик живого разговора
 FAIL_RETRY_S = env_float("SAM_COMPRESS_FAIL_RETRY_S", 120.0)
 PROGRESS_EVENT = "compression_progress"
 STAGE_CHUNK, STAGE_MERGE = "chunk", "merge"
-DEDUP_THRESHOLD = 0.75       # TF-IDF cosine для dedup near-duplicates
-DEDUP_MIN_LEN = 15           # короче этой длины — не чистим («спасибо», «ага»)
+DEDUP_THRESHOLD = 0.75
+DEDUP_MIN_LEN = 15
+
+
+@dataclass(frozen=True)
+class BucketSpec:
+    """Параметры одного бакета в матрице сжатия: уровень, лимит сообщений, токен-квота и доля сброса."""
+
+    level: int
+    max_msgs: int
+    max_tokens: int
+    evict_pct: int = EVICT_PCT
 
 
 # ─── State (по сессии) ─────────────────────────────────────────────────────────
@@ -106,9 +115,12 @@ class SessionRepoProtocol(Protocol):
     def active_summaries(self, session_id: str, channel: str | None = None) -> list[dict]: ...
     def insert_summary(self, doc: dict): ...
     def hide_ids(self, ids, reason: str) -> int: ...
-    def extend_summary(self, summary_id, time_to: str, time_range: str) -> None: ...
+    def extend_summary(self, summary_id, time_to: str, time_range: str,
+                       ts_to: str | None = None, source_msgs: int | None = None) -> None: ...
     def upsert_summary(self, msg_id, summary: str, time_from: str, time_to: str,
-                       time_range: str, compression_level: int = 1) -> None: ...
+                       time_range: str, compression_level: int = 1,
+                       channel: str | None = None, ts_from: str = "",
+                       ts_to: str = "", source_msgs: int = 0) -> None: ...
     def delete_by_ids(self, ids) -> int: ...
 
 
@@ -131,7 +143,13 @@ LLMConfigGetter = Callable[[], Awaitable[dict | None]]
 """() → конфиг модели сводки или None, если поставщиков нет"""
 
 LLMMerger = Callable[[list[str], dict, str], Awaitable[str]]
-"""(тексты пары сводок, llm_config, фон - предшествующие сводки) → сводка пары или SKIP, если пара повторяет фон"""
+"""(тексты группы сводок, llm_config, фон - предшествующие сводки) → сводка группы или SKIP"""
+
+BufferPlanner = Callable[[list[dict], int, int, dict], Awaitable[dict | None]]
+"""(выталкиваемые записи, уровень источника, уровень назначения, llm_config) → {'ignore': [...], 'groups': [[...]]} | None"""
+
+LocalCompactor = Callable[[list[dict], BucketSpec, int, dict], Awaitable[dict | None]]
+"""(записи переполненного бакета Bl, спецификация бакета, потолок слота в токенах, llm_config) → локальный план | None"""
 
 
 class CompressionStatus(Protocol):
@@ -143,11 +161,43 @@ class CompressionStatus(Protocol):
 
 # ─── Helpers ───────────────────────────────────────────────────────────────────
 
-def _fmt_ts(ts, fmt: str = "%H:%M:%S") -> str:
+def _parse_dt(ts) -> datetime | None:
+    """Преобразовать datetime или ISO-строку к naive datetime (None если невалидно)."""
     if ts is None:
-        return "?"
-    ts_n = ts.replace(tzinfo=None) if hasattr(ts, "tzinfo") and ts.tzinfo else ts
-    return ts_n.strftime(fmt)
+        return None
+    if isinstance(ts, datetime):
+        return ts.replace(tzinfo=None) if ts.tzinfo else ts
+    if isinstance(ts, str):
+        raw = ts.strip()
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return dt.replace(tzinfo=None) if dt.tzinfo else dt
+        except ValueError:
+            return None
+    return None
+
+
+def _iso_ts(ts) -> str:
+    """ISO-метка времени без микросекунд для хранения ts_from/ts_to."""
+    dt = _parse_dt(ts)
+    return dt.isoformat(timespec="seconds") if dt is not None else ""
+
+
+def format_time_range(ts_start, ts_end) -> str:
+    """Человекочитаемый диапазон с датами: 'YYYY-MM-DD HH:MM - HH:MM' или 'YYYY-MM-DD HH:MM - YYYY-MM-DD HH:MM'."""
+    dt1, dt2 = _parse_dt(ts_start), _parse_dt(ts_end)
+    if dt1 is None or dt2 is None:
+        return ""
+    if dt1.date() == dt2.date():
+        return f"{dt1.strftime('%Y-%m-%d %H:%M')}{TIME_RANGE_SEP}{dt2.strftime('%H:%M')}"
+    return f"{dt1.strftime('%Y-%m-%d %H:%M')}{TIME_RANGE_SEP}{dt2.strftime('%Y-%m-%d %H:%M')}"
+
+
+def _fmt_ts(ts, fmt: str = "%H:%M:%S") -> str:
+    dt = _parse_dt(ts)
+    return dt.strftime(fmt) if dt is not None else "?"
 
 
 FIRST_LINE_CHARS = 80   # метка прочитанного скилла в пересказе: имя и первая строка, не тело
@@ -179,10 +229,31 @@ def _linger_alive(messages: list[dict], i: int, turns: int = LINGER_TURNS) -> bo
     return sum(1 for m in messages[i + 1:] if m.get("role") == "user") < turns
 
 
+def _brief_tool_args(args: dict | None, max_chars: int = TOOL_ARG_BRIEF_CHARS) -> str:
+    """Компактная выжимка аргументов tool_call в одну строку для суммаризатора мыслей."""
+    if not isinstance(args, dict) or not args:
+        return ""
+    ordered = [k for k in TOOL_ARG_PRIORITY_KEYS if k in args] + [k for k in args if k not in TOOL_ARG_PRIORITY_KEYS]
+    parts: list[str] = []
+    for k in ordered:
+        v = args.get(k)
+        if v in (None, "", [], {}):
+            continue
+        val = re.sub(r"\s+", " ", str(v)).strip()
+        if val:
+            parts.append(f"{k}={val}")
+    text = ", ".join(parts)
+    if len(text) <= max_chars:
+        return text
+    return text[: max(1, max_chars - 1)].rstrip() + "…"
+
+
 def _to_llm_msg(m: dict) -> dict:
     """Преобразовать MongoDB-документ в формат для LLM-prompt."""
     if m.get("role") == "tool_call":
-        return {"role": "assistant", "content": f"[вызов: {m.get('tool_name', '')}]"}
+        name = m.get("tool_name", "")
+        brief = _brief_tool_args(m.get("tool_args"))
+        return {"role": "assistant", "content": f"[вызов: {name}({brief})]" if brief else f"[вызов: {name}]"}
     if m.get("role") == "assistant" and m.get("tool_calls"):
         names = ", ".join(tc["function"]["name"] for tc in m["tool_calls"])
         return {"role": "assistant", "content": f"[вызов инструментов: {names}]"}
@@ -194,6 +265,46 @@ def _to_llm_msg(m: dict) -> dict:
     return {"role": m.get("role", "user"), "content": strip_fate_mark(m.get("content") or "")}
 
 
+def message_blocks(
+    m: dict,
+    max_lines: int = COMPRESS_BLOCK_MAX_LINES,
+    max_chars: int = COMPRESS_BLOCK_MAX_CHARS,
+) -> list[str]:
+    """Смысловые блоки записи для показа планировщику и точечного вырезания в ignore_blocks."""
+    text = (m.get("content") or "") if m.get("role") == "summary" else _to_llm_msg(m)["content"]
+    return split_semantic_blocks(text, max_lines=max_lines, max_chars=max_chars)
+
+
+def strip_ignored_blocks(
+    doc: dict,
+    drop_indices: list[int],
+    max_lines: int = COMPRESS_BLOCK_MAX_LINES,
+    max_chars: int = COMPRESS_BLOCK_MAX_CHARS,
+) -> dict | None:
+    """Вырезает указанные блоки и подставляет компактный плейсхолдер без потери смысла; None если не осталось блоков."""
+    blocks = message_blocks(doc, max_lines=max_lines, max_chars=max_chars)
+    if not blocks:
+        return None
+    drop_set = {i for i in drop_indices if 0 <= i < len(blocks)}
+    if not drop_set:
+        return doc
+    if len(drop_set) >= len(blocks):
+        return None
+    parts: list[str] = []
+    run = 0
+    for i, blk in enumerate(blocks):
+        if i in drop_set:
+            run += 1
+            continue
+        if run > 0:
+            parts.append(BLOCK_OMITTED_ONE if run == 1 else BLOCK_OMITTED_MANY.format(n=run))
+            run = 0
+        parts.append(blk)
+    if run > 0:
+        parts.append(BLOCK_OMITTED_ONE if run == 1 else BLOCK_OMITTED_MANY.format(n=run))
+    return {**doc, "content": "\n\n".join(parts)}
+
+
 # ─── Окно сырых сообщений в токенах ────────────────────────────────────────────
 
 def message_tokens(m: dict, chars_per_token: float = CHARS_PER_TOKEN) -> int:
@@ -203,37 +314,534 @@ def message_tokens(m: dict, chars_per_token: float = CHARS_PER_TOKEN) -> int:
 
 def split_raw_window(messages: list[dict], keep_tokens: int = KEEP_TOKENS, keep_max: int = COMPRESS_KEEP,
                      keep_min: int = KEEP_MIN, count=message_tokens,
-                     thought_tokens: int = THOUGHT_KEEP_TOKENS) -> tuple[list[dict], list[dict]]:
-    """(за окном, окно), порядок сохранён. У каждого канала своё окно от конца (SAM-227): разговор - последние реплики
-    в пределах keep_tokens, не больше keep_max и не меньше keep_min; мысли - в пределах thought_tokens. Поток мыслей
-    реплики людей из окна не вытесняет, долгая тишина с работой агентов - тоже."""
+                     thought_tokens: int = THOUGHT_KEEP_TOKENS,
+                     thought_max: int = THOUGHT_KEEP_MAX) -> tuple[list[dict], list[dict]]:
+    """(за окном, окно), порядок сохранён. У каждого канала своё окно от конца с приоритетом разговора (SAM-227):
+    разговор - последние реплики в пределах keep_tokens (<= keep_max, >= keep_min); мысли - не больше
+    thought_max и остатка от keep_max, в пределах thought_tokens. Живые linger-скиллы держатся сверх бюджета."""
     kept: set[int] = set()
-    size, used, thought_used = 0, 0, 0
-    talk_open, thought_open = True, True
+    talk_count, talk_used, talk_open = 0, 0, True
     for i in range(len(messages) - 1, -1, -1):
-        m, tokens = messages[i], count(messages[i])
-        if channel_of(m) == TALK:
-            if talk_open and not (size >= keep_max or (size >= keep_min and used + tokens > keep_tokens)):
-                kept.add(i)
-                size, used = size + 1, used + tokens
-            else:
-                talk_open = False
-        elif _linger_alive(messages, i):
-            kept.add(i)   # живое тело скилла сжимать нельзя: ход читает его целиком (runner.lingering)
-        elif thought_open and thought_used + tokens <= thought_tokens:
+        m = messages[i]
+        if channel_of(m) != TALK:
+            continue
+        tokens = count(m)
+        if talk_open and not (talk_count >= keep_max or (talk_count >= keep_min and talk_used + tokens > keep_tokens)):
             kept.add(i)
-            thought_used += tokens
+            talk_count, talk_used = talk_count + 1, talk_used + tokens
         else:
-            thought_open = False
+            talk_open = False
+
+    thought_slots = min(max(0, thought_max), max(0, keep_max - talk_count))
+    thought_count, thought_used, thought_open = 0, 0, True
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if channel_of(m) == TALK:
+            continue
+        if _linger_alive(messages, i):
+            kept.add(i)   # живое тело скилла сжимать нельзя: ход читает его целиком (runner.lingering)
+        else:
+            tokens = count(m)
+            if thought_open and thought_count < thought_slots and thought_used + tokens <= thought_tokens:
+                kept.add(i)
+                thought_count, thought_used = thought_count + 1, thought_used + tokens
+            else:
+                thought_open = False
     return ([m for i, m in enumerate(messages) if i not in kept], [m for i, m in enumerate(messages) if i in kept])
 
 
+def _enforce_ceiling_window(older: list[dict], window: list[dict], ceiling_msgs: int = CEILING_MSGS,
+                            keep_max: int = COMPRESS_KEEP, keep_min: int = KEEP_MIN) -> tuple[list[dict], list[dict]]:
+    """На потолке (например при россыпи linger-скиллов) гарантированно сдвигает старую часть окна в older,
+    сохраняя минимум keep_min последних реплик talk и оставляя в окне строго меньше ceiling_msgs."""
+    target_window = min(keep_max, max(keep_min, ceiling_msgs - 1))
+    if len(window) <= target_window:
+        return older, window
+    talk_indices = [i for i, m in enumerate(window) if channel_of(m) == TALK]
+    protected = set(talk_indices[-keep_min:]) if keep_min > 0 else set()
+    need_drop = len(window) - target_window
+    dropped_indices: set[int] = set()
+    for i in range(len(window)):
+        if need_drop <= 0:
+            break
+        if i in protected:
+            continue
+        dropped_indices.add(i)
+        need_drop -= 1
+    if not dropped_indices:
+        return older, window
+    extra_older = [m for i, m in enumerate(window) if i in dropped_indices]
+    new_window = [m for i, m in enumerate(window) if i not in dropped_indices]
+    # Восстанавливаем исходный хронологический порядок older + extra_older
+    return older + extra_older, new_window
+
+
+def parse_bucket_matrix(spec_str: str) -> tuple[BucketSpec, ...]:
+    """Разбирает строку матрицы 'msgs:tokens[,msgs:tokens...]' (опц. ':evict_pct') в tuple[BucketSpec]."""
+    raw = (spec_str or "").strip()
+    if not raw:
+        raise ValueError("Пустая спецификация матрицы бакетов")
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if len(parts) < 2:
+        raise ValueError(f"Нужно минимум 2 бакета, получено: {len(parts)}")
+    out: list[BucketSpec] = []
+    for lvl, part in enumerate(parts):
+        nums = [x.strip() for x in part.split(":")]
+        if len(nums) not in (2, 3):
+            raise ValueError(f"Неверный формат бакета #{lvl}: {part!r} (ждали msgs:tokens[:evict_pct])")
+        max_msgs = int(nums[0])
+        max_tokens = int(nums[1])
+        evict_pct = int(nums[2]) if len(nums) == 3 else EVICT_PCT
+        if max_msgs < 1 or max_tokens < 50 or not (10 <= evict_pct <= 90):
+            raise ValueError(f"Недопустимые квоты бакета #{lvl}: {part!r}")
+        out.append(BucketSpec(level=lvl, max_msgs=max_msgs, max_tokens=max_tokens, evict_pct=evict_pct))
+    return tuple(out)
+
+
+def build_bucket_matrix(
+    limit: int = HISTORY_LIMIT,
+    b3_max: int = B3_MAX_MSGS,
+    b0_pct: int = B0_SHARE_PCT,
+    evict_pct: int = EVICT_PCT,
+    raw_spec: str | None = None,
+) -> tuple[BucketSpec, ...]:
+    """Строит матрицу бакетов B0..B3 под заданный лимит треда L (30/100/500/1000) или из SAM_COMPRESS_BUCKETS."""
+    env_spec = raw_spec if raw_spec is not None else os.getenv("SAM_COMPRESS_BUCKETS", "").strip()
+    if env_spec and (raw_spec is not None or limit == HISTORY_LIMIT):
+        try:
+            return parse_bucket_matrix(env_spec)
+        except ValueError as e:
+            print(f"[Compress] SAM_COMPRESS_BUCKETS={env_spec!r} проигнорирована ({e}); беру расчёт по L={limit}")
+
+    eff_limit = max(6, int(limit))
+    b3 = min(max(1, int(b3_max)), max(1, eff_limit // 6))
+    b0 = max(KEEP_MIN, round(eff_limit * int(b0_pct) / 100))
+    if b0 + b3 >= eff_limit - 1:
+        b0 = max(KEEP_MIN, eff_limit - b3 - 2)
+    mid = max(2, eff_limit - b0 - b3)
+    b1 = max(1, round(mid * B1_MID_RATIO))
+    b2 = max(1, mid - b1)
+    # Выравниваем b1, чтобы сумма слотов B0+B1+B2+B3 строго равнялась eff_limit
+    delta = eff_limit - (b0 + b1 + b2 + b3)
+    b1 = max(1, b1 + delta)
+    ev = min(90, max(10, int(evict_pct)))
+    b3_tokens = min(5000, max(B3_BASE_TOKENS, B3_BASE_TOKENS + max(0, eff_limit - 30) * 3))
+    return (
+        BucketSpec(0, b0, b0 * B0_TOKENS_PER_SLOT, ev),
+        BucketSpec(1, b1, b1 * B1_TOKENS_PER_SLOT, ev),
+        BucketSpec(2, b2, b2 * B2_TOKENS_PER_SLOT, ev),
+        BucketSpec(3, b3, b3_tokens, ev),
+    )
+
+
+def bucket_level_of(doc: dict, max_level: int = 3) -> int:
+    """Уровень бакета записи: 0 = сырые сообщения, 1..max_level = сводки по compression_level."""
+    if doc.get("role") != "summary":
+        return 0
+    return min(max_level, max(1, int(doc.get("compression_level") or 1)))
+
+
+def partition_buckets(messages: list[dict], buckets: tuple[BucketSpec, ...] | None = None) -> dict[int, list[dict]]:
+    """Раскладывает видимые записи по бакетам B0..BN-1, сохраняя хронологический порядок внутри бакета."""
+    specs = buckets or build_bucket_matrix()
+    max_lvl = specs[-1].level
+    parts: dict[int, list[dict]] = {s.level: [] for s in specs}
+    for m in messages:
+        parts[bucket_level_of(m, max_lvl)].append(m)
+    return parts
+
+
+def _b0_cold_quota(b0_spec: BucketSpec, upper_msgs: int, specs: tuple[BucketSpec, ...]) -> tuple[int, int]:
+    """До появления первых сводок B0 занимает весь свободный бюджет треда L; после прогрева — свою квоту."""
+    if upper_msgs > 0:
+        return b0_spec.max_msgs, b0_spec.max_tokens
+    total_limit = sum(s.max_msgs for s in specs)
+    total_tokens = sum(s.max_tokens for s in specs)
+    eff_msgs = max(b0_spec.max_msgs, total_limit)
+    eff_tokens = max(b0_spec.max_tokens, min(eff_msgs * B0_TOKENS_PER_SLOT, total_tokens))
+    return eff_msgs, eff_tokens
+
+
+def bucket_stats(
+    messages: list[dict],
+    buckets: tuple[BucketSpec, ...] | None = None,
+    count=message_tokens,
+) -> list[dict]:
+    """Статистика и флаг переполнения по каждому бакету матрицы."""
+    specs = buckets or build_bucket_matrix()
+    parts = partition_buckets(messages, specs)
+    total_limit = sum(s.max_msgs for s in specs)
+    upper_msgs = sum(len(parts[s.level]) for s in specs[1:])
+    over_total = len(messages) > total_limit
+
+    stats: list[dict] = []
+    any_bucket_over = False
+    for spec in specs:
+        items = parts[spec.level]
+        tok = sum(count(m) for m in items)
+        if spec.level == 0:
+            max_m, max_t = _b0_cold_quota(spec, upper_msgs, specs)
+            is_over = (len(items) >= max_m or tok >= max_t) if upper_msgs == 0 else (len(items) > max_m or tok > max_t)
+        else:
+            max_m, max_t = spec.max_msgs, spec.max_tokens
+            is_over = len(items) > max_m or tok > max_t
+        if is_over:
+            any_bucket_over = True
+        stats.append({
+            "level": spec.level,
+            "msgs": len(items),
+            "max_msgs": max_m,
+            "tokens": tok,
+            "max_tokens": max_t,
+            "overflow": is_over,
+        })
+
+    # Предохранитель общего потолка L: если суммарно > L, а по отдельным бакетам переполнения нет, сжимаем самый нижний непустой
+    if over_total and not any_bucket_over:
+        for st in stats:
+            min_left = KEEP_MIN if st["level"] == 0 else 1
+            if st["msgs"] > min_left + 1:
+                st["overflow"] = True
+                break
+    return stats
+
+
+def bucket_overflow(
+    messages: list[dict],
+    buckets: tuple[BucketSpec, ...] | None = None,
+    count=message_tokens,
+) -> dict[int, bool]:
+    """Карта {level: bool} — какие бакеты сейчас превысили квоту сообщений/токенов или общий потолок."""
+    return {st["level"]: bool(st["overflow"]) for st in bucket_stats(messages, buckets, count=count)}
+
+
+def format_bucket_brief(messages: list[dict], buckets: tuple[BucketSpec, ...] | None = None) -> str:
+    """Короткая одна строка раскладки бакетов B0..B3 и общего лимита L."""
+    specs = buckets or build_bucket_matrix()
+    stats = bucket_stats(messages, specs)
+    parts = [f"B{st['level']} {st['msgs']}/{st['max_msgs']}" for st in stats]
+    return f"{' · '.join(parts)}, всего {len(messages)}/{sum(s.max_msgs for s in specs)}"
+
+
+def resolve_target_docs(
+    all_msgs: list[dict],
+    tokens: list[str],
+    *,
+    min_prefix: int = 4,
+) -> tuple[list[dict], str | None]:
+    """Находит записи по msg_id, _id или уникальному префиксу >= min_prefix в хронологическом порядке."""
+    if not tokens:
+        return [], "Не передан ни один идентификатор записи"
+    matched: list[dict] = []
+    seen_keys: set[str] = set()
+    for raw_tok in tokens:
+        tok = str(raw_tok or "").strip()
+        if not tok:
+            continue
+        exact = [m for m in all_msgs if str(m.get("msg_id") or "") == tok or str(m.get("_id") or "") == tok]
+        if len(exact) == 1:
+            doc = exact[0]
+        elif len(exact) > 1:
+            return [], f"Неоднозначный идентификатор {tok!r}: найдено {len(exact)} записей"
+        elif len(tok) >= min_prefix:
+            pref = [m for m in all_msgs if str(m.get("msg_id") or "").startswith(tok)]
+            if not pref:
+                pref = [m for m in all_msgs if str(m.get("_id") or "").startswith(tok)]
+            if len(pref) == 1:
+                doc = pref[0]
+            elif len(pref) > 1:
+                return [], f"Неоднозначный префикс msg_id {tok!r}: совпадений {len(pref)}"
+            else:
+                return [], f"Запись {tok!r} не найдена в треде"
+        else:
+            return [], f"Запись {tok!r} не найдена в треде"
+        key = str(doc.get("_id") or doc.get("msg_id") or "")
+        if key not in seen_keys:
+            seen_keys.add(key)
+            matched.append(doc)
+    if not matched:
+        return [], "Не передан ни один идентификатор записи"
+    order = {str(m.get("_id") or m.get("msg_id") or i): i for i, m in enumerate(all_msgs)}
+    matched.sort(key=lambda m: order.get(str(m.get("_id") or m.get("msg_id") or ""), 0))
+    return matched, None
+
+
+def split_evict_slice(
+    items: list[dict],
+    evict_pct: int = EVICT_PCT,
+    keep_min: int = KEEP_MIN,
+    count=message_tokens,
+) -> tuple[list[dict], list[dict]]:
+    """Отбирает старые evict_pct% (по токенам) для выталкивания в следующий бакет, сохраняя >= keep_min свежих.
+    Снапит рваный шов: не разрывает пару (user->assistant или tool_call->tool) на границе среза."""
+    max_evict = len(items) - keep_min
+    if max_evict <= 0:
+        return [], list(items)
+    total_tok = sum(count(m) for m in items)
+    target_tok = max(1, (total_tok * evict_pct + 99) // 100)
+    min_evict = min(GROUP_MIN, max_evict)
+    taken = 0
+    tok = 0
+    for i in range(max_evict):
+        taken += 1
+        tok += count(items[i])
+        if taken >= min_evict and tok >= target_tok:
+            break
+    if 0 < taken < len(items):
+        seam = (items[taken - 1].get("role"), items[taken].get("role"))
+        if seam in (("user", "assistant"), ("tool_call", "tool")):
+            if taken < max_evict:
+                taken += 1
+            elif taken > min_evict:
+                taken -= 1
+    return items[:taken], items[taken:]
+
+
+def plan_groups_fallback(
+    items: list[dict],
+    target_size: int = DEFAULT_GROUP_SIZE,
+    min_size: int = GROUP_MIN,
+    max_size: int = GROUP_MAX,
+    max_tokens: int = CHUNK_MAX_TOKENS,
+    count=message_tokens,
+) -> list[list[int]]:
+    """Детерминированная нарезка индексов 0..N-1 на подряд идущие группы размером min_size..max_size."""
+    n = len(items)
+    if n == 0:
+        return []
+    if n == 1:
+        return [[0]]
+    groups: list[list[int]] = []
+    cur: list[int] = []
+    used = 0
+    for i, m in enumerate(items):
+        t = count(m)
+        if cur and (len(cur) >= target_size or (len(cur) >= min_size and used + t > max_tokens)):
+            groups.append(cur)
+            cur, used = [], 0
+        cur.append(i)
+        used += t
+    if cur:
+        if groups and len(cur) < min_size:
+            if len(groups[-1]) + len(cur) <= max_size:
+                groups[-1].extend(cur)
+            else:
+                # Перебалансировка: например [3] + [1] -> [2] + [2]
+                combined = groups[-1] + cur
+                mid = len(combined) // 2
+                groups[-1] = combined[:mid]
+                groups.append(combined[mid:])
+        else:
+            groups.append(cur)
+    return groups
+
+
+@dataclass(frozen=True)
+class SlicePlan:
+    """Проверенный план обработки среза или переполненного бакета."""
+
+    ignore: list[int]
+    groups: list[list[int]]
+    ignore_blocks: dict[int, list[int]] = field(default_factory=dict)
+    defer: list[int] = field(default_factory=list)
+
+
+def _parse_block_drop(idx: int, raw_val, n_blocks: int | None) -> list[int] | None:
+    """Разбирает выбор подблоков для записи idx, терпимо убирая префикс 'idx.' вроде '1.1' или '1.0-1.2'."""
+    prefix = f"{idx}."
+    if isinstance(raw_val, str):
+        norm = re.sub(rf"\b{re.escape(prefix)}(\d+)", r"\1", raw_val)
+        return parse_index_selector(norm, n_blocks)
+    if isinstance(raw_val, list):
+        norm_list = []
+        for item in raw_val:
+            if isinstance(item, str) and item.strip().startswith(prefix):
+                tail = item.strip()[len(prefix):]
+                norm_list.append(int(tail) if tail.isdigit() else tail)
+            else:
+                norm_list.append(item)
+        return parse_index_selector(norm_list, n_blocks)
+    return parse_index_selector(raw_val, n_blocks)
+
+
+def validate_ai_plan(
+    raw_plan: dict | None,
+    total: int,
+    min_size: int = GROUP_MIN,
+    max_size: int = GROUP_MAX,
+    block_counts: list[int] | None = None,
+) -> SlicePlan | None:
+    """Проверяет JSON-план от ИИ ('ignore', 'ignore_blocks', 'defer', 'groups' по 2..4 без пропусков и дублей)."""
+    if not isinstance(raw_plan, dict) or total <= 0:
+        return None
+    raw_ignore = raw_plan.get("ignore", [])
+    raw_groups = raw_plan.get("groups", [])
+    raw_defer = raw_plan.get("defer", [])
+    raw_ib = raw_plan.get("ignore_blocks", {})
+    if (not isinstance(raw_ignore, list) or not isinstance(raw_groups, list)
+            or not isinstance(raw_defer, list) or not isinstance(raw_ib, dict)):
+        return None
+
+    seen: set[int] = set()
+    ignored: list[int] = []
+    for x in raw_ignore:
+        if not isinstance(x, int) or isinstance(x, bool) or not (0 <= x < total) or x in seen:
+            return None
+        seen.add(x)
+        ignored.append(x)
+
+    defer: list[int] = []
+    max_defer = min(2, max(0, total - min_size))
+    for x in raw_defer:
+        if not isinstance(x, int) or isinstance(x, bool) or not (0 <= x < total) or x in seen:
+            return None
+        seen.add(x)
+        defer.append(x)
+    if defer:
+        defer.sort()
+        if len(defer) > max_defer or defer != list(range(total - len(defer), total)):
+            return None
+
+    groups: list[list[int]] = []
+    for g in raw_groups:
+        if not isinstance(g, list) or not g:
+            return None
+        clean_g: list[int] = []
+        for x in g:
+            if not isinstance(x, int) or isinstance(x, bool) or not (0 <= x < total) or x in seen:
+                return None
+            seen.add(x)
+            clean_g.append(x)
+        clean_g.sort()
+        if len(clean_g) > max_size:
+            return None
+        groups.append(clean_g)
+
+    if len(seen) != total:
+        return None
+
+    ignore_set = set(ignored)
+    defer_set = set(defer)
+    ignore_blocks: dict[int, list[int]] = {}
+    for k, val in raw_ib.items():
+        if isinstance(k, bool):
+            return None
+        try:
+            idx = int(k)
+        except (TypeError, ValueError):
+            return None
+        if not (0 <= idx < total) or idx in ignore_set or idx in defer_set or idx in ignore_blocks:
+            return None
+        n_blocks = block_counts[idx] if (block_counts is not None and idx < len(block_counts)) else None
+        drop = _parse_block_drop(idx, val, n_blocks)
+        if drop is None:
+            return None
+        if n_blocks is not None and len(drop) >= n_blocks:
+            # Все блоки записи вырезаны — переводим саму запись в ignore целиком
+            ignore_set.add(idx)
+            ignored.append(idx)
+            groups = [[item for item in grp if item != idx] for grp in groups]
+        else:
+            ignore_blocks[idx] = drop
+
+    groups = [grp for grp in groups if grp]
+    active_count = sum(len(grp) for grp in groups)
+    if active_count >= min_size and any(len(grp) < min_size for grp in groups):
+        return None
+    groups.sort(key=lambda grp: grp[0])
+    ignored.sort()
+    return SlicePlan(ignore=ignored, groups=groups, ignore_blocks=ignore_blocks, defer=defer)
+
+
+def local_slot_cap(spec: BucketSpec) -> int:
+    """Потолок объединённого слота при локальном сжатии внутри бакета (защита от «чёрной дыры»)."""
+    return max(300, (spec.max_tokens // max(1, spec.max_msgs)) * 2)
+
+
+def validate_local_compact_plan(
+    raw_plan: dict | None,
+    items: list[dict],
+    spec: BucketSpec,
+    slot_cap: int | None = None,
+    *,
+    count=message_tokens,
+    max_lines: int = COMPRESS_BLOCK_MAX_LINES,
+    max_chars: int = COMPRESS_BLOCK_MAX_CHARS,
+) -> SlicePlan | None:
+    """Проверяет частичный план локального сжатия переполненного бакета (strictly contiguous + slot_cap)."""
+    total = len(items)
+    if not isinstance(raw_plan, dict) or total < GROUP_MIN:
+        return None
+    cap = slot_cap if slot_cap is not None else local_slot_cap(spec)
+    raw_ignore = raw_plan.get("ignore", [])
+    raw_groups = raw_plan.get("groups", [])
+    raw_ib = raw_plan.get("ignore_blocks", {})
+    if not isinstance(raw_ignore, list) or not isinstance(raw_groups, list) or not isinstance(raw_ib, dict):
+        return None
+
+    seen: set[int] = set()
+    ignored: list[int] = []
+    for x in raw_ignore:
+        if not isinstance(x, int) or isinstance(x, bool) or not (0 <= x < total) or x in seen:
+            return None
+        seen.add(x)
+        ignored.append(x)
+
+    ignore_blocks: dict[int, list[int]] = {}
+    for k, val in raw_ib.items():
+        if isinstance(k, bool):
+            return None
+        try:
+            idx = int(k)
+        except (TypeError, ValueError):
+            return None
+        if not (0 <= idx < total) or idx in seen:
+            return None
+        n_blocks = len(message_blocks(items[idx], max_lines=max_lines, max_chars=max_chars))
+        drop = _parse_block_drop(idx, val, n_blocks)
+        if drop is None:
+            return None
+        seen.add(idx)
+        if len(drop) >= n_blocks:
+            ignored.append(idx)
+        else:
+            ignore_blocks[idx] = drop
+
+    groups: list[list[int]] = []
+    for g in raw_groups:
+        if not isinstance(g, list) or not (GROUP_MIN <= len(g) <= GROUP_MAX):
+            return None
+        clean_g: list[int] = []
+        for x in g:
+            if not isinstance(x, int) or isinstance(x, bool) or not (0 <= x < total) or x in seen:
+                return None
+            seen.add(x)
+            clean_g.append(x)
+        clean_g.sort()
+        if clean_g != list(range(clean_g[0], clean_g[-1] + 1)):
+            return None
+        channels = {items[x].get(SUMMARY_CHANNEL) for x in clean_g}
+        if len(channels) > 1:
+            return None
+        if sum(count(items[x]) for x in clean_g) > cap:
+            return None
+        groups.append(clean_g)
+
+    if not ignored and not ignore_blocks and not groups:
+        return None
+    groups.sort(key=lambda grp: grp[0])
+    ignored.sort()
+    return SlicePlan(ignore=ignored, groups=groups, ignore_blocks=ignore_blocks, defer=[])
+
+
 def needs_compression(messages: list[dict], chunk: int = COMPRESS_CHUNK, chunk_tokens: int = CHUNK_TOKENS,
-                      count=message_tokens, **window) -> bool:
-    """Есть что сжать: за окном накопился чанк по числу или по токенам. Сводки не считаются."""
-    regular = [m for m in messages if m.get("role") != "summary"]
-    older, _ = split_raw_window(regular, count=count, **window)
-    return len(older) >= chunk or (bool(older) and sum(count(m) for m in older) >= chunk_tokens)
+                      count=message_tokens, buckets: tuple[BucketSpec, ...] | None = None, **window) -> bool:
+    """Есть что сжать: матрица бакетов переполнена (или старый режим если явно переданы параметры окна)."""
+    if window or chunk != COMPRESS_CHUNK or chunk_tokens != CHUNK_TOKENS:
+        regular = [m for m in messages if m.get("role") != "summary"]
+        older, _ = split_raw_window(regular, count=count, **window)
+        return len(older) >= chunk or (bool(older) and sum(count(m) for m in older) >= chunk_tokens)
+    return any(bucket_overflow(messages, buckets=buckets, count=count).values())
 
 
 def pending_tail(messages: list[dict], count=message_tokens) -> tuple[int, int]:
@@ -242,11 +850,27 @@ def pending_tail(messages: list[dict], count=message_tokens) -> tuple[int, int]:
     return len(regular), sum(count(m) for m in regular)
 
 
-def above_ceiling(messages: list[dict], ceiling_msgs: int = CEILING_MSGS, ceiling_tokens: int = CEILING_TOKENS,
-                  count=message_tokens) -> bool:
-    """Несжатого в базе на потолке по числу или по токенам (SAM-97)."""
-    msgs, tokens = pending_tail(messages, count)
-    return msgs >= ceiling_msgs or tokens >= ceiling_tokens
+def above_ceiling(
+    messages: list[dict],
+    *,
+    buckets: tuple[BucketSpec, ...] | None = None,
+    count=message_tokens,
+) -> bool:
+    """Превышение квот матрицы бакетов по числу записей или токенам (SAM-97)."""
+    specs = buckets or build_bucket_matrix()
+    stats = bucket_stats(messages, specs, count=count)
+    total_limit = sum(s.max_msgs for s in specs)
+    total_max_tokens = sum(s.max_tokens for s in specs)
+    upper_msgs = sum(st["msgs"] for st in stats if st["level"] > 0)
+    total_tokens = sum(st["tokens"] for st in stats)
+    if (len(messages) >= total_limit) if upper_msgs == 0 else (len(messages) > total_limit):
+        return True
+    if total_tokens >= total_max_tokens:
+        return True
+    return any(
+        (st["tokens"] >= st["max_tokens"]) if (st["level"] == 0 and upper_msgs == 0) else (st["tokens"] > st["max_tokens"])
+        for st in stats
+    )
 
 
 def chunk_by_tokens(messages: list[dict], max_tokens: int = CHUNK_MAX_TOKENS, min_msgs: int = COMPRESS_CHUNK,
@@ -355,6 +979,8 @@ def schedule_background_compression(
     retry_after_s: float = FAIL_RETRY_S,
     merger: LLMMerger | None = None,
     thought_summarizer: LLMSummarizer | None = None,
+    planner: BufferPlanner | None = None,
+    local_planner: LocalCompactor | None = None,
 ) -> bool:
     """SAM-36: запустить compress_session_history в фоне.
     Возвращает True если задача поставлена, False если уже идёт или ждёт.
@@ -393,6 +1019,8 @@ def schedule_background_compression(
                 **({"on_forget": on_forget} if on_forget else {}),
                 **({"merger": merger} if merger else {}),
                 **({"thought_summarizer": thought_summarizer} if thought_summarizer else {}),
+                **({"planner": planner} if planner else {}),
+                **({"local_planner": local_planner} if local_planner else {}),
             )
             print(f"[Compress/bg] {session_id}: {result}")
             _failed_at.pop(session_id, None)
@@ -460,7 +1088,12 @@ def pair_pass(count: int) -> list[tuple[int, ...]]:
 
 
 def joined_range(first: dict, last: dict) -> str:
-    """Отрезок сводки пары: начало первой, конец второй."""
+    """Отрезок группы сводок: с датами при наличии ts_from/ts_to, иначе по time_range."""
+    ts1, ts2 = first.get("ts_from"), last.get("ts_to")
+    if ts1 and ts2:
+        ranged = format_time_range(ts1, ts2)
+        if ranged:
+            return ranged
     start = str(first.get("time_range") or first.get("time_from") or "").split(RANGE_SEP)[0]
     end = str(last.get("time_range") or last.get("time_to") or "").split(RANGE_SEP)[-1]
     return f"{start}{RANGE_SEP}{end}"
@@ -518,20 +1151,48 @@ def _absorb(session_repo, keeper: dict, first: dict, second: dict) -> dict:
     return {**keeper, "time_to": second.get("time_to", ""), "time_range": span}
 
 
-def _replace_pair(session_id: str, session_repo, first: dict, second: dict, text: str) -> dict:
-    """Сводка пары встаёт на место первой (её время), обе слитые скрываются из контекста и остаются в истории.
-    Вставка идёт до скрытия: сбой между ними оставляет в контексте лишнюю сводку, а не теряет пару."""
+def _summary_channel_for_group(group: list[dict]) -> str | None:
+    """Канал группы сводок: THOUGHTS_CHANNEL только если все элементы из мыслей."""
+    if group and all(d.get(SUMMARY_CHANNEL) == THOUGHTS_CHANNEL for d in group):
+        return THOUGHTS_CHANNEL
+    return None
+
+
+def _replace_group(session_id: str, session_repo, group: list[dict], text: str, dst_level: int) -> dict:
+    """Создаёт сводку уровня dst_level на позиции group[0] и скрывает исходные сводки в БД (MERGED_INTO)."""
+    first, last = group[0], group[-1]
+    ch = _summary_channel_for_group(group)
+    ts_from = first.get("ts_from") or _iso_ts(first.get("timestamp"))
+    ts_to = last.get("ts_to") or _iso_ts(last.get("timestamp"))
+    tr = joined_range(first, last)
+    if not tr.strip(RANGE_SEP).strip():
+        tr = format_time_range(ts_from, ts_to)
+    src_msgs = sum(max(1, int(d.get("source_msgs") or 1)) for d in group)
     merged = {
-        "session_id": session_id, "msg_id": str(uuid.uuid4()), "timestamp": first.get("timestamp"),
-        "role": "summary", "is_summary": True, "content": text,
-        "compression_level": max(first.get("compression_level", 1), second.get("compression_level", 1)) + 1,
-        "time_from": first.get("time_from", ""), "time_to": second.get("time_to", ""),
-        "time_range": joined_range(first, second),
-        **({SUMMARY_CHANNEL: first[SUMMARY_CHANNEL]} if first.get(SUMMARY_CHANNEL) else {}),
+        "session_id": session_id,
+        "msg_id": str(uuid.uuid4()),
+        "timestamp": first.get("timestamp"),
+        "role": "summary",
+        "is_summary": True,
+        "content": text,
+        "compression_level": dst_level,
+        "time_from": first.get("time_from") or _fmt_ts(first.get("timestamp")),
+        "time_to": last.get("time_to") or _fmt_ts(last.get("timestamp")),
+        "time_range": tr,
+        "ts_from": ts_from,
+        "ts_to": ts_to,
+        "source_msgs": src_msgs,
+        **({SUMMARY_CHANNEL: ch} if ch else {}),
     }
     merged["_id"] = session_repo.insert_summary(merged)
-    session_repo.hide_ids([first["_id"], second["_id"]], MERGED_INTO.format(msg_id=merged["msg_id"]))
+    session_repo.hide_ids([d["_id"] for d in group], MERGED_INTO.format(msg_id=merged["msg_id"]))
     return merged
+
+
+def _replace_pair(session_id: str, session_repo, first: dict, second: dict, text: str) -> dict:
+    """Сводка пары встаёт на место первой (её время), обе слитые скрываются из контекста и остаются в истории."""
+    dst_level = max(first.get("compression_level", 1), second.get("compression_level", 1)) + 1
+    return _replace_group(session_id, session_repo, [first, second], text, dst_level)
 
 
 async def fold_summaries(
@@ -593,7 +1254,619 @@ async def fold_summaries(
     return calls
 
 
-# ─── Главная функция компрессии ───────────────────────────────────────────────
+# ─── Главная функция компрессии (матрица бакетов B0 -> B1 -> B2 -> B3) ─────
+
+def format_items_for_planner(
+    items: list[dict],
+    *,
+    max_lines: int = COMPRESS_BLOCK_MAX_LINES,
+    max_chars: int = COMPRESS_BLOCK_MAX_CHARS,
+) -> str:
+    """Форматирует записи бакета/среза для ИИ-планировщика и CLI show: даты, токены, source_msgs и подблоки [i.j]."""
+    lines: list[str] = []
+    for i, m in enumerate(items):
+        tr = m.get("time_range") or format_time_range(m.get("ts_from"), m.get("ts_to")) or _fmt_ts(m.get("timestamp"), "%Y-%m-%d %H:%M")
+        tok = message_tokens(m)
+        role = m.get("role", "user")
+        if role == "summary" and m.get(SUMMARY_CHANNEL) == THOUGHTS_CHANNEL:
+            role = "summary:thoughts"
+        src = int(m.get("source_msgs") or 0)
+        src_part = f", {src} сообщ." if role.startswith("summary") and src > 1 else ""
+        mid = m.get("msg_id") or ""
+        mid_part = f" id={mid[:8]}" if mid else ""
+        blocks = message_blocks(m, max_lines=max_lines, max_chars=max_chars)
+        if len(blocks) <= 1:
+            preview = " ".join((blocks[0] if blocks else "").split())[:160]
+            lines.append(f"[{i}]{mid_part} ({tr}, ~{tok} tok{src_part}, {role}) {preview}")
+        else:
+            lines.append(f"[{i}]{mid_part} ({tr}, ~{tok} tok{src_part}, {role}, {len(blocks)} бл.):")
+            for j, blk in enumerate(blocks):
+                btok = max(1, round(len(blk) / CHARS_PER_TOKEN))
+                bprev = " ".join(blk.split())[:120]
+                lines.append(f"  [{i}.{j}] (~{btok} tok) {bprev}")
+    return "\n".join(lines)
+
+
+def cut_message_blocks(
+    session_id: str,
+    doc: dict,
+    drop_indices: list[int],
+    *,
+    session_repo: SessionRepoProtocol,
+    archive_repo: ArchiveRepoProtocol | None = None,
+    meta_repo: MetaRepoProtocol | None = None,
+    max_lines: int = COMPRESS_BLOCK_MAX_LINES,
+    max_chars: int = COMPRESS_BLOCK_MAX_CHARS,
+) -> dict | None:
+    """Точечно вырезает блоки из записи (архив оригинала + плейсхолдер); None если вырезано всё."""
+    if archive_repo is not None:
+        archive_repo.archive_messages(session_id, [doc], reason="block_ignored")
+    trimmed = strip_ignored_blocks(doc, drop_indices, max_lines=max_lines, max_chars=max_chars)
+    if meta_repo is not None:
+        meta_repo.delete(session_id)
+    if trimmed is None:
+        session_repo.hide_ids([doc["_id"]], IGNORED_OFFTOPIC)
+        return None
+    if doc.get("role") == "summary":
+        return _replace_group(session_id, session_repo, [doc], trimmed["content"], bucket_level_of(doc))
+    replacement = {
+        "session_id": session_id,
+        "msg_id": str(uuid.uuid4()),
+        "timestamp": doc.get("timestamp"),
+        "role": doc.get("role", "user"),
+        "content": trimmed["content"],
+        **({SUMMARY_CHANNEL: doc[SUMMARY_CHANNEL]} if doc.get(SUMMARY_CHANNEL) else {}),
+        **({"tool_name": doc["tool_name"]} if doc.get("tool_name") else {}),
+    }
+    replacement["_id"] = session_repo.insert_summary(replacement)
+    session_repo.hide_ids([doc["_id"]], BLOCK_CUT_INTO.format(msg_id=replacement["msg_id"]))
+    return replacement
+
+
+def merge_items_manual(
+    session_id: str,
+    docs: list[dict],
+    text: str,
+    dst_level: int,
+    *,
+    session_repo: SessionRepoProtocol,
+    archive_repo: ArchiveRepoProtocol | None = None,
+    meta_repo: MetaRepoProtocol | None = None,
+) -> dict:
+    """Ручное или CLI-объединение выбранных записей в сводку уровня dst_level (архивируя сырые)."""
+    raw_docs = [d for d in docs if d.get("role") != "summary"]
+    if raw_docs and archive_repo is not None:
+        archive_repo.archive_messages(session_id, raw_docs, reason="compressed")
+    if meta_repo is not None:
+        meta_repo.delete(session_id)
+    if all(d.get("role") == "summary" for d in docs):
+        return _replace_group(session_id, session_repo, docs, text, dst_level)
+    first, rest = docs[0], docs[1:]
+    ts_start, ts_end = first.get("timestamp"), docs[-1].get("timestamp")
+    time_from = first.get("time_from") or _fmt_ts(ts_start)
+    time_to = docs[-1].get("time_to") or _fmt_ts(ts_end)
+    ts_from = first.get("ts_from") or _iso_ts(ts_start)
+    ts_to = docs[-1].get("ts_to") or _iso_ts(ts_end)
+    tr = format_time_range(ts_from or ts_start, ts_to or ts_end) or joined_range(first, docs[-1])
+    src_msgs = sum(max(1, int(d.get("source_msgs") or 1)) for d in docs)
+    ch = _summary_channel_for_group(docs)
+    session_repo.upsert_summary(
+        first["_id"], text, time_from, time_to, tr,
+        compression_level=dst_level, ts_from=ts_from, ts_to=ts_to, source_msgs=src_msgs,
+        **({"channel": ch} if ch else {}),
+    )
+    if rest:
+        session_repo.delete_by_ids([d["_id"] for d in rest])
+    return {
+        **first,
+        "role": "summary",
+        "is_summary": True,
+        "content": text,
+        "compression_level": dst_level,
+        "time_from": time_from,
+        "time_to": time_to,
+        "time_range": tr,
+        "ts_from": ts_from,
+        "ts_to": ts_to,
+        "source_msgs": src_msgs,
+    }
+
+
+async def _plan_slice(
+    items: list[dict],
+    src_level: int,
+    dst_level: int,
+    llm_config: dict,
+    planner: BufferPlanner | None,
+    session_id: str = "",
+) -> SlicePlan:
+    """Выбор ИИ-планировщика (ignore + ignore_blocks + defer + группы 2..4) с детерминированным fallback."""
+    if planner is not None and len(items) >= GROUP_MIN:
+        block_counts = [len(message_blocks(m)) for m in items]
+        try:
+            with token_usage.usage_scope(session_id or "default", token_usage.ROLE_SUMMARIZE):
+                raw = await planner(items, src_level, dst_level, llm_config)
+            checked = validate_ai_plan(raw, len(items), block_counts=block_counts)
+            if checked is not None:
+                return checked
+            if raw is not None:
+                print(f"[Compress/plan] B{src_level}->B{dst_level} rejected raw_plan={raw!r}, fallback")
+        except Exception as e:
+            print(f"[Compress/plan] B{src_level}->B{dst_level} fallback: {type(e).__name__}: {e}")
+    return SlicePlan(ignore=[], groups=plan_groups_fallback(items))
+
+
+def _pick_force_evict(items: list[dict], evict_pct: int) -> list[dict]:
+    """При явном сжатии отбирает старую порцию 60% (минимум 2), а при 2 записях — обе."""
+    if len(items) < GROUP_MIN:
+        return []
+    if len(items) == GROUP_MIN:
+        return list(items)
+    evicted, _ = split_evict_slice(items, evict_pct, keep_min=1)
+    return evicted if len(evicted) >= GROUP_MIN else list(items[:GROUP_MIN])
+
+
+def _select_b0_eviction(b0: list[dict], spec: BucketSpec, *, total_msgs: int, total_limit: int, force: bool) -> list[dict]:
+    """Отбирает старую порцию из B0 для сброса в B1 с учётом живых linger-скиллов до общего потолка."""
+    if force:
+        return _pick_force_evict(b0, spec.evict_pct)
+    evicted, _ = split_evict_slice(b0, spec.evict_pct, keep_min=KEEP_MIN)
+    if not evicted or total_msgs > total_limit:
+        return evicted
+    filtered = [m for idx, m in enumerate(evicted) if not _linger_alive(b0, idx)]
+    if filtered:
+        return filtered
+    return evicted
+
+
+def _split_chunk_channels(chunk: list[dict]) -> list[tuple[str, list[dict]]]:
+    """Делит группу B0 на подгруппы по каналам (talk / thoughts) с сохранением порядка."""
+    talk_part = [m for m in chunk if channel_of(m) == TALK]
+    th_part = [m for m in chunk if channel_of(m) != TALK]
+    out: list[tuple[str, list[dict]]] = []
+    if talk_part:
+        out.append((TALK, talk_part))
+    if th_part:
+        out.append((THOUGHTS_CHANNEL, th_part))
+    return out
+
+
+def _is_redundant_memory_thoughts(docs: list[dict]) -> bool:
+    """True, если в thoughts-части только рутинные вызовы памяти (remember/list/update/forget) без <think> и прочих tool."""
+    if not docs:
+        return False
+    seen_calls = 0
+    for m in docs:
+        role = m.get("role")
+        if role == "tool_call":
+            name = (m.get("tool_name") or m.get("tool") or m.get("name") or "").strip()
+            if name not in REDUNDANT_MEMORY_THOUGHT_TOOLS:
+                return False
+            seen_calls += 1
+        elif role == "tool":
+            continue
+        elif role == "assistant" and m.get("tool_calls") and not (m.get("content") or "").strip():
+            for tc in m["tool_calls"]:
+                name = ((tc.get("function") or {}).get("name") or "").strip()
+                if name not in REDUNDANT_MEMORY_THOUGHT_TOOLS:
+                    return False
+                seen_calls += 1
+        else:
+            return False
+    return seen_calls > 0
+
+
+async def _evict_b0_to_b1(
+    session_id: str,
+    llm_config: dict,
+    b0: list[dict],
+    spec: BucketSpec,
+    *,
+    total_msgs: int,
+    total_limit: int,
+    force: bool,
+    session_repo: SessionRepoProtocol,
+    archive_repo: ArchiveRepoProtocol,
+    summarizer: LLMSummarizer,
+    thought_summarizer: LLMSummarizer | None,
+    is_trivial_summary: Callable[[str], bool],
+    planner: BufferPlanner | None,
+    event_emit: EventEmitter | None,
+    on_forget: Callable[[str, list[dict]], Awaitable[list]] | None,
+    prior_chains: dict[str, list[str]],
+    call_state: dict[str, int],
+) -> tuple[int, list[dict]]:
+    """Сжимает старые 60% бакета B0 в новые сводки уровня 1 (правый край B1), не трогая старый B1."""
+    evicted = _select_b0_eviction(b0, spec, total_msgs=total_msgs, total_limit=total_limit, force=force)
+    if not evicted:
+        return 0, []
+
+    plan = await _plan_slice(evicted, 0, 1, llm_config, planner, session_id=session_id)
+    if force and plan.defer:
+        # Принудительное сжатие очищает B0 полностью: отложенные записи идут в группы на той же волне.
+        deferred = sorted(plan.defer)
+        groups = [list(g) for g in plan.groups]
+        if len(deferred) == 1 and groups and len(groups[-1]) < GROUP_MAX:
+            groups[-1].append(deferred[0])
+        else:
+            groups.append(deferred)
+        plan = SlicePlan(
+            ignore=plan.ignore,
+            groups=groups,
+            ignore_blocks=plan.ignore_blocks,
+            defer=[],
+        )
+    defer_set = set(plan.defer)
+    active_evicted = [evicted[i] for i in range(len(evicted)) if i not in defer_set]
+    if not active_evicted:
+        return 0, []
+
+    with token_usage.usage_scope(session_id, token_usage.ROLE_SUMMARIZE):
+        await _write_facts(session_id, active_evicted, on_forget, event_emit)
+    archive_repo.archive_messages(session_id, active_evicted, reason="compressed")
+
+    if plan.ignore:
+        session_repo.hide_ids([evicted[i]["_id"] for i in plan.ignore], IGNORED_OFFTOPIC)
+
+    effective: dict[int, dict] = {}
+    for i, m in enumerate(evicted):
+        if i in defer_set or i in plan.ignore:
+            continue
+        drop = plan.ignore_blocks.get(i)
+        trimmed = strip_ignored_blocks(m, drop) if drop else m
+        if trimmed is not None:
+            effective[i] = trimmed
+
+    jobs: list[tuple[str, list[dict]]] = []
+    done = 0
+    for grp in plan.groups:
+        sub_docs = [effective[i] for i in grp if i in effective]
+        if not sub_docs:
+            continue
+        talk_part = [m for m in sub_docs if channel_of(m) == TALK]
+        th_part = [m for m in sub_docs if channel_of(m) != TALK]
+        if has_talk(talk_part) and _is_redundant_memory_thoughts(th_part):
+            # Рутинный remember/forget внутри группы разговора уже отражён в talk-сводке и в архиве.
+            session_repo.delete_by_ids([m["_id"] for m in th_part])
+            done += len(th_part)
+            print(f"[Compress] dropped redundant memory tool_calls ({len(th_part)} msgs)")
+            jobs.append((TALK, talk_part))
+        else:
+            jobs.extend(_split_chunk_channels(sub_docs))
+
+    summary_docs: list[dict] = []
+    for channel, chunk in jobs:
+        prior_chain = prior_chains[channel]
+        fn = summarizer if channel == TALK else thought_summarizer
+        if fn is None or (channel == TALK and not has_talk(chunk)):
+            why = "мысли без суммаризатора" if fn is None else "без реплик"
+            session_repo.delete_by_ids([m["_id"] for m in chunk])
+            done += len(chunk)
+            print(f"[Compress] {why}, кусок без сводки ({len(chunk)} msgs)")
+            continue
+
+        call_state["calls"] += 1
+        if event_emit is not None:
+            event_emit(PROGRESS_EVENT, {
+                "session": session_id, "stage": STAGE_CHUNK, "call": call_state["calls"],
+                "calls": max(call_state["calls"], len(jobs)), "done": done, "total": len(active_evicted),
+            })
+        llm_msgs = [_to_llm_msg(m) for m in chunk]
+        prior_text = MERGE_SEP.join(prior_chain[-MERGE_BACKGROUND:]) if prior_chain else ""
+        with token_usage.usage_scope(session_id, token_usage.ROLE_SUMMARIZE):
+            summary_text = await fn(llm_msgs, llm_config, prior_text)
+        done += len(chunk)
+
+        if is_trivial_summary(summary_text):
+            session_repo.delete_by_ids([m["_id"] for m in chunk])
+            print(f"[Compress] SKIP marker, dropped chunk ({len(chunk)} msgs)")
+            continue
+
+        first, rest = chunk[0], chunk[1:]
+        ts_start, ts_end = first.get("timestamp"), chunk[-1].get("timestamp")
+        time_from, time_to = _fmt_ts(ts_start), _fmt_ts(ts_end)
+        time_range = format_time_range(ts_start, ts_end) or f"{_fmt_ts(ts_start, '%H:%M')}{RANGE_SEP}{_fmt_ts(ts_end, '%H:%M')}"
+        ts_from, ts_to = _iso_ts(ts_start), _iso_ts(ts_end)
+
+        prior_chain.append(summary_text)
+        session_repo.upsert_summary(
+            first["_id"], summary_text, time_from, time_to, time_range,
+            compression_level=1,
+            ts_from=ts_from, ts_to=ts_to, source_msgs=len(chunk),
+            **({"channel": THOUGHTS_CHANNEL} if channel != TALK else {}),
+        )
+        session_repo.delete_by_ids([m["_id"] for m in rest])
+        summary_docs.append({
+            "agg_id": first.get("msg_id", ""),
+            "del_ids": [m.get("msg_id", "") for m in rest],
+            "time_from": time_from, "time_to": time_to, "time_range": time_range,
+            "content": summary_text, "level": 1,
+            **({SUMMARY_CHANNEL: THOUGHTS_CHANNEL} if channel != TALK else {}),
+        })
+    return len(active_evicted), summary_docs
+
+
+async def _merge_bucket_groups(
+    session_id: str,
+    llm_config: dict,
+    items: list[dict],
+    src_level: int,
+    dst_level: int,
+    *,
+    session_repo: SessionRepoProtocol,
+    merger: LLMMerger,
+    is_trivial_summary: Callable[[str], bool],
+    planner: BufferPlanner | None,
+    event_emit: EventEmitter | None,
+    call_state: dict[str, int],
+    force_single_group: bool = False,
+) -> tuple[int, list[dict]]:
+    """Сливает переполненную старую часть бакета Bl в сводки уровня dst_level, скрывая поглощённые в БД."""
+    if len(items) < GROUP_MIN:
+        return 0, []
+
+    if force_single_group and len(items) > GROUP_MAX:
+        plan = SlicePlan(ignore=[], groups=[list(range(len(items)))])
+    else:
+        plan = await _plan_slice(items, src_level, dst_level, llm_config, planner, session_id=session_id)
+
+    if plan.ignore:
+        session_repo.hide_ids([items[i]["_id"] for i in plan.ignore], IGNORED_OFFTOPIC)
+
+    changed_docs: list[dict] = []
+    merged_count = len(plan.ignore)
+    kept_history: list[dict] = []
+
+    for grp in plan.groups:
+        sub = [items[i] for i in grp]
+        texts: list[str] = []
+        for idx in grp:
+            drop = plan.ignore_blocks.get(idx)
+            if drop:
+                trimmed = strip_ignored_blocks(items[idx], drop)
+                texts.append(trimmed["content"] if trimmed is not None else items[idx].get("content", ""))
+            else:
+                texts.append(items[idx].get("content", ""))
+
+        if len(sub) == 1 and grp[0] not in plan.ignore_blocks:
+            kept_history.append(sub[0])
+            continue
+        if len(sub) == 1:
+            replaced = _replace_group(session_id, session_repo, sub, texts[0], dst_level)
+            kept_history.append(replaced)
+            changed_docs.append({
+                "agg_id": sub[0].get("msg_id", ""), "del_ids": [],
+                "time_from": replaced.get("time_from", ""), "time_to": replaced.get("time_to", ""),
+                "time_range": replaced.get("time_range", ""), "content": texts[0], "level": dst_level,
+                **({SUMMARY_CHANNEL: replaced[SUMMARY_CHANNEL]} if replaced.get(SUMMARY_CHANNEL) else {}),
+            })
+            merged_count += 1
+            continue
+
+        call_state["calls"] += 1
+        if event_emit is not None:
+            event_emit(PROGRESS_EVENT, {
+                "session": session_id, "stage": STAGE_MERGE, "call": call_state["calls"],
+                "calls": max(call_state["calls"], len(plan.groups)), "done": len(changed_docs), "total": len(plan.groups),
+            })
+        bg = MERGE_SEP.join(d.get("content", "") for d in kept_history[-MERGE_BACKGROUND:])
+        with token_usage.usage_scope(session_id, token_usage.ROLE_SUMMARIZE):
+            merged_text = await merger(texts, llm_config, bg)
+        if is_trivial_summary(merged_text):
+            keeper = kept_history[-1] if kept_history else sub[0]
+            span = joined_range(keeper, sub[-1])
+            ts_to = sub[-1].get("ts_to") or _iso_ts(sub[-1].get("timestamp"))
+            src_total = sum(max(1, int(d.get("source_msgs") or 1)) for d in sub if d is not keeper) + max(1, int(keeper.get("source_msgs") or 1))
+            session_repo.extend_summary(keeper["_id"], sub[-1].get("time_to", ""), span, ts_to=ts_to, source_msgs=src_total)
+            hidden = [d["_id"] for d in sub if d is not keeper]
+            session_repo.hide_ids(hidden, REPEATS.format(msg_id=keeper.get("msg_id", "")))
+            if not kept_history:
+                kept_history.append({**keeper, "time_to": sub[-1].get("time_to", ""), "time_range": span, "ts_to": ts_to, "source_msgs": src_total})
+            merged_count += len(hidden)
+            continue
+
+        merged = _replace_group(session_id, session_repo, sub, merged_text, dst_level)
+        kept_history.append(merged)
+        changed_docs.append({
+            "agg_id": sub[0].get("msg_id", ""),
+            "del_ids": [d.get("msg_id", "") for d in sub[1:]],
+            "time_from": merged.get("time_from", ""), "time_to": merged.get("time_to", ""),
+            "time_range": merged.get("time_range", ""), "content": merged_text, "level": dst_level,
+            **({SUMMARY_CHANNEL: merged[SUMMARY_CHANNEL]} if merged.get(SUMMARY_CHANNEL) else {}),
+        })
+        merged_count += len(sub)
+    return merged_count, changed_docs
+
+
+async def _local_compact_bucket(
+    session_id: str,
+    llm_config: dict,
+    items: list[dict],
+    spec: BucketSpec,
+    *,
+    session_repo: SessionRepoProtocol,
+    archive_repo: ArchiveRepoProtocol | None,
+    merger: LLMMerger,
+    is_trivial_summary: Callable[[str], bool],
+    local_planner: LocalCompactor,
+    event_emit: EventEmitter | None,
+    call_state: dict[str, int],
+) -> tuple[int, list[dict]]:
+    """Шаг A: локальное сжатие снизу вверх внутри переполненного бакета Bl без трогания старого верха."""
+    slot_cap = local_slot_cap(spec)
+    try:
+        with token_usage.usage_scope(session_id, token_usage.ROLE_SUMMARIZE):
+            raw_plan = await local_planner(items, spec, slot_cap, llm_config)
+    except Exception as e:
+        print(f"[Compress/local] B{spec.level} fallback: {type(e).__name__}: {e}")
+        return 0, []
+    plan = validate_local_compact_plan(raw_plan, items, spec, slot_cap)
+    if plan is None:
+        if raw_plan is not None:
+            print(f"[Compress/local] B{spec.level} rejected raw_plan={raw_plan!r}, fallback")
+        return 0, []
+
+    changed_docs: list[dict] = []
+    changed_cnt = 0
+    if plan.ignore:
+        session_repo.hide_ids([items[i]["_id"] for i in plan.ignore], IGNORED_OFFTOPIC)
+        changed_cnt += len(plan.ignore)
+
+    for idx, drop_idx in sorted(plan.ignore_blocks.items()):
+        orig = items[idx]
+        replaced = cut_message_blocks(
+            session_id, orig, drop_idx, session_repo=session_repo, archive_repo=archive_repo,
+        )
+        changed_cnt += 1
+        if replaced is not None:
+            changed_docs.append({
+                "agg_id": orig.get("msg_id", ""), "del_ids": [],
+                "time_from": replaced.get("time_from", ""), "time_to": replaced.get("time_to", ""),
+                "time_range": replaced.get("time_range", ""), "content": replaced.get("content", ""), "level": spec.level,
+                **({SUMMARY_CHANNEL: replaced[SUMMARY_CHANNEL]} if replaced.get(SUMMARY_CHANNEL) else {}),
+            })
+
+    for grp in plan.groups:
+        sub = [items[i] for i in grp]
+        call_state["calls"] += 1
+        if event_emit is not None:
+            event_emit(PROGRESS_EVENT, {
+                "session": session_id, "stage": STAGE_MERGE, "call": call_state["calls"],
+                "calls": max(call_state["calls"], len(plan.groups)), "done": len(changed_docs), "total": len(plan.groups),
+            })
+        bg = MERGE_SEP.join(items[k].get("content", "") for k in range(max(0, grp[0] - MERGE_BACKGROUND), grp[0]))
+        with token_usage.usage_scope(session_id, token_usage.ROLE_SUMMARIZE):
+            merged_text = await merger([d.get("content", "") for d in sub], llm_config, bg)
+        if is_trivial_summary(merged_text):
+            keeper = sub[0]
+            span = joined_range(keeper, sub[-1])
+            ts_to = sub[-1].get("ts_to") or _iso_ts(sub[-1].get("timestamp"))
+            src_total = sum(max(1, int(d.get("source_msgs") or 1)) for d in sub)
+            session_repo.extend_summary(keeper["_id"], sub[-1].get("time_to", ""), span, ts_to=ts_to, source_msgs=src_total)
+            hidden = [d["_id"] for d in sub[1:]]
+            session_repo.hide_ids(hidden, REPEATS.format(msg_id=keeper.get("msg_id", "")))
+            changed_cnt += len(hidden)
+            continue
+        merged = _replace_group(session_id, session_repo, sub, merged_text, spec.level)
+        changed_docs.append({
+            "agg_id": sub[0].get("msg_id", ""),
+            "del_ids": [d.get("msg_id", "") for d in sub[1:]],
+            "time_from": merged.get("time_from", ""), "time_to": merged.get("time_to", ""),
+            "time_range": merged.get("time_range", ""), "content": merged_text, "level": spec.level,
+            **({SUMMARY_CHANNEL: merged[SUMMARY_CHANNEL]} if merged.get(SUMMARY_CHANNEL) else {}),
+        })
+        changed_cnt += len(sub)
+    return changed_cnt, changed_docs
+
+
+async def _evict_upper_bucket(
+    session_id: str,
+    llm_config: dict,
+    items: list[dict],
+    spec: BucketSpec,
+    max_level: int,
+    *,
+    session_repo: SessionRepoProtocol,
+    archive_repo: ArchiveRepoProtocol | None = None,
+    merger: LLMMerger,
+    is_trivial_summary: Callable[[str], bool],
+    planner: BufferPlanner | None,
+    local_planner: LocalCompactor | None = None,
+    event_emit: EventEmitter | None,
+    call_state: dict[str, int],
+) -> tuple[int, list[dict]]:
+    """Шаг A: локальное сжатие снизу вверх в Bl; Шаг B: если всё ещё переполнен — сброс старых 60% в B{l+1}."""
+    dst_level = min(max_level, spec.level + 1)
+    local_cnt, local_docs = 0, []
+    if local_planner is not None and len(items) >= GROUP_MIN:
+        local_cnt, local_docs = await _local_compact_bucket(
+            session_id, llm_config, items, spec,
+            session_repo=session_repo, archive_repo=archive_repo, merger=merger,
+            is_trivial_summary=is_trivial_summary, local_planner=local_planner,
+            event_emit=event_emit, call_state=call_state,
+        )
+        if local_cnt > 0:
+            refreshed = [
+                m for m in session_repo.get_all_for_compression(session_id)
+                if m.get("role") == "summary" and bucket_level_of(m, max_level) == spec.level
+            ]
+            if len(refreshed) <= spec.max_msgs and sum(message_tokens(m) for m in refreshed) <= spec.max_tokens:
+                return local_cnt, local_docs
+            items = refreshed
+
+    evicted, _ = split_evict_slice(items, spec.evict_pct, keep_min=1)
+    if len(evicted) < GROUP_MIN:
+        return local_cnt, local_docs
+
+    if spec.level == max_level:
+        need_single = (len(items) - len(evicted) + 1) <= spec.max_msgs and len(evicted) > GROUP_MAX
+        ev_cnt, ev_docs = await _merge_bucket_groups(
+            session_id, llm_config, evicted, spec.level, max_level,
+            session_repo=session_repo, merger=merger, is_trivial_summary=is_trivial_summary,
+            planner=None if need_single else planner, event_emit=event_emit, call_state=call_state,
+            force_single_group=need_single,
+        )
+        return local_cnt + ev_cnt, local_docs + ev_docs
+
+    talk_part = [d for d in evicted if d.get(SUMMARY_CHANNEL) != THOUGHTS_CHANNEL]
+    th_part = [d for d in evicted if d.get(SUMMARY_CHANNEL) == THOUGHTS_CHANNEL]
+    total_changed, docs = 0, []
+    for part in (talk_part, th_part):
+        if len(part) >= GROUP_MIN:
+            cnt, ch_docs = await _merge_bucket_groups(
+                session_id, llm_config, part, spec.level, dst_level,
+                session_repo=session_repo, merger=merger, is_trivial_summary=is_trivial_summary,
+                planner=planner, event_emit=event_emit, call_state=call_state,
+            )
+            total_changed += cnt
+            docs.extend(ch_docs)
+    if total_changed == 0:
+        total_changed, docs = await _merge_bucket_groups(
+            session_id, llm_config, evicted, spec.level, dst_level,
+            session_repo=session_repo, merger=merger, is_trivial_summary=is_trivial_summary,
+            planner=planner, event_emit=event_emit, call_state=call_state,
+        )
+    return local_cnt + total_changed, local_docs + docs
+
+
+async def _promote_upper_bucket(
+    session_id: str,
+    llm_config: dict,
+    items: list[dict],
+    spec: BucketSpec,
+    dst_level: int,
+    *,
+    session_repo: SessionRepoProtocol,
+    merger: LLMMerger,
+    is_trivial_summary: Callable[[str], bool],
+    planner: BufferPlanner | None,
+    event_emit: EventEmitter | None,
+    call_state: dict[str, int],
+) -> tuple[int, list[dict]]:
+    """Форсированный сдвиг старой порции n (60%, минимум 2; при 2 — обе) бакета Bl на уровень dst_level."""
+    evicted = _pick_force_evict(items, spec.evict_pct)
+    if len(evicted) < GROUP_MIN:
+        return 0, []
+    talk_part = [d for d in evicted if d.get(SUMMARY_CHANNEL) != THOUGHTS_CHANNEL]
+    th_part = [d for d in evicted if d.get(SUMMARY_CHANNEL) == THOUGHTS_CHANNEL]
+    total_changed, docs = 0, []
+    for part in (talk_part, th_part):
+        if len(part) >= GROUP_MIN:
+            cnt, ch_docs = await _merge_bucket_groups(
+                session_id, llm_config, part, spec.level, dst_level,
+                session_repo=session_repo, merger=merger, is_trivial_summary=is_trivial_summary,
+                planner=planner, event_emit=event_emit, call_state=call_state,
+            )
+            total_changed += cnt
+            docs.extend(ch_docs)
+    if total_changed == 0:
+        total_changed, docs = await _merge_bucket_groups(
+            session_id, llm_config, evicted, spec.level, dst_level,
+            session_repo=session_repo, merger=merger, is_trivial_summary=is_trivial_summary,
+            planner=planner, event_emit=event_emit, call_state=call_state,
+        )
+    return total_changed, docs
+
 
 async def compress_session_history(
     session_id: str,
@@ -609,190 +1882,168 @@ async def compress_session_history(
     on_forget: Callable[[str, list[dict]], Awaitable[list]] | None = None,
     merger: LLMMerger | None = None,
     thought_summarizer: LLMSummarizer | None = None,
+    planner: BufferPlanner | None = None,
+    local_planner: LocalCompactor | None = None,
+    buckets: tuple[BucketSpec, ...] | None = None,
 ) -> str:
-    """Проход сжатия: сообщения за окном - в сводки, затем каскад сводок до потолка (если передан merger).
-
-    Каскад идёт и тогда, когда сообщений сжимать нечего: накопленные сводки сворачиваются первым же проходом."""
-    result = await _compress_messages(
-        session_id, llm_config, session_repo=session_repo, archive_repo=archive_repo, meta_repo=meta_repo,
-        summarizer=summarizer, is_trivial_summary=is_trivial_summary, event_emit=event_emit, force=force,
-        on_forget=on_forget, thought_summarizer=thought_summarizer,
-    )
-    if merger is None:
-        return result
-    # Каскад по каналам (SAM-227): сводки разговора сливаются только от переполнения своими сводками
-    calls = 0
-    for channel, ceiling in ((TALK, SUMMARY_CEILING), (THOUGHTS_CHANNEL, THOUGHT_CEILING)):
-        calls += await fold_summaries(session_id, llm_config, session_repo=session_repo, merger=merger,
-                                      is_trivial_summary=is_trivial_summary, event_emit=event_emit,
-                                      ceiling=ceiling, channel=channel)
-    if calls:
-        meta_repo.delete(session_id)
-        result += f" Каскад: {calls} слияний сводок."
-    return result
-
-
-async def _compress_messages(
-    session_id: str,
-    llm_config: dict,
-    *,
-    session_repo: SessionRepoProtocol,
-    archive_repo: ArchiveRepoProtocol,
-    meta_repo: MetaRepoProtocol,
-    summarizer: LLMSummarizer,
-    is_trivial_summary: Callable[[str], bool],
-    event_emit: EventEmitter | None = None,
-    force: bool = False,
-    on_forget: Callable[[str, list[dict]], Awaitable[list]] | None = None,
-    thought_summarizer: LLMSummarizer | None = None,
-) -> str:
-    """
-    Сжатие сообщений сессии. Скользящее окно с архивом, куски по токенам, разговор и мысли - раздельно (SAM-227).
-
-    Args:
-        session_id: чью сессию сжимать
-        llm_config: для вызова summarizer
-        session_repo / archive_repo / meta_repo: MongoDB-доступ
-        summarizer: async (messages, llm_config, prior_context) → summary
-        is_trivial_summary: фильтр SKIP-маркера от LLM
-        event_emit: callback (event_type, data) — обычно event_bus.emit
-        force: True = сжать всё, False = только за keep-окном
-    """
-    calls = 0
-
-    async def _summarize(*args, done: int, total: int, planned: int, stage: str, fn: LLMSummarizer | None = None):
-        # Ход сжатия - событием на вызов, монитор обновляет одну строку на месте (SAM-97)
-        nonlocal calls
-        calls += 1
-        if event_emit is not None:
-            event_emit(PROGRESS_EVENT, {"session": session_id, "stage": stage, "call": calls,
-                                        "calls": planned, "done": done, "total": total})
-        # Токены сжатия записываются на сессию с ролью summarize (SAM-48)
-        with token_usage.usage_scope(session_id, token_usage.ROLE_SUMMARIZE):
-            return await (fn or summarizer)(*args)
+    """Каскадное сжатие по матрице бакетов B0 -> B1 -> B2 -> B3: при переполнении сначала локальное сжатие в Bl,
+    затем сброс старых 60% выше; при force=True — форсированная лавина сдвига вверх (B2->B3, B1->B2, B0->B1)."""
+    specs = buckets or build_bucket_matrix()
+    total_limit = sum(s.max_msgs for s in specs)
+    max_level = specs[-1].level
 
     all_msgs = session_repo.get_all_for_compression(session_id)
     regular_msgs = [m for m in all_msgs if m.get("role") != "summary"]
-    total = len(regular_msgs)
-    # Без force сжимается только то, что за окном, а в окне всегда KEEP_MIN последних
-    least = COMPRESS_CHUNK if force else KEEP_MIN + 1
+    parts_init = partition_buckets(all_msgs, specs)
+    can_force_upper = (
+        force and merger is not None and any(len(parts_init[s.level]) >= GROUP_MIN for s in specs[1:])
+    )
+    least = GROUP_MIN if force else KEEP_MIN + 1
+    if (
+        len(regular_msgs) < least
+        and len(all_msgs) <= total_limit
+        and not any(bucket_overflow(all_msgs, specs).values())
+        and not can_force_upper
+    ):
+        return f"Нечего сжимать: {len(regular_msgs)} сообщений (нужно ≥ {least})"
 
-    if total < least:
-        return f"Нечего сжимать: {total} сообщений (нужно ≥ {least})"
-
-    # Dedup ПЕРЕД суммаризацией
     removed = dedupe_recent_messages(session_id, regular_msgs, session_repo, archive_repo)
     if removed:
         all_msgs = session_repo.get_all_for_compression(session_id)
         regular_msgs = [m for m in all_msgs if m.get("role") != "summary"]
-        total = len(regular_msgs)
-        if total < least:
-            return f"После дедупа осталось {total} сообщ., нечего сжимать"
+        parts_init = partition_buckets(all_msgs, specs)
+        can_force_upper = (
+            force and merger is not None and any(len(parts_init[s.level]) >= GROUP_MIN for s in specs[1:])
+        )
+        if len(regular_msgs) < least and not any(bucket_overflow(all_msgs, specs).values()) and not can_force_upper:
+            return f"После дедупа осталось {len(regular_msgs)} сообщ., нечего сжимать"
 
-    # Идемпотентность: не сжимать одно и то же дважды. Хэш пишется только после
-    # успешного сжатия: упавшая суммаризация не должна выдавать историю за сжатую (SAM-76)
-    if _compress_hashes.get(session_id) == _ids_hash(regular_msgs):
+    if not force and _compress_hashes.get(session_id) == _ids_hash(all_msgs):
         return "Контекст уже сжат (нет новых сообщений)"
 
-    # Что компрессить: снимок всего, что старше окна, одним проходом (SAM-97). Записи, пришедшие во время
-    # прохода, ждут следующего. Остаток от деления на 4 больше не уходит отдельной сводкой level 2: кусок по
-    # токенам берёт его с собой, level 2 даёт только рекурсивное слияние
-    window: list[dict] = []
+    if not force and not any(bucket_overflow(all_msgs, specs).values()):
+        return f"Окно стабильно: {len(all_msgs)} сообщений в пределах матрицы (L={total_limit})"
+
+    prior_chains: dict[str, list[str]] = {
+        TALK: [str(d.get("content") or "") for d in session_repo.active_summaries(session_id, TALK) if str(d.get("content") or "").strip()],
+        THOUGHTS_CHANNEL: [str(d.get("content") or "") for d in session_repo.active_summaries(session_id, THOUGHTS_CHANNEL) if str(d.get("content") or "").strip()],
+    }
+
+    compressed_msgs = 0
+    merged_summaries = 0
+    all_summary_payload: list[dict] = []
+    call_state = {"calls": 0}
+    max_rounds = len(specs) + 2
+
     if force:
-        to_compress = regular_msgs
-    else:
-        # Окно сырых в токенах (SAM-62): длинные сообщения покидают его раньше
-        older, window = split_raw_window(regular_msgs)
-        if not needs_compression(regular_msgs):
-            return f"Окно стабильно: {total} сообщений, за окном {len(older)}"
-        to_compress = older
+        # Явная команда запускает лавину сверху вниз (B2->B3, B1->B2, B0->B1), не перемалывая свежий B0 сразу в B3.
+        if merger is not None:
+            for spec in reversed(specs[1:-1]):
+                all_msgs = session_repo.get_all_for_compression(session_id)
+                parts = partition_buckets(all_msgs, specs)
+                if len(parts[spec.level]) < GROUP_MIN:
+                    continue
+                cnt, docs = await _promote_upper_bucket(
+                    session_id, llm_config, parts[spec.level], spec, spec.level + 1,
+                    session_repo=session_repo, merger=merger,
+                    is_trivial_summary=is_trivial_summary, planner=planner,
+                    event_emit=event_emit, call_state=call_state,
+                )
+                if cnt > 0:
+                    merged_summaries += cnt
+                    all_summary_payload.extend(docs)
 
-    # Факты куска - в долгую память до того, как он уйдёт из истории (SAM-63)
-    with token_usage.usage_scope(session_id, token_usage.ROLE_SUMMARIZE):
-        await _write_facts(session_id, to_compress, on_forget, event_emit)
+        all_msgs = session_repo.get_all_for_compression(session_id)
+        parts = partition_buckets(all_msgs, specs)
+        if len(parts[0]) >= GROUP_MIN:
+            cnt, docs = await _evict_b0_to_b1(
+                session_id, llm_config, parts[0], specs[0],
+                total_msgs=len(all_msgs), total_limit=total_limit, force=True,
+                session_repo=session_repo, archive_repo=archive_repo,
+                summarizer=summarizer, thought_summarizer=thought_summarizer,
+                is_trivial_summary=is_trivial_summary, planner=planner,
+                event_emit=event_emit, on_forget=on_forget,
+                prior_chains=prior_chains, call_state=call_state,
+            )
+            if cnt > 0:
+                compressed_msgs += cnt
+                all_summary_payload.extend(docs)
 
-    # Архивируем оригиналы ПЕРЕД компрессией
-    archive_repo.archive_messages(session_id, to_compress, reason="compressed")
+        if compressed_msgs == 0 and merged_summaries == 0 and merger is not None:
+            all_msgs = session_repo.get_all_for_compression(session_id)
+            parts = partition_buckets(all_msgs, specs)
+            evicted = _pick_force_evict(parts[max_level], specs[-1].evict_pct)
+            if len(evicted) >= GROUP_MIN:
+                cnt, docs = await _merge_bucket_groups(
+                    session_id, llm_config, evicted, max_level, max_level,
+                    session_repo=session_repo, merger=merger,
+                    is_trivial_summary=is_trivial_summary, planner=planner,
+                    event_emit=event_emit, call_state=call_state,
+                )
+                if cnt > 0:
+                    merged_summaries += cnt
+                    all_summary_payload.extend(docs)
 
-    # Куски по токенам (SAM-97): хвост в сотни сообщений - единицы вызовов, prior_chain тянется через них
-    # Куски по каналам (SAM-227): разговор и мысли - свои цепочки сводок, мысли без своего суммаризатора не сводятся
-    talk_part = [m for m in to_compress if channel_of(m) == TALK]
-    thought_part = [m for m in to_compress if channel_of(m) != TALK]
-    chunks = [(TALK, c) for c in chunk_by_tokens(talk_part)] + \
-             [(THOUGHTS_CHANNEL, c) for c in (chunk_by_tokens(thought_part) if thought_part else [])]
+    for _round_idx in range(max_rounds):
+        all_msgs = session_repo.get_all_for_compression(session_id)
+        if not any(bucket_overflow(all_msgs, specs).values()):
+            break
+        progressed = False
+        for spec in specs:
+            all_msgs = session_repo.get_all_for_compression(session_id)
+            parts = partition_buckets(all_msgs, specs)
+            overflow = bucket_overflow(all_msgs, specs)
 
-    # Чанки → level-1 summary, prior_chain накапливается своя у каждого канала
-    summary_docs = []
-    prior_chains: dict[str, list[str]] = {TALK: [], THOUGHTS_CHANNEL: []}
-    done = 0
-    for channel, chunk in chunks:
-        prior_chain = prior_chains[channel]
-        fn = summarizer if channel == TALK else thought_summarizer
-        if fn is None or (channel == TALK and not has_talk(chunk)):
-            why = "мысли без суммаризатора" if fn is None else "без реплик"
-            # только вызовы и их итоги: сводка вышла бы «разговора не было, вызывала sync_skills» (SAM-219), а
-            # оригиналы уже в архиве
-            session_repo.delete_by_ids([m["_id"] for m in chunk])
-            done += len(chunk)
-            print(f"[Compress] {why}, кусок без сводки ({len(chunk)} msgs)")
-            continue
-        llm_msgs = [_to_llm_msg(m) for m in chunk]
-        prior_text = "\n---\n".join(prior_chain[-3:]) if prior_chain else ""
-        summary_text = await _summarize(llm_msgs, llm_config, prior_text, done=done, total=len(to_compress),
-                                        planned=len(chunks), stage=STAGE_CHUNK, fn=fn)
-        done += len(chunk)
+            if spec.level == 0:
+                if not overflow[0]:
+                    continue
+                cnt, docs = await _evict_b0_to_b1(
+                    session_id, llm_config, parts[0], spec,
+                    total_msgs=len(all_msgs), total_limit=total_limit, force=False,
+                    session_repo=session_repo, archive_repo=archive_repo,
+                    summarizer=summarizer, thought_summarizer=thought_summarizer,
+                    is_trivial_summary=is_trivial_summary, planner=planner,
+                    event_emit=event_emit, on_forget=on_forget,
+                    prior_chains=prior_chains, call_state=call_state,
+                )
+                if cnt > 0:
+                    compressed_msgs += cnt
+                    all_summary_payload.extend(docs)
+                    progressed = True
+            else:
+                if not overflow[spec.level] or merger is None:
+                    continue
+                cnt, docs = await _evict_upper_bucket(
+                    session_id, llm_config, parts[spec.level], spec, max_level,
+                    session_repo=session_repo, archive_repo=archive_repo,
+                    merger=merger, is_trivial_summary=is_trivial_summary,
+                    planner=planner, local_planner=local_planner,
+                    event_emit=event_emit, call_state=call_state,
+                )
+                if cnt > 0:
+                    merged_summaries += cnt
+                    all_summary_payload.extend(docs)
+                    progressed = True
 
-        first = chunk[0]
-        rest = chunk[1:]
-        ts_end = chunk[-1]["timestamp"]
-        time_from = _fmt_ts(first["timestamp"])
-        time_to = _fmt_ts(ts_end)
-        time_range = f"{_fmt_ts(first['timestamp'], '%H:%M')} – {_fmt_ts(ts_end, '%H:%M')}"
+        all_msgs = session_repo.get_all_for_compression(session_id)
+        if not progressed or not any(bucket_overflow(all_msgs, specs).values()):
+            break
 
-        if is_trivial_summary(summary_text):
-            session_repo.delete_by_ids([m["_id"] for m in chunk])
-            print(f"[Compress] SKIP marker, dropped chunk ({len(chunk)} msgs)")
-            continue
-
-        prior_chain.append(summary_text)
-        session_repo.upsert_summary(
-            first["_id"], summary_text, time_from, time_to, time_range,
-            compression_level=1, **({"channel": THOUGHTS_CHANNEL} if channel != TALK else {}),
-        )
-        session_repo.delete_by_ids([m["_id"] for m in rest])
-        summary_docs.append({
-            "agg_id": first.get("msg_id", ""),
-            "del_ids": [m.get("msg_id", "") for m in rest],
-            "time_from": time_from, "time_to": time_to,
-            "time_range": time_range, "content": summary_text,
-            **({SUMMARY_CHANNEL: THOUGHTS_CHANNEL} if channel != TALK else {}),
-        })
-
-
-    # Сбросить кеш _sessions_meta — он теперь устарел
     meta_repo.delete(session_id)
+    remaining = session_repo.get_all_for_compression(session_id)
+    _compress_hashes[session_id] = _ids_hash(remaining)
 
-    # Event для UI/monitor
-    new_total = len(summary_docs) if force else len(window) + len(summary_docs)
-    all_summary_payload = summary_docs
-    if event_emit is not None:
+    if event_emit is not None and (compressed_msgs > 0 or merged_summaries > 0 or all_summary_payload):
         event_emit("context_compressed", {
             "session": session_id,
-            "total_msgs": new_total,
-            "summaries": [
-                {
-                    "agg_id": d["agg_id"], "del_ids": d["del_ids"],
-                    "time_from": d["time_from"], "time_to": d["time_to"],
-                    "time_range": d["time_range"], "content": d["content"],
-                    "level": d.get("level", 1),
-                    **({SUMMARY_CHANNEL: d[SUMMARY_CHANNEL]} if d.get(SUMMARY_CHANNEL) else {}),
-                }
-                for d in all_summary_payload
-            ],
+            "total_msgs": len(remaining),
+            "summaries": all_summary_payload,
         })
-    remaining = session_repo.get_all_for_compression(session_id)
-    _compress_hashes[session_id] = _ids_hash([m for m in remaining if m.get("role") != "summary"])
-    return (
-        f"Сжато: {len(to_compress)} сообщений → {len(summary_docs)} резюме. "
-        f"В MongoDB: {new_total} записей."
-    )
+
+    if compressed_msgs == 0 and merged_summaries == 0:
+        return f"Окно стабильно: {len(remaining)} сообщений (L={total_limit})"
+    parts_msg = [f"Сжато: {compressed_msgs} сообщений → {sum(1 for d in all_summary_payload if d.get('level', 1) == 1)} резюме."]
+    if merged_summaries:
+        parts_msg.append(f"Каскад бакетов: объединено {merged_summaries} сводок.")
+    parts_msg.append(f"В БД: {len(remaining)} записей.")
+    return " ".join(parts_msg)

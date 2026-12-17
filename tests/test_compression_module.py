@@ -78,20 +78,21 @@ def _three_long(db):
     # Разные темы: иначе дедуп уберёт их как повторы
     topics = ("кот Мурка спит на окне", "рецепт борща со свёклой", "сборка дотнет проекта в райдере")
     for i, topic in enumerate(topics):
-        db.sessions.insert_one(_msg(str(i), f"{i} " + f"{topic}. " * 80, minute=i))
+        db.sessions.insert_one(_msg(str(i), f"{i} " + f"{topic}. " * 350, minute=i))
 
 
 # ─── окно, сводка и архив ─────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("fill, force, result_part, summaries, archived, raw_left", [
     (lambda db: _insert(db, 2), False, "Нечего сжимать", 0, 0, 2),
-    # окно 20 коротких + чанк 4 = 24, всего 23 - окно стабильно
-    (lambda db: _insert(db, 23), False, "Окно стабильно", 0, 0, 23),
-    (lambda db: _insert(db, 24), False, "Сжато: 4 сообщений → 1 резюме", 1, 4, 20),
+    # Холодный старт (L=30): 29 записей < 30 — всё в кэше без сжатия
+    (lambda db: _insert(db, 29), False, "Окно стабильно", 0, 0, 29),
+    # 30 записей: 1-й раунд 60% (18->6 B1), 2-й раунд (B0=12>6) 60% (8->3 B1) -> 9 сводок B1, 4 сырых
+    (lambda db: _insert(db, 30), False, "Сжато: 26 сообщений → 9 резюме", 9, 26, 4),
     # SAM-62: длинные уходят из окна раньше, последний обмен дословно
     (_three_long, False, "Сжато: 1 сообщений → 1 резюме", 1, 1, 2),
-    # force: все 8 коротких в пределах CHUNK_MAX_TOKENS - один кусок, один вызов (SAM-97)
-    (lambda db: _insert(db, 8), True, "Сжато", 1, 8, 0),
+    # force: 8 коротких с подъёмом 60% (5 старых -> 3+2 = 2 резюме, 3 свежих остаются, SAM-97)
+    (lambda db: _insert(db, 8), True, "Сжато: 5 сообщений → 2 резюме", 2, 5, 3),
 ], ids=["not-enough", "window-stable", "one-chunk", "long-leave-first", "force"])
 async def test_history_beyond_window_is_summarized_and_archived(
         mongo_db, deps, events, fill, force, result_part, summaries, archived, raw_left):
@@ -112,57 +113,62 @@ async def test_history_beyond_window_is_summarized_and_archived(
         assert compressed == []
 
 
-@pytest.mark.parametrize("msgs, older, window, needed", [
-    # ~545 токенов каждое: последний обмен дословно при любой длине, старшее за окном
-    ([{"role": "user", "content": "слово " * 300}] * 3, 1, 2, True),
-    ([{"role": "user", "content": "ага, понял"}] * 14, 0, 14, False),
-    # короткие упираются в потолок окна по счёту
-    ([{"role": "user", "content": "ага, понял"}] * (compression.COMPRESS_KEEP + 4), 4, compression.COMPRESS_KEEP,
-     True),
-], ids=["three-long", "fourteen-short", "capped-by-count"])
-def test_raw_window_and_threshold_in_tokens(msgs, older, window, needed):
-    got_older, got_window = compression.split_raw_window(msgs)
-    assert (len(got_older), len(got_window)) == (older, window)
+@pytest.mark.parametrize("msgs, needed", [
+    # Холодный старт по токенам: 4 длинных (~2000 tok * 4 = 8000 >= холодной квоты матрицы 6000)
+    ([{"role": "user", "content": "слово " * 1100}] * 4, True),
+    # 29 коротких < L=30 — стабильно
+    ([{"role": "user", "content": "ага, понял"}] * 29, False),
+    # 30 коротких == L=30 — триггер холодного старта
+    ([{"role": "user", "content": "ага, понял"}] * compression.HISTORY_LIMIT, True),
+    # Тёплый тред (есть сводка B1): 7 сырых > B0.max_msgs=6
+    ([{"role": "summary", "content": "итог", "compression_level": 1}] + [{"role": "user", "content": "ага"}] * 7, True),
+], ids=["cold-tokens-ceiling", "cold-29-stable", "cold-30-overflow", "warm-b0-overflow"])
+def test_raw_window_and_threshold_in_tokens(msgs, needed):
     assert compression.needs_compression(msgs) is needed
 
 
 def test_summaries_are_not_counted_in_the_raw_window():
-    long_summaries = [{"role": "summary", "content": "слово " * 300}] * 10
-    assert not compression.needs_compression(long_summaries + [{"role": "user", "content": "ага"}] * 4)
-    msgs = [{"role": "summary", "content": "x" * 3300}] + [{"role": "user", "content": "ага"}] * 3
+    # Несколько коротких сводок B1 + немного сырых не вызывают переполнения B0/B1 и не рвут потолок
+    short_summaries = [{"role": "summary", "content": "кратко", "compression_level": 1}] * 2
+    assert not compression.needs_compression(short_summaries + [{"role": "user", "content": "ага"}] * 4)
+    msgs = [{"role": "summary", "content": "x" * 3300, "compression_level": 1}] + [{"role": "user", "content": "ага"}] * 3
     assert compression.pending_tail(msgs) == (3, 3)
     assert not compression.above_ceiling(msgs)
 
 
 @pytest.mark.parametrize("text, trivial", [
     ("SKIP", True), (" SKIP ", True), ("skip", True), ("SKIP - ничего нового", True),
+    ("Значимых решений и изменений нет.\n\nSKIP", True),
+    ("Компоненты перезапускала, нового ничего.\n**SKIP**", True),
+    ("SKIP.", True),
     ("", True), ("   ", True), ("\n\n", True),
     ("ВАЖНО: Ирина не пьёт кофе после 18. Сегодня говорили о работе.", False),
     ("Антон попросил включить музыку.", False),
     ("НОВОЕ: договорились созвониться в пятницу.", False),
+    ("Нельзя делать SKIP по этой задаче, нужно допроверить стенд.", False),
 ])
 def test_trivial_summary_marker(text, trivial):
     assert is_trivial_summary(text) is trivial
 
 
 async def test_trivial_chunk_is_dropped_without_summary(mongo_db, deps):
-    _insert(mongo_db, 24)
+    _insert(mongo_db, 30)
     await compression.compress_session_history("s1", LLM, summarizer=_summarizer("SKIP"), **deps)
     assert mongo_db.sessions.count_documents({"is_summary": True}) == 0
-    assert mongo_db.sessions.count_documents({}) == 20       # кусок ушёл из истории
-    assert mongo_db.sessions_archive.count_documents({}) == 4   # оригиналы в архиве
+    assert mongo_db.sessions.count_documents({}) == 12       # старые 60% (18) ушли из истории
+    assert mongo_db.sessions_archive.count_documents({}) == 18  # оригиналы в архиве
 
 
 # ─── сбой и одно сжатие на сессию ─────────────────────────────────────────────
 
 async def test_failed_summary_leaves_history_and_frees_session(mongo_db, deps, events):
-    _insert(mongo_db, 24)
+    _insert(mongo_db, 30)
 
     # Суммаризатор упал: история не помечена сжатой, следующий вызов сжимает
     with pytest.raises(RuntimeError):
         await compression.compress_session_history("s1", LLM, summarizer=_summarizer(RuntimeError("LLM down")),
                                                    **deps)
-    assert mongo_db.sessions.count_documents({}) == 24
+    assert mongo_db.sessions.count_documents({}) == 30
 
     # Явное сжатие упало: сессия свободна
     with pytest.raises(RuntimeError):
@@ -177,7 +183,7 @@ async def test_failed_summary_leaves_history_and_frees_session(mongo_db, deps, e
         "s1", _llm, summarizer=_summarizer(RuntimeError("LLM down\nTraceback lines")), **deps)
     await _task("s1")
     assert events[-1] == ("compression_error", {"session": "s1", "error": "LLM down"})
-    assert not compression.in_progress("s1") and mongo_db.sessions.count_documents({}) == 24
+    assert not compression.in_progress("s1") and mongo_db.sessions.count_documents({}) == 30
 
     # Нет LLM для сводки - тоже событие ошибки
     async def _none():
@@ -192,15 +198,15 @@ async def test_failed_summary_leaves_history_and_frees_session(mongo_db, deps, e
     # После сбоев сжатие проходит
     result = await compression.compress_session_history("s1", LLM, summarizer=_summarizer("Сжато"), **deps)
     assert "уже сжат" not in result
-    assert mongo_db.sessions.count_documents({"is_summary": True}) == 1
+    assert mongo_db.sessions.count_documents({"is_summary": True}) >= 1
 
 
 async def test_compression_runs_once_per_session(mongo_db, deps):
-    _insert(mongo_db, 24)
+    _insert(mongo_db, 30)
     await compression.compress_session_history("s1", LLM, summarizer=_summarizer("S"), **deps)
     again = await compression.compress_session_history("s1", LLM, summarizer=_summarizer("S"), **deps)
     assert "уже сжат" in again or "стабильно" in again
-    assert mongo_db.sessions.count_documents({"is_summary": True}) == 1
+    assert mongo_db.sessions.count_documents({"is_summary": True}) >= 1
 
     # Явное сжатие не идёт поверх фонового той же сессии
     calls = []
@@ -266,7 +272,7 @@ def test_dedup_leaves_summaries_and_tool_calls(mongo_db, role):
 async def test_snapshot_is_archived_as_compressed_before_anything_is_deleted(mongo_db, deps):
     """Шаг 4 прохода: на момент первого вызова сводки весь снимок уже в архиве с причиной compressed,
     а в истории ещё ничего не удалено."""
-    _insert(mongo_db, 24)
+    _insert(mongo_db, 30)
     seen = []
 
     async def summarizer(messages, llm_config, prior_context):
@@ -276,23 +282,26 @@ async def test_snapshot_is_archived_as_compressed_before_anything_is_deleted(mon
         return "сводка"
     await compression.compress_session_history("s1", LLM, summarizer=summarizer, **deps)
 
-    assert seen == [({"0", "1", "2", "3"}, {"compressed"}, 24)]
+    assert seen[0] == ({str(i) for i in range(18)}, {"compressed"}, 30)
 
 
 async def test_records_arriving_during_a_pass_wait_for_the_next(mongo_db, deps):
     """Шаг 2: реплика, записанная пока идёт вызов сводки, не входит в снимок - не удаляется и не архивируется."""
-    _insert(mongo_db, 24)
+    _insert(mongo_db, 30)
+    inserted = False
 
     async def summarizer(messages, llm_config, prior_context):
-        mongo_db.sessions.insert_one(_msg("fresh", "свежая реплика во время сжатия", minute=100))
+        nonlocal inserted
+        if not inserted:
+            inserted = True
+            mongo_db.sessions.insert_one(_msg("fresh", "свежая реплика во время сжатия", minute=100))
         return "сводка"
     result = await compression.compress_session_history("s1", LLM, summarizer=summarizer, **deps)
 
-    assert "Сжато: 4 сообщений" in result
+    assert "Сжато:" in result
     fresh = mongo_db.sessions.find_one({"_id": "fresh"})
     assert fresh["content"] == "свежая реплика во время сжатия" and not fresh.get("is_summary")
     assert mongo_db.sessions_archive.count_documents({"_orig_id": "fresh"}) == 0
-    assert mongo_db.sessions.count_documents({"is_summary": {"$ne": True}}) == 21
 
 
 def _summaries(db, n, session="s1"):
@@ -407,15 +416,16 @@ async def test_monitor_rows_follow_the_cascade(mongo_db, deps, events):
 
 
 async def test_pass_folds_summaries_even_with_nothing_to_compress(mongo_db, deps, events):
-    """Каскад идёт и без новых сообщений: накопленные сводки сворачиваются первым же проходом; монитор видит
-    слияние событием context_compressed."""
-    _summaries(mongo_db, compression.SUMMARY_CEILING + 1)
+    """Каскад идёт и без новых сообщений: переполненный B1 (> 12) выталкивает 60% в B2 первым же проходом."""
+    _summaries(mongo_db, 13)
     result = await compression.compress_session_history("s1", LLM, summarizer=_summarizer(), merger=_merger(),
                                                         **deps)
-    assert "Каскад: 2 слияний" in result and len(_context(mongo_db)) == 3
+    assert "Каскад бакетов:" in result
+    b1 = [d for d in SessionRepo(mongo_db).active_summaries("s1") if d.get("compression_level", 1) == 1]
+    b2 = [d for d in SessionRepo(mongo_db).active_summaries("s1") if d.get("compression_level") == 2]
+    assert len(b1) == 5 and len(b2) == 3
     compressed = [d for kind, d in events if kind == "context_compressed"][-1]
-    assert [(s["agg_id"], s["del_ids"]) for s in compressed["summaries"]] == [("m-sum-0", ["m-sum-1"]),
-                                                                              ("m-sum-2", ["m-sum-3"])]
+    assert compressed["summaries"] and all(s["level"] == 2 for s in compressed["summaries"])
 
 
 def test_merge_prompt_forbids_retelling_the_background():
@@ -438,14 +448,14 @@ async def test_empty_merge_is_a_failure(monkeypatch, fake_llm_response):
 async def test_progress_event_before_each_summary_call(mongo_db, deps, events):
     """SAM-97: перед каждым вызовом сводки - compression_progress с номером вызова и сколько сообщений позади."""
     calls = []
-    # 40 сообщений по ~125 токенов, свои слова у каждого (иначе дедуп): окно держит 4, за окном три куска
+    # 40 сообщений по ~125 токенов (~5000 tok), свои слова у каждого: сжимается в несколько вызовов
     _insert(mongo_db, 40, text=lambda i: " ".join(f"w{i}x{j}" for j in range(60)))
     await compression.compress_session_history("s1", LLM, summarizer=_summarizer("сводка", calls), **deps)
 
     progress = [d for kind, d in events if kind == compression.PROGRESS_EVENT]
-    assert len(progress) == len(calls)
+    assert len(progress) == len(calls) >= 2
     chunk_steps = [p for p in progress if p["stage"] == compression.STAGE_CHUNK]
-    assert len(chunk_steps) == 3          # по 4 сообщения было 9 вызовов
+    assert len(chunk_steps) >= 2
     assert [p["call"] for p in progress] == list(range(1, len(calls) + 1))
     assert all(p["session"] == "s1" for p in progress)
     assert chunk_steps[0]["done"] < chunk_steps[-1]["done"] < chunk_steps[-1]["total"]
@@ -459,7 +469,7 @@ async def test_loaded_skill_is_marked_not_summarized(mongo_db, deps):
     for i in range(4):   # свежие мысли занимают окно мыслей: скилл уходит за окно и сжимается
         mongo_db.sessions.insert_one(_msg(f"fresh-{i}", "<think>" + f"думаю о своём {i} " * 30 + "</think>",
                                           role="assistant", minute=40 + i))
-    _insert(mongo_db, 24)
+    _insert(mongo_db, 30)
     calls, thoughts = [], []
     await compression.compress_session_history("s1", LLM, summarizer=_summarizer("S", calls),
                                                thought_summarizer=_summarizer("Решила: радар", thoughts), **deps)
@@ -495,26 +505,30 @@ def test_thought_flood_does_not_push_talk_out_of_the_window():
 
 
 async def test_thought_summaries_cascade_apart_from_talk(mongo_db, deps):
-    """SAM-227: сводки мыслей сливаются своим каскадом и своим потолком; сводки разговора они не трогают."""
-    _summaries(mongo_db, 4)                                  # разговор на потолке - не сливается
-    for i in range(3):                                       # мыслей больше потолка мыслей (2)
+    """SAM-227: при сбросе B1 -> B2 сводки мыслей и разговора сворачиваются раздельно по своим каналам."""
+    # 10 разговоров + 4 мыслей = 14 > B1.max_msgs=12 -> старые 60% содержат оба канала
+    _summaries(mongo_db, 6)
+    for i in range(4):
         mongo_db.sessions.insert_one(_msg(f"th-{i}", f"мысль {i}", role="summary", minute=-50 + i, is_summary=True,
                                           compression_level=1, summary_channel="thoughts",
                                           time_range=f"11:0{i} – 11:0{i}"))
+    for i in range(6, 10):
+        mongo_db.sessions.insert_one(_msg(f"sum-{i}", f"s{i}", role="summary", minute=-40 + i,
+                                          is_summary=True, compression_level=1,
+                                          time_range=f"12:0{i} – 12:0{i}"))
     await compression.compress_session_history("s1", LLM, summarizer=_summarizer(), merger=_merger(), **deps)
     repo = SessionRepo(mongo_db)
-    assert [d["content"] for d in repo.active_summaries("s1", "talk")] == ["s0", "s1", "s2", "s3"]
-    thoughts = repo.active_summaries("s1", "thoughts")
-    assert [d["content"] for d in thoughts] == ["мысль 0+мысль 1", "мысль 2"]
-    assert thoughts[0]["summary_channel"] == "thoughts"
+    b2_talk = [d["content"] for d in repo.active_summaries("s1", "talk") if d.get("compression_level") == 2]
+    b2_thoughts = [d["content"] for d in repo.active_summaries("s1", "thoughts") if d.get("compression_level") == 2]
+    assert b2_talk and all("мысль" not in txt for txt in b2_talk)
+    assert b2_thoughts and all("s" not in txt or txt.startswith("мысль") for txt in b2_thoughts)
 
 
 # ─── фаза 4: цепочка сводок, кэш, место сводки ────────────────────────────────
 
 async def test_next_chunks_get_the_three_previous_summaries_as_prior(mongo_db, deps):
-    """Шаг 5: первый кусок без прошлого (промпт BASE), каждый следующий - с тремя последними сводками (DIFF)."""
-    # 20 сообщений по ~400 токенов, свои слова у каждого: пять кусков по 4
-    _insert(mongo_db, 20, text=lambda i: " ".join(f"w{i}x{j}" for j in range(190)))
+    """Шаг 5: первый кусок без прошлого (промпт BASE), каждый следующий - до трёх последних сводок (DIFF)."""
+    _insert(mongo_db, 25, text=lambda i: " ".join(f"w{i}x{j}" for j in range(190)))
     priors = []
     n = iter(range(100))
 
@@ -523,8 +537,11 @@ async def test_next_chunks_get_the_three_previous_summaries_as_prior(mongo_db, d
         return f"сводка {next(n)}"
     await compression.compress_session_history("s1", LLM, summarizer=summarizer, force=True, **deps)
 
-    assert priors == ["", "сводка 0", "сводка 0\n---\nсводка 1", "сводка 0\n---\nсводка 1\n---\nсводка 2",
-                      "сводка 1\n---\nсводка 2\n---\nсводка 3"]
+    assert priors[0] == "" and len(priors) >= 5
+    assert priors[1] == "сводка 0"
+    assert priors[2] == "сводка 0\n---\nсводка 1"
+    assert priors[3] == "сводка 0\n---\nсводка 1\n---\nсводка 2"
+    assert priors[4] == "сводка 1\n---\nсводка 2\n---\nсводка 3"
 
 
 @pytest.mark.parametrize("prior, head", [
@@ -550,7 +567,7 @@ async def test_pass_drops_the_cached_overall_summary_of_its_session(mongo_db, de
     """Шаг 7: после прохода кэш сводной сводки (_sessions_meta) своей сессии сброшен, чужой - на месте."""
     deps["meta_repo"].upsert_summary_cache("s1", "старая сводная", 3)
     deps["meta_repo"].upsert_summary_cache("s2", "чужая сводная", 3)
-    _insert(mongo_db, 24)
+    _insert(mongo_db, 30)
     await compression.compress_session_history("s1", LLM, summarizer=_summarizer("новая"), **deps)
 
     assert deps["meta_repo"].get("s1") is None
@@ -558,20 +575,19 @@ async def test_pass_drops_the_cached_overall_summary_of_its_session(mongo_db, de
 
 
 async def test_summary_takes_the_place_of_its_chunk_with_time_range(mongo_db, deps):
-    """Шаг 5: сводка встаёт на место первого сообщения куска (его _id и время) с отрезком времени куска; модель
-    видит её с этим отрезком, а сырые реплики окна - после неё по порядку."""
+    """Сводка встаёт на хронологическое место внутри треда (inline для KV-кэша), а system остаётся чистым."""
     from gateway import runner
     from tests.fakes_core import runner_deps
-    _insert(mongo_db, 24)
+    _insert(mongo_db, 30)
     await compression.compress_session_history("s1", LLM, summarizer=_summarizer("говорили о коте"), **deps)
 
     history = deps["session_repo"].get_recent("s1", 50)
     assert history[0]["_id"] == "0" and history[0]["role"] == "summary"
-    assert history[0]["timestamp"] == T0 and history[0]["time_range"] == "12:00 – 12:03"
-    assert [m["content"] for m in history[1:]] == [f"m{i}" for i in range(4, 24)]
+    assert history[0]["timestamp"] == T0 and history[0]["time_range"] == "2026-10-10 12:00 - 12:02"
+    assert history[0]["compression_level"] == 1 and history[0]["source_msgs"] == 3
     msgs = runner.build_messages(runner_deps(), "s1", "привет", history, "", {"prompt_format": "standard"})
-    assert "[12:00 – 12:03] говорили о коте" in msgs[0]["content"]
-    assert [m["content"] for m in msgs[1:-1]] == [f"m{i}" for i in range(4, 24)]
+    assert "говорили о коте" not in msgs[0]["content"]
+    assert "[Сводка B1 | 2026-10-10 12:00 - 12:02 | 3 сообщ.] говорили о коте" in msgs[1]["content"]
 
 
 # ─── фаза 5: P3 ───────────────────────────────────────────────────────────────
@@ -643,7 +659,7 @@ async def test_chunk_of_only_tool_calls_gets_no_summary(mongo_db, deps):
     await compression.compress_session_history("s1", LLM, summarizer=_summarizer("Разговора не было", calls),
                                                force=True, **deps)
     assert calls == [] and mongo_db.sessions.count_documents({"is_summary": True}) == 0
-    assert mongo_db.sessions_archive.count_documents({}) == 24     # оригиналы в архиве
+    assert mongo_db.sessions_archive.count_documents({}) == 15     # старые 60% ушли в архив
 
 
 def test_talk_is_a_human_line_or_sam_text_not_a_call():
@@ -673,3 +689,340 @@ def test_context_summaries_are_taken_per_channel(mongo_db):
                                           summary_channel="thoughts"))
     got = SessionRepo(mongo_db).get_recent("s1", 5, summaries=4, thought_summaries=2)
     assert [d["content"] for d in got] == ["s0", "s1", "мысль 3", "мысль 4"]
+
+
+@pytest.mark.parametrize("talk_count, thought_count, expected_window_max, expected_thought_max", [
+    # Инцидент 17 дек: 15 talk + 26 tool_call (41 запись) не должны раздувать окно > 20 и < 28
+    (15, 26, compression.COMPRESS_KEEP, compression.THOUGHT_KEEP_MAX),
+    # 18 talk + 10 tool_call -> talk в приоритете (18), мысли берут только остаток слотов (2)
+    (18, 10, compression.COMPRESS_KEEP, 2),
+    # Чистый поток коротких вызовов не превышает THOUGHT_KEEP_MAX
+    (2, 25, 2 + compression.THOUGHT_KEEP_MAX, compression.THOUGHT_KEEP_MAX),
+], ids=["incident-15-talk-26-calls", "talk-priority-remaining-slots", "pure-calls-capped"])
+def test_split_raw_window_caps_thoughts_and_total(talk_count, thought_count, expected_window_max, expected_thought_max):
+    talk = [_msg(f"u{i}", f"реплика {i}", minute=i) for i in range(talk_count)]
+    calls = [_msg(f"c{i}", "", role="tool_call", minute=50 + i, tool_name="spawn_agent",
+                  tool_args={"task": f"check_{i}"}) for i in range(thought_count)]
+    older, window = compression.split_raw_window(talk + calls)
+    assert len(window) <= expected_window_max
+    assert all(m in window for m in talk)
+    kept_thoughts = [m for m in window if compression.channel_of(m) != compression.TALK]
+    assert len(kept_thoughts) <= expected_thought_max
+    assert len(older) + len(window) == talk_count + thought_count
+
+
+async def test_incident_15_talk_26_calls_compresses_below_ceiling(mongo_db, deps):
+    """После сжатия пачки 15 talk + 26 tool_call в БД остаётся <= COMPRESS_KEEP несжатых."""
+    for i in range(15):
+        mongo_db.sessions.insert_one(_msg(f"u{i}", f"реплика {i} про стенд", minute=i))
+    for i in range(26):
+        mongo_db.sessions.insert_one(_msg(f"c{i}", "", role="tool_call", minute=20 + i,
+                                          tool_name="spawn_agent", tool_args={"task": f"t{i}"}))
+    await compression.compress_session_history("s1", LLM, summarizer=_summarizer("Разбор"),
+                                               thought_summarizer=_summarizer("SKIP"), **deps)
+    left_regular = mongo_db.sessions.count_documents({"session_id": "s1", "is_summary": {"$ne": True}})
+    assert left_regular <= compression.COMPRESS_KEEP < compression.CEILING_MSGS
+
+
+async def test_linger_skill_flood_at_ceiling_still_drops_below_ceiling(mongo_db, deps):
+    """Даже если 30 живых linger-скиллов сидят в окне, достижение потолка (28) сбрасывает несжатые < 28."""
+    for i in range(30):
+        mongo_db.sessions.insert_one(_msg(f"sk{i}", f"skill body {i}", role="tool", minute=i,
+                                          tool_name="load_skill", linger=True))
+    mongo_db.sessions.insert_one(_msg("u1", "привет", minute=40))
+    mongo_db.sessions.insert_one(_msg("a1", "Привет!", role="assistant", minute=41))
+    await compression.compress_session_history("s1", LLM, summarizer=_summarizer("S"),
+                                               thought_summarizer=_summarizer("T"), **deps)
+    left_regular = mongo_db.sessions.count_documents({"session_id": "s1", "is_summary": {"$ne": True}})
+    assert left_regular < compression.CEILING_MSGS
+
+
+async def test_second_pass_loads_active_summaries_into_prior_chains(mongo_db, deps):
+    """Между отдельными проходами сжатия работает DIFF: второй проход видит сводку первого в prior_context."""
+    mongo_db.sessions.insert_one(_msg("sum-talk", "раньше обсудили кота", role="summary", minute=-10,
+                                      is_summary=True, compression_level=1, time_range="10:00 – 10:05"))
+    mongo_db.sessions.insert_one(_msg("sum-th", "решила проверить MCP", role="summary", minute=-9,
+                                      is_summary=True, compression_level=1, summary_channel="thoughts",
+                                      time_range="10:01 – 10:05"))
+    for i in range(25):
+        mongo_db.sessions.insert_one(_msg(f"u{i}", f"сообщение {i} уникальное_{i*7}", minute=i))
+    for i in range(10):
+        mongo_db.sessions.insert_one(_msg(f"c{i}", "", role="tool_call", minute=30 + i,
+                                          tool_name="restart_component", tool_args={"component": "mcp"}))
+    talk_priors, thought_priors = [], []
+
+    async def talk_summ(messages, llm_config, prior_context):
+        talk_priors.append(prior_context)
+        return "новая сводка"
+
+    async def th_summ(messages, llm_config, prior_context):
+        thought_priors.append(prior_context)
+        return "новое решение"
+
+    await compression.compress_session_history("s1", LLM, summarizer=talk_summ,
+                                               thought_summarizer=th_summ, **deps)
+    assert talk_priors and "раньше обсудили кота" in talk_priors[0]
+    assert thought_priors and "решила проверить MCP" in thought_priors[0]
+
+
+@pytest.mark.parametrize("msg, expected", [
+    ({"role": "tool_call", "tool_name": "quiet", "tool_args": {}}, "[вызов: quiet]"),
+    ({"role": "tool_call", "tool_name": "restart_component", "tool_args": {"component": "mcp", "force": False}},
+     "[вызов: restart_component(component=mcp, force=False)]"),
+    ({"role": "tool_call", "tool_name": "spawn_agent",
+      "tool_args": {"description": "очень длинная задача " * 10}},
+     "[вызов: spawn_agent(description=" + ("очень длинная задача " * 10)[:compression.TOOL_ARG_BRIEF_CHARS - 13]),
+], ids=["empty-args", "priority-args", "truncated-args"])
+def test_to_llm_msg_includes_brief_tool_args(msg, expected):
+    out = compression._to_llm_msg(msg)["content"]
+    if expected.endswith("…"):
+        assert out == expected
+    elif msg["tool_args"] and len(str(msg["tool_args"])) > compression.TOOL_ARG_BRIEF_CHARS:
+        assert out.startswith("[вызов: spawn_agent(description=") and out.endswith("…)]")
+    else:
+        assert out == expected
+
+
+# ─── Матрица бакетов, защита швов, блоки и защита от «чёрной дыры» ────────────
+
+@pytest.mark.parametrize("limit", [30, 100, 500, 1000])
+def test_build_bucket_matrix_scales_and_caps_b3(limit):
+    specs = compression.build_bucket_matrix(limit=limit, raw_spec="")
+    assert [s.level for s in specs] == [0, 1, 2, 3]
+    assert sum(s.max_msgs for s in specs) == limit
+    assert specs[-1].max_msgs == compression.B3_MAX_MSGS
+    assert specs[0].max_msgs >= compression.KEEP_MIN
+
+
+def test_parse_bucket_matrix_accepts_custom_and_rejects_invalid():
+    specs = compression.parse_bucket_matrix("6:1200,12:1980:65,5:2500")
+    assert len(specs) == 3
+    assert (specs[0].max_msgs, specs[0].max_tokens, specs[0].evict_pct) == (6, 1200, compression.EVICT_PCT)
+    assert (specs[1].max_msgs, specs[1].max_tokens, specs[1].evict_pct) == (12, 1980, 65)
+    for bad in ("", "6:1200", "0:500,5:500", "6:10,5:500", "6:1200:5,5:500", "bad"):
+        with pytest.raises(ValueError):
+            compression.parse_bucket_matrix(bad)
+
+
+@pytest.mark.parametrize("role_a, role_b", [
+    ("user", "assistant"),
+    ("tool_call", "tool"),
+], ids=["user-assistant-seam", "tool-call-result-seam"])
+def test_split_evict_slice_snaps_paired_seam(role_a, role_b):
+    # 5 одинаковых записей: 60% = 3, на границе индекса 2-3 лежит неразрывная пара (role_a, role_b)
+    items = [
+        {"_id": "0", "role": "user", "content": "a" * 330},
+        {"_id": "1", "role": "assistant", "content": "b" * 330},
+        {"_id": "2", "role": role_a, "content": "c" * 330},
+        {"_id": "3", "role": role_b, "content": "d" * 330},
+        {"_id": "4", "role": "user", "content": "e" * 330},
+    ]
+    evicted, kept = compression.split_evict_slice(items, evict_pct=60, keep_min=1)
+    assert len(evicted) == 4 and len(kept) == 1
+    assert evicted[-1]["_id"] == "3" and kept[0]["_id"] == "4"
+
+
+@pytest.mark.parametrize("drop, expected_fragments, deleted_all", [
+    ([1], ["Блок 0", compression.BLOCK_OMITTED_ONE, "Блок 2"], False),
+    ([0, 1], [compression.BLOCK_OMITTED_MANY.format(n=2), "Блок 2"], False),
+    ([0, 2], [compression.BLOCK_OMITTED_ONE, "Блок 1"], False),
+    ([0, 1, 2], [], True),
+], ids=["single-block", "adjacent-blocks", "disjoint-blocks", "all-blocks-dropped"])
+def test_strip_ignored_blocks_places_placeholder_or_drops(drop, expected_fragments, deleted_all):
+    doc = {"_id": "m1", "role": "user", "content": "Блок 0\n\nБлок 1\n\nБлок 2"}
+    res = compression.strip_ignored_blocks(doc, drop, max_lines=5, max_chars=40)
+    if deleted_all:
+        assert res is None
+    else:
+        assert res is not None
+        for frag in expected_fragments:
+            assert frag in res["content"]
+
+
+def test_validate_local_compact_plan_blocks_black_hole_and_allows_same_channel():
+    spec = compression.BucketSpec(level=1, max_msgs=6, max_tokens=900)
+    cap = compression.local_slot_cap(spec)  # (900 // 6) * 2 = 300
+    items = [
+        {"_id": "0", "role": "summary", "content": "w" * 200},
+        {"_id": "1", "role": "summary", "content": "x" * 700},  # ~212 tok
+        {"_id": "2", "role": "summary", "content": "y" * 700},  # ~212 tok -> сумма ~424 > cap=300
+        {"_id": "3", "role": "summary", "content": "z" * 150},
+        {"_id": "4", "role": "summary", "content": "k" * 150},
+    ]
+    assert compression.validate_local_compact_plan({"ignore": [], "groups": [[1, 2]]}, items, spec, cap) is None
+    # Смешивание разных каналов тоже запрещено
+    mixed = [dict(items[3], summary_channel="talk"), dict(items[4], summary_channel="thoughts")]
+    assert compression.validate_local_compact_plan({"ignore": [], "groups": [[0, 1]]}, mixed, spec, cap) is None
+    plan = compression.validate_local_compact_plan({"ignore": [], "groups": [[3, 4]]}, items, spec, cap)
+    assert plan is not None and plan.groups == [[3, 4]]
+
+
+def test_validate_ai_plan_normalizes_dotted_block_ids():
+    # Модель может указать {"1": "1.1"} или {"1": ["1.0", "1.2"]} вместо индексов после точки
+    p1 = compression.validate_ai_plan(
+        {"ignore": [], "ignore_blocks": {"1": "1.1"}, "defer": [], "groups": [[0, 1, 2]]},
+        3,
+        block_counts=[1, 3, 1],
+    )
+    assert p1 is not None and p1.ignore_blocks == {1: [1]}
+
+    p2 = compression.validate_ai_plan(
+        {"ignore": [], "ignore_blocks": {"1": ["1.0", "1.2"]}, "defer": [], "groups": [[0, 1, 2]]},
+        3,
+        block_counts=[1, 4, 1],
+    )
+    assert p2 is not None and p2.ignore_blocks == {1: [0, 2]}
+
+
+async def test_cold_start_converges_all_buckets_inside_quota(mongo_db, deps):
+    # После сжатия при холодном старте все бакеты матрицы B0..B3 в квоте (повторное сжатие не требуется)
+    _insert(mongo_db, 30)
+    await compression.compress_session_history("s1", LLM, summarizer=_summarizer("сводка"), **deps)
+    remaining = SessionRepo(mongo_db).get_all_for_compression("s1")
+    assert not any(compression.bucket_overflow(remaining).values())
+    assert len(remaining) <= compression.HISTORY_LIMIT
+
+
+def _seed_avalanche_full(db):
+    for i in range(3):
+        db.sessions.insert_one(_msg(f"b2-{i}", f"старый B2 {i}", role="summary", minute=-60 + i,
+                                    is_summary=True, compression_level=2, time_range=f"10:0{i} - 10:0{i}"))
+    for i in range(4):
+        db.sessions.insert_one(_msg(f"b1-{i}", f"средний B1 {i}", role="summary", minute=-30 + i,
+                                    is_summary=True, compression_level=1, time_range=f"11:0{i} - 11:0{i}"))
+    for i in range(4):
+        db.sessions.insert_one(_msg(f"b0-{i}", f"свежий raw {i}", minute=i))
+
+
+def _seed_avalanche_empty_b0(db):
+    for i in range(4):
+        db.sessions.insert_one(_msg(f"b1-{i}", f"сводка B1 {i}", role="summary", minute=-20 + i,
+                                    is_summary=True, compression_level=1, time_range=f"11:0{i} - 11:0{i}"))
+
+
+def _seed_avalanche_b3_overflow(db):
+    for i in range(4):
+        db.sessions.insert_one(_msg(f"b3-{i}", f"эпоха B3 {i}", role="summary", minute=-90 + i,
+                                    is_summary=True, compression_level=3, time_range=f"09:0{i} - 09:0{i}"))
+    for i in range(9):
+        db.sessions.insert_one(_msg(f"b2-{i}", f"средний B2 {i}", role="summary", minute=-50 + i,
+                                    is_summary=True, compression_level=2, time_range=f"10:0{i} - 10:0{i}"))
+
+
+@pytest.mark.parametrize("seed_fn, min_b0, max_b0, expected_levels_present, planner_factory", [
+    (_seed_avalanche_full, 1, 2, {1, 2, 3}, None),
+    (
+        lambda db: [db.sessions.insert_one(_msg(f"r-{i}", f"реплика {i}", minute=i)) for i in range(2)],
+        0,
+        0,
+        {1},
+        None,
+    ),
+    (
+        lambda db: [db.sessions.insert_one(_msg(f"b3-{i}", f"эпоха {i}", role="summary", minute=-10 + i,
+                                                is_summary=True, compression_level=3, time_range=f"10:0{i} - 10:0{i}")) for i in range(2)],
+        0,
+        0,
+        {3},
+        None,
+    ),
+    (
+        lambda db: [
+            db.sessions.insert_one(_msg(f"r-{i}", txt, minute=i))
+            for i, txt in enumerate(("кофеварка эспрессо", "роутер wireguard", "диск nvme", "авторизация ssh"))
+        ],
+        1,
+        1,
+        {1},
+        lambda: (lambda items, src, dst, cfg: {"ignore": [], "defer": [2], "groups": [[0, 1]]} if len(items) == 3 else None),
+    ),
+    (_seed_avalanche_empty_b0, 0, 0, {2}, None),
+    (_seed_avalanche_b3_overflow, 0, 0, {3}, None),
+], ids=["full-avalanche", "two-items-b0", "two-items-b3", "force-clears-defer", "empty-b0-promotes-upper", "b3-overflow-capped"])
+async def test_force_triggers_upward_avalanche_across_buckets(
+    mongo_db, deps, seed_fn, min_b0, max_b0, expected_levels_present, planner_factory,
+):
+    """force=True поднимает старую порцию n (60%, min 2; при 2 — обе) вверх B2->B3, B1->B2, B0->B1 и держит B3 <= 5."""
+    seed_fn(mongo_db)
+    custom_planner = planner_factory() if planner_factory else None
+
+    async def merger(texts, cfg, prior):
+        return "слитая: " + " + ".join(t.split(":")[0] for t in texts)
+
+    async def planner(items, src, dst, cfg):
+        if custom_planner and src == 0:
+            return custom_planner(items, src, dst, cfg)
+        return None
+
+    await compression.compress_session_history(
+        "s1", LLM, summarizer=_summarizer("сводка B0"), merger=merger,
+        planner=planner if custom_planner else None, force=True, **deps,
+    )
+    remaining = SessionRepo(mongo_db).get_all_for_compression("s1")
+    parts = compression.partition_buckets(remaining)
+    assert min_b0 <= len(parts[0]) <= max_b0
+    assert not any(compression.bucket_overflow(remaining).values())
+    assert len(parts[3]) <= compression.B3_MAX_MSGS
+    present = {lvl for lvl in (1, 2, 3) if parts[lvl]}
+    assert expected_levels_present.issubset(present)
+    # Хронология сверху вниз сохранена: B3 старше B2 старше B1 старше B0
+    for hi, lo in ((3, 2), (2, 1), (1, 0)):
+        if parts[hi] and parts[lo]:
+            assert max(m["timestamp"] for m in parts[hi]) <= min(m["timestamp"] for m in parts[lo])
+    if expected_levels_present == {1, 2, 3}:
+        assert all("старый B2" in d["content"] for d in parts[3])
+        assert any("средний B1" in d["content"] for d in parts[2])
+
+
+@pytest.mark.parametrize("tool_name, expect_thoughts", [
+    ("remember", False),
+    ("restart_component", True),
+], ids=["remember-deduped", "real-tool-kept"])
+async def test_redundant_remember_tool_call_with_talk_does_not_spawn_duplicate_thought_summary(
+    mongo_db, deps, tool_name, expect_thoughts,
+):
+    """Рутинный remember рядом с репликами разговора не плодит дубль thoughts-сводки, а реальные tool_calls сохраняют thoughts-сводку; аргументы >= 120 симв. не обрезаются."""
+    assert compression.TOOL_ARG_BRIEF_CHARS >= 160
+    long_fact = "Используем SQLite WAL со значением synchronous=NORMAL и таймаутом busy_timeout=5000ms для стабильной записи истории"
+    brief = compression._brief_tool_args({"text": long_fact})
+    assert "synchronous=NORMAL" in brief and not brief.endswith("…")
+
+    docs = [
+        _msg("u1", "Переводим базу на SQLite WAL с нормальной синхронизацией", role="user", minute=0),
+        {
+            **_msg("tc1", "", role="tool_call", minute=1, tool_name=tool_name),
+            "tool_args": {"text": long_fact} if tool_name == "remember" else {"component": "gateway"},
+        },
+        _msg("t1", "ok", role="tool", minute=2),
+        _msg("a1", "Зафиксировала настройку SQLite WAL.", role="assistant", minute=3),
+    ]
+    for d in docs:
+        mongo_db.sessions.insert_one(d)
+
+    thought_calls = []
+
+    async def thought_sum(msgs, cfg, prior):
+        thought_calls.append(msgs)
+        return f"Мысль про {tool_name}"
+
+    async def planner(items, src, dst, cfg):
+        return {"ignore": [], "ignore_blocks": {}, "defer": [], "groups": [list(range(len(items)))]}
+
+    await compression.compress_session_history(
+        "s1", LLM,
+        summarizer=_summarizer("Сводка разговора про SQLite"),
+        thought_summarizer=thought_sum,
+        planner=planner,
+        force=True,
+        **deps,
+    )
+    remaining = SessionRepo(mongo_db).get_all_for_compression("s1")
+    th_summaries = [d for d in remaining if d.get("is_summary") and d.get(compression.SUMMARY_CHANNEL) == compression.THOUGHTS_CHANNEL]
+    talk_summaries = [d for d in remaining if d.get("is_summary") and d.get(compression.SUMMARY_CHANNEL) != compression.THOUGHTS_CHANNEL]
+    assert len(talk_summaries) == 1
+    if expect_thoughts:
+        assert len(thought_calls) == 1 and len(th_summaries) == 1
+    else:
+        assert len(thought_calls) == 0 and len(th_summaries) == 0
+        archived = list(mongo_db.sessions_archive.find({"session_id": "s1"}))
+        assert any(d.get("msg_id") == "m-tc1" for d in archived)

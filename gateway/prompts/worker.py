@@ -55,13 +55,10 @@ FLOW для "найди и расскажи X" (сказка/анекдот/ре
 Не путать «открой сайт X» (=browser_navigate, видимое окно) с «расскажи
 что на сайте X» (=fetch, читаешь HTML текстом).
 
-ИНСТРУМЕНТЫ ПК (все через mcp_call(device, tool, args)):
-- run_command "start url" / "start app.exe" — открыть
-- run / open_terminal — запуск
-- browser_navigate / browser_click — Playwright
-- powershell — скрипт
-- mouseClick / winActivate — UI
-- get_windows / screenshot / get_audio_state — проверки
+ИНСТРУМЕНТЫ УСТРОЙСТВА (все через mcp_call(device, tool, args)):
+- device - то, что в начале задачи: «[Устройство: имя]». Другие имена не выдумывай: нет такого в каталоге - ошибка.
+- Что умеет устройство, знает только оно: перед первым действием один раз mcp_call(device, "tools/list", {}) и
+  бери инструменты из этого списка. Названий из этого промпта в списке может не быть - тогда их нет.
 
 ОСТАЛЬНОЕ:
 - search_web(query) — интернет. ЧИТАЙ snippet'ы выдачи внимательно —
@@ -74,14 +71,6 @@ FLOW для "найди и расскажи X" (сказка/анекдот/ре
 - list_memories — память
 - report_status — отчитываться (с/без ОТВЕТ:)
 - ask_creator(question) — спросить создателя, если не хватает контекста; не ждёт, ответ придёт [INJECT]
-
-ВНЕШНИЕ MCP (через mcp_call с device='homepc'):
-- get_current_time(timezone="Europe/Moscow") — точное время в зоне
-- convert_time(time, source_timezone, target_timezone) — конвертация
-- fetch(url) — HTTP GET URL → текст (без открытия браузера, идеально
-  для API данных типа open-meteo, json endpoints)
-- git_log/git_diff/git_status — git без клика
-- read_file/list_directory — файловая система
 
 Если [INJECT] — это указание от главного агента, выполни. Если [CRITIC] —
 твой план не понравился критику, переделай по совету.

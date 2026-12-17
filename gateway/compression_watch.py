@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable
 
+from common.timeutil import as_utc_naive
+
 from . import compression
 from .env import env_float
 from .token_usage import WORKER_SESSION_PREFIX
@@ -34,6 +36,7 @@ class _State:
     waiting_since: float | None = None
     running_since: float | None = None
     finished_at: float | None = None
+    above_ceiling_since: float | None = None
     last_error: str | None = None
     last_error_at: datetime | None = None
 
@@ -43,24 +46,26 @@ class CompressionWatch:
                  load_messages: Callable[[str], list[dict]],
                  last_compressed_at: Callable[[str], datetime | None],
                  schedule: Callable[[str, bool], bool],
-                 ceiling_msgs: int = compression.CEILING_MSGS,
-                 ceiling_tokens: int = compression.CEILING_TOKENS,
+                 buckets: tuple[compression.BucketSpec, ...] | None = None,
                  in_progress: Callable[[str], bool] = compression.in_progress,
                  clock: Callable[[], float] = time.monotonic,
                  now: Callable[[], datetime] = datetime.utcnow,
                  skip_prefixes: tuple[str, ...] = SKIP_PREFIXES,
                  min_gap_s: float = MIN_GAP_S) -> None:
         self._load, self._last_ok, self._schedule = load_messages, last_compressed_at, schedule
-        self._ceiling_msgs, self._ceiling_tokens = ceiling_msgs, ceiling_tokens
+        self._buckets = buckets
         self._in_progress, self._clock, self._now, self._skip = in_progress, clock, now, skip_prefixes
         self._min_gap_s = min_gap_s
         self._states: dict[str, _State] = {}
 
+    def _matrix(self) -> tuple[compression.BucketSpec, ...]:
+        return self._buckets or compression.build_bucket_matrix()
+
     # ── постановка ───────────────────────────────────────────────────────────
 
     def on_history_write(self, session_id: str) -> bool:
-        """Реплика легла в историю: есть что сжать за окном - поставить; несжатого выше потолка - сразу.
-        Сразу после прохода ниже потолка не ставит (MIN_GAP_S): хвост копится до куска. True - сжатие поставлено."""
+        """Реплика легла в историю: есть что сжать по матрице бакетов - поставить; перегрузка - сразу.
+        Сразу после прохода ниже перегрузки не ставит (MIN_GAP_S): хвост копится до куска. True - сжатие поставлено."""
         if not session_id or session_id.startswith(self._skip):
             return False
         state = self._states.setdefault(session_id, _State())
@@ -72,15 +77,25 @@ class CompressionWatch:
             print(f"[Compress/watch] {session_id}: запись не из цикла событий, сжатие поставит следующая")
             return False
         messages = self._load(session_id)
-        if not compression.needs_compression(messages):
+        specs = self._matrix()
+        urgent = compression.above_ceiling(messages, buckets=specs)
+        self._track_ceiling(state, urgent)
+        if not urgent and not compression.needs_compression(messages, buckets=specs):
             return False
-        urgent = compression.above_ceiling(messages, self._ceiling_msgs, self._ceiling_tokens)
         if not urgent and self._just_finished(state):
             return False
         msgs, tokens = compression.pending_tail(messages)
         print(f"[Compress/watch] {session_id}: несжатых {msgs} ({tokens} ток.), "
               f"{'сразу' if urgent else 'в паузе'}")
         return self._schedule(session_id, urgent)
+
+    def _track_ceiling(self, state: _State, above: bool, tick: float | None = None) -> None:
+        now = self._clock() if tick is None else tick
+        if above:
+            if state.above_ceiling_since is None:
+                state.above_ceiling_since = now
+        else:
+            state.above_ceiling_since = None
 
     def _just_finished(self, state: _State) -> bool:
         since = _since(self._clock(), state.finished_at)
@@ -98,30 +113,56 @@ class CompressionWatch:
     def finished(self, session_id: str, error: str | None) -> None:
         state = self._states.setdefault(session_id, _State())
         state.waiting_since = state.running_since = None
-        state.finished_at = self._clock()
+        tick = self._clock()
+        state.finished_at = tick
         if error:
             state.last_error, state.last_error_at = error, self._now()
         else:
             state.last_error = state.last_error_at = None
+        try:
+            messages = self._load(session_id)
+            above = compression.above_ceiling(messages, buckets=self._matrix())
+            self._track_ceiling(state, above, tick)
+        except Exception:
+            pass
 
     # ── /health ──────────────────────────────────────────────────────────────
 
     def status(self) -> dict:
-        """Раздел compression для /health: потолки и сессии, писавшие в историю с запуска шлюза."""
+        """Раздел compression для /health: матрица бакетов и состояние по сессиям."""
+        specs = self._matrix()
         return {
-            "ceiling_msgs": self._ceiling_msgs,
-            "ceiling_tokens": self._ceiling_tokens,
-            "sessions": {sid: self._session_status(sid, state) for sid, state in self._states.items()},
+            "limit": sum(s.max_msgs for s in specs),
+            "max_tokens": sum(s.max_tokens for s in specs),
+            "buckets": [
+                {"level": s.level, "max_msgs": s.max_msgs, "max_tokens": s.max_tokens, "evict_pct": s.evict_pct}
+                for s in specs
+            ],
+            "sessions": {sid: self._session_status(sid, state, specs) for sid, state in self._states.items()},
         }
 
-    def _session_status(self, session_id: str, state: _State) -> dict:
-        msgs, tokens = compression.pending_tail(self._load(session_id))
-        last_ok = _as_utc_naive(self._last_ok(session_id))
-        now, tick = _as_utc_naive(self._now()), self._clock()
+    def _session_status(
+        self,
+        session_id: str,
+        state: _State,
+        specs: tuple[compression.BucketSpec, ...] | None = None,
+    ) -> dict:
+        matrix = specs or self._matrix()
+        messages = self._load(session_id)
+        msgs, tokens = compression.pending_tail(messages)
+        b_stats = compression.bucket_stats(messages, matrix)
+        last_ok = as_utc_naive(self._last_ok(session_id))
+        now, tick = as_utc_naive(self._now()), self._clock()
+        above = compression.above_ceiling(messages, buckets=matrix)
+        self._track_ceiling(state, above, tick)
         return {
+            "total_msgs": len(messages),
+            "total_tokens": sum(b["tokens"] for b in b_stats),
             "pending_msgs": msgs,
             "pending_tokens": tokens,
-            "above_ceiling": msgs >= self._ceiling_msgs or tokens >= self._ceiling_tokens,
+            "above_ceiling": above,
+            "above_ceiling_s": _since(tick, state.above_ceiling_since),
+            "buckets": b_stats,
             "last_ok": last_ok.isoformat() + "Z" if last_ok else None,
             "last_ok_ago_s": round((now - last_ok).total_seconds()) if (last_ok and now) else None,
             "waiting_s": _since(tick, state.waiting_since),
@@ -131,13 +172,6 @@ class CompressionWatch:
         }
 
 
-def _as_utc_naive(dt: datetime | None) -> datetime | None:
-    if dt is None:
-        return None
-    if dt.tzinfo is not None:
-        from datetime import timezone
-        return dt.astimezone(timezone.utc).replace(tzinfo=None)
-    return dt
 
 
 def _since(tick: float, start: float | None) -> int | None:
