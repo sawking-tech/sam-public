@@ -182,7 +182,7 @@
     <div class="cards" id="alerts-kpis"></div>
     <form class="alert-form" id="alert-form">
       <label>Название<input class="filter-sel" id="af-name" required placeholder="Всплеск ошибок MCP"></label>
-      <label>Сервис<select class="filter-sel" id="af-service"><option value="*">Все сервисы (*)</option></select></label>
+      <label>Сервис<input class="filter-sel" id="af-service" list="af-services-list" value="*" placeholder="* или имя лога"><datalist id="af-services-list"><option value="*"></option></datalist></label>
       <label>Шаблон (regex)<input class="filter-sel" id="af-pattern" placeholder="ERROR|Traceback (пусто = все)"></label>
       <label>Окно, сек<input class="filter-sel" id="af-window" type="number" min="10" max="86400" value="300"></label>
       <label>Порог<input class="filter-sel" id="af-threshold" type="number" min="1" value="20"></label>
@@ -492,11 +492,10 @@ async function loadAlerts() {
     const d = await r.json();
     const dLogs = await rLogs.json().catch(() => ({}));
     const svcNames = (dLogs.logs || dLogs.files || []).map((x) => (typeof x === 'string' ? x : x.name)).filter(Boolean);
-    const svcSel = document.getElementById('af-service');
-    if (svcSel) {
-      const cur = svcSel.value || '*';
-      svcSel.innerHTML = ['<option value="*">Все сервисы (*)</option>']
-        .concat(svcNames.map((n) => `<option value="${esc(n)}"${n === cur ? ' selected' : ''}>${esc(n)}</option>`))
+    const svcList = document.getElementById('af-services-list');
+    if (svcList) {
+      svcList.innerHTML = ['<option value="*">Все сервисы</option>']
+        .concat(svcNames.map((n) => `<option value="${esc(n)}"></option>`))
         .join('');
     }
     const s = d.summary || {};
