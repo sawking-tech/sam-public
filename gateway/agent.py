@@ -1818,12 +1818,14 @@ class SpawnAgentTool(BaseTool):
         {"name": "kind", "type": "string", "description": "Вид работы: проектировать, исследовать, исправить, создать, решить, проверить, узнать, сделать. По нему копится статистика моделей"},
         {"name": "env", "type": "string", "description": "Где работа: inside - внутри экосистемы SAM (её код, документы, память, стенд, её приложения), outside - снаружи (дом, люди, чужие проекты, интернет)"},
         {"name": "framework", "type": "string", "description": "Чем работает агент: sam (воркер шлюза) или cortex (сессия Cortex). Пусто - по конфигу."},
+        {"name": "tools", "type": "array", "description": "Список инструментов для cortex (например [\"repo_list\",\"repo_search\",\"repo_read\",\"repo_edit\",\"repo_exec\"])"},
         {"name": "parallel", "type": "boolean", "description": "true - это другая работа рядом с идущей задачей о том же приложении или с похожим именем; без него такая задача не ставится, дополнение - send_to_agent"},
     ]
     def call(self, params, **kwargs):
         p = params if isinstance(params, dict) else json.loads(params)
         return asyncio.run(_impl_create_task(
             p["description"], p.get("device"), p.get("name", ""), p.get("framework", ""),
+            tools=p.get("tools"),
         ))
 
 
@@ -2436,9 +2438,11 @@ TOOL_IMPL: dict[str, callable] = {
     "cancel_task":      lambda p: _async_wrap(_impl_cancel_task, p),
     "create_task":      lambda p: _impl_create_task(p["description"], p.get("device"), p.get("name", "")),
     "spawn_agent":      lambda p: _impl_create_task(p["description"], p.get("device"), p.get("name", ""),
+                                            str(p.get("framework") or "").strip(),
                                             steps=p.get("steps"), parallel=p.get("parallel") is True,
                                             kind=str(p.get("kind") or "").strip().lower(),
-                                            env=str(p.get("env") or "").strip().lower()),
+                                            env=str(p.get("env") or "").strip().lower(),
+                                            tools=p.get("tools")),
     "list_agents":      lambda p: _async_wrap(_impl_get_tasks, p),
     "send_to_agent":    lambda p: _async_wrap(_impl_send_to_task, p),
     "cancel_agent":     lambda p: _async_wrap(_impl_cancel_task, p),
@@ -3095,6 +3099,19 @@ def _dev_budget_gate(description: str = "", steps: int | None = None) -> tuple[b
         return True, ""
 
 
+def _parse_agent_tools(raw) -> list[str] | None:
+    """Нормализовать параметр tools из spawn_agent (список строк или строка через запятую)."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+        return items or None
+    if isinstance(raw, (list, tuple)):
+        items = [str(part).strip() for part in raw if str(part).strip()]
+        return items or None
+    return None
+
+
 async def _impl_create_task(
     description: str,
     device: str = None,
@@ -3104,6 +3121,7 @@ async def _impl_create_task(
     parallel: bool = False,
     kind: str = "",
     env: str = "",
+    tools: list[str] | str | None = None,
 ) -> str:
     """Создаёт задачу в MongoDB и запускает LLM-воркер в фоне. Возвращает сразу.
 
@@ -3116,10 +3134,11 @@ async def _impl_create_task(
                 "задачу через cancel_agent, потом поставь новую.")
     if not _mongo_ok or not _current_llm:
         return "MongoDB или LLM недоступны"
+    parsed_tools = _parse_agent_tools(tools)
     allowed, reason = _dev_budget_gate(description, steps)
     if not allowed:   # лимит тяжёлой работы (SAM-260): тяжёлый класс встаёт в очередь как есть, бытовое и лёгкое идёт
         return _defer_task({"description": description, "device": device, "name": name, "framework": framework,
-                            "steps": steps})
+                            "steps": steps, "tools": parsed_tools})
 
     asked = device
     device = _resolve_device(device)
@@ -3163,11 +3182,11 @@ async def _impl_create_task(
         return _tasks_tool.duplicate_refusal(dup)
 
     framework, error = _agents_tool.pick_framework(framework)
-    if error or (error := _agents_tool.framework_error(framework, None)):   # spawn_agent выдачу не передаёт
+    if error or (error := _agents_tool.framework_error(framework, parsed_tools)):
         return error
     pool = int(steps) if str(steps or "").isdigit() else None
     task_id = _launch_worker(_agents_tool.AgentSpec(
-        description=description, device=device, name=name, level="", tools=None,
+        description=description, device=device, name=name, level="", tools=parsed_tools,
         llm_config=await _llm_for_level(_agents_tool.DEFAULT_LEVEL, pool, kind, env) or _current_llm,
         parent_session=session, creator=creator, framework=framework, steps=pool, kind=kind, env=env))
     short_id = task_id[:8]

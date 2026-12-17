@@ -95,6 +95,9 @@ async def guard_message(
 NO_WORKSPACES = "none"   # подсказка судье, когда каталоги рабочих мест не переданы
 
 
+EDIT_ARGS_CHARS = 2400   # для repo_edit судья должен видеть и path, и дифф target/replacement
+
+
 async def guard_tool_call(
     tool_name: str,
     args: dict,
@@ -109,16 +112,17 @@ async def guard_tool_call(
     Вызывается для высокорисковых tools. scope - решение по пути без судьи (gateway/guard_scope.py): True пускает,
     False блокирует, None оставляет судье."""
     if scope is not None and (decided := scope(tool_name, args)) is not None:
-        label = "рабочее место" if decided else "секретный путь"
+        label = "рабочее место" if decided else "защищённый/секретный путь"
         print(f"[Guard/tool] {tool_name} -> {label} -> {'allow' if decided else 'BLOCK'}")
         return decided
     try:
+        limit = EDIT_ARGS_CHARS if tool_name == "repo_edit" else ARGS_CHARS
         resp = await llm_call_fn(
             llm_config,
             model=llm_config["model"],
             messages=[{"role": "user", "content": GUARD_TOOL_PROMPT.format(
                 tool_name=tool_name,
-                args=json.dumps(args, ensure_ascii=False)[:600],
+                args=json.dumps(args, ensure_ascii=False)[:limit],
                 workspaces=workspaces,
             )}],
             max_tokens=5,

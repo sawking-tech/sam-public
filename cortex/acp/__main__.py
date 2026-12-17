@@ -20,11 +20,13 @@ async def _main() -> None:
     from cortex.core.agent_levels import level_source
     from cortex.core.guard_patterns import DANGEROUS_PATTERNS
     from .agent import CortexAgent
-    from .config import from_env
+    from .config import from_env, resolve_repo_root
 
+    cfg = from_env()
     reader, writer = await protocol_streams(source, sink, STDIO_LIMIT_BYTES)
-    agent = CortexAgent(from_env(), get_best_llm, pick_source=source_config, level_source=level_source,
-                         dangerous_patterns=tuple(DANGEROUS_PATTERNS))
+    agent = CortexAgent(cfg, get_best_llm, pick_source=source_config, level_source=level_source,
+                        dangerous_patterns=tuple(DANGEROUS_PATTERNS),
+                        repo_root=resolve_repo_root(cfg, ROOT))
     # SDK: input_stream - куда пишет агент, output_stream - откуда читает
     await acp.run_agent(agent, input_stream=writer, output_stream=reader)
 

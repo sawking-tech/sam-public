@@ -47,6 +47,12 @@
     "uname",
     "ip addr",
     "lsblk",
-    "nvidia-smi"
+    "nvidia-smi",
+    "git status",
+    "git diff",
+    "git log",
+    "git branch",
+    "git show",
+    "git rev-parse"
   ]
 }

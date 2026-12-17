@@ -32,8 +32,8 @@ POLICY_FILE = Path(os.getenv("SAM_TOOL_POLICY", str(DEFAULT_POLICY_FILE)))
 _RULE = re.compile(r"^(?P<tool>[\w*?/.-]+)(?:\((?P<spec>.*)\))?$")
 # Аргументы mcp_call, в которых лежит команда инструмента на ПК (mcp/windows_control_server.py)
 _COMMAND_ARGS = ("command", "script", "program", "path", "url")
-# Инструменты ПК, чья команда - строка оболочки: ask для команды только на чтение становится allow (SAM-127)
-SHELL_TOOLS = ("run_command", "powershell")
+# Инструменты ПК и репо, чья команда - строка оболочки: ask для команды только на чтение становится allow (SAM-127)
+SHELL_TOOLS = ("run_command", "powershell", "repo_exec")
 
 
 class PolicyError(ValueError):
@@ -67,6 +67,8 @@ def subject(tool: str, args: dict) -> str:
         inner = args.get("args") if isinstance(args.get("args"), dict) else {}
         command = next((str(inner[k]) for k in _COMMAND_ARGS if inner.get(k)), "")
         return f"{args.get('tool', '')}:{command}"
+    if tool == "repo_exec":
+        return f"repo_exec:{args.get('command', '')}"
     if tool in ("set_env", "get_env"):
         return str(args.get("key", ""))
     return json.dumps(args, ensure_ascii=False, sort_keys=True)
@@ -86,7 +88,9 @@ class ToolPolicy:
         return action
 
     def _read_only_shell(self, tool: str, args: dict) -> bool:
-        """mcp_call команды оболочки ПК только на чтение (readonly_command): судье не нужна."""
+        """Команда оболочки только на чтение (readonly_command): судье не нужна."""
+        if tool == "repo_exec":
+            return is_read_only(str((args or {}).get("command") or ""), self.read_only)
         if tool != "mcp_call" or args.get("tool") not in SHELL_TOOLS:
             return False
         inner = args.get("args") if isinstance(args.get("args"), dict) else {}

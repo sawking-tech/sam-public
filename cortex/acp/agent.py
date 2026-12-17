@@ -12,6 +12,7 @@ import contextlib
 import contextvars
 import uuid
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import acp
@@ -21,6 +22,7 @@ from acp.schema import AgentCapabilities, Implementation, McpCapabilities, Permi
 from cortex.core import llm_client, provider_transform
 from cortex.core.agent_loop import AgentLoopDeps, run_agent_loop
 from cortex.core.readonly_command import is_read_only
+from cortex.core.repo_tools import CompositeTools, RepoToolbox
 from cortex.core.tool_policy import ALLOW, ASK, DENY, SHELL_TOOLS, ToolPolicy, load_policy
 from cortex.core.text_utils import strip_thinking
 from cortex.core.tool_text_parse import parse_channel_format
@@ -82,7 +84,7 @@ class CortexAgent:
     def __init__(self, cfg: CortexConfig, pick_llm: PickLlm, connect_tools=connect, llm: Any = llm_client,
                  read_only_commands: tuple[str, ...] | None = None, pick_source: PickSource | None = None,
                  level_source: LevelSource = lambda level: "", policy: ToolPolicy | None = None,
-                 dangerous_patterns: tuple[str, ...] | None = None) -> None:
+                 dangerous_patterns: tuple[str, ...] | None = None, repo_root: Path | None = None) -> None:
         self._cfg = cfg
         self._dangerous = tuple(dangerous_patterns or ())   # паттерны опасных команд шлюза: приходят от корня композиции
         self._pick_source, self._level_source = pick_source, level_source
@@ -90,6 +92,10 @@ class CortexAgent:
         # SAM_TOOL_POLICY или поставляемый
         self._rules = policy if policy is not None else load_policy()   # deny шлюза действует и здесь (ключ, set_env)
         self._read_only = self._rules.read_only if read_only_commands is None else read_only_commands
+        self._repo_tools = (
+            RepoToolbox(repo_root, policy=self._rules, dangerous_patterns=self._dangerous)
+            if repo_root is not None else None
+        )
         self._llm = llm
         self._pick_llm = pick_llm
         self._connect_tools = connect_tools
@@ -109,7 +115,9 @@ class CortexAgent:
 
     async def new_session(self, cwd: str, mcp_servers: list | None = None, **kwargs: Any) -> NewSessionResponse:
         stack = contextlib.AsyncExitStack()
-        tools = await self._connect_tools(mcp_servers or [], stack)
+        tools: Any = await self._connect_tools(mcp_servers or [], stack)
+        if self._repo_tools is not None:
+            tools = CompositeTools(tools, self._repo_tools)
         rights = from_meta(kwargs)   # _meta сессии: создатель, выдача, метка (SAM-133)
         full = tools
         if rights.tools is not None:

@@ -11,7 +11,10 @@ import json
 from collections import OrderedDict
 from pathlib import Path
 
+from .repo_tools import is_secret_path, is_write_protected
+
 MCP_CALL = "mcp_call"
+REPO_EDIT_TOOL = "repo_edit"
 WRITE_TOOLS = frozenset({"write_file", "edit_file", "create_directory", "move_file"})
 PATH_KEYS = ("path", "paths", "source", "destination", "file_path")
 SECRET_PARTS = ("data/secrets",)
@@ -61,7 +64,12 @@ def inside_any(path: str, roots: list[Path]) -> bool:
 
 
 def verdict(tool_name: str, args: dict, roots: list[Path]) -> bool | None:
-    """True - обычный вызов без судьи; False - привилегированный (секретный путь); None - решает судья."""
+    """True - обычный вызов без судьи; False - привилегированный (секретный/защищённый путь); None - решает судья."""
+    if tool_name == REPO_EDIT_TOOL:
+        path = str((args or {}).get("path") or "")
+        if is_secret_path(path) or is_write_protected(path):
+            return False
+        return None
     if tool_name != MCP_CALL:
         return None
     inner = _inner_args(args)
@@ -74,11 +82,19 @@ def verdict(tool_name: str, args: dict, roots: list[Path]) -> bool | None:
 
 
 REASON_SECRET = "секретный путь ({path}) закрыт для агента: .env, data/secrets и ключи читает только человек"
+REASON_PROTECTED = "защищённый файл тулбокса или безопасности ({path}) открыт только для чтения"
 REASON_OUTSIDE = "путь {path} вне рабочего места агента: открой место инструментом workspace и пиши в его папке"
 
 
 def refusal_reason(tool_name: str, args: dict, roots: list[Path]) -> str:
     """Причина отказа файловому вызову по пути; пусто - вызов не файловый или причина не в пути (решал судья)."""
+    if tool_name == REPO_EDIT_TOOL:
+        path = str((args or {}).get("path") or "")
+        if is_secret_path(path):
+            return REASON_SECRET.format(path=path)
+        if is_write_protected(path):
+            return REASON_PROTECTED.format(path=path)
+        return ""
     if tool_name != MCP_CALL:
         return ""
     paths = _paths(_inner_args(args))

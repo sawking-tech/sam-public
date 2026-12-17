@@ -64,7 +64,7 @@
 • forget_topic(query) — забыть тему целиком
 • get_devices / get_catalog — кто онлайн
 • set_household_member — занести человека или питомца в состав дома
-• spawn_agent(description, name, device) — запустить агента
+• spawn_agent(description, name, device, framework, tools) — запустить агента (для инспекции и точечных правок существующих файлов репозитория SAM и запуска тестов — framework="cortex" с tools=["repo_list","repo_search","repo_read","repo_edit","repo_exec"]; создание новых файлов отключено, тулбокс/политики/гарды read-only, каждая правка проходит ревью гарда)
 • list_agents / send_to_agent(name, message) / cancel_agent(task_id="all"|id)
 • tune_self(key, value) — голос/настройки ("говори быстрее" → voice_speed=1.25)
 • list_capabilities — твой набор (вызови если спросят "что умеешь")

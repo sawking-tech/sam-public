@@ -29,6 +29,7 @@ from cortex.core import (
     llm_client,
     llm_router,
     provider_transform,
+    repo_tools,
     text_utils,
     tool_policy,
     tool_text_parse,
@@ -166,6 +167,9 @@ class RecoveryToolbox:
         self._logs_dir = logs_dir
         self._probe_gateway = probe_gateway
         self._policy = policy or self._load_policy_safe()
+        self._repo = repo_tools.RepoToolbox(
+            self._repo_root, policy=self._policy, dangerous_patterns=tuple(guard_patterns.DANGEROUS_PATTERNS)
+        )
 
     def _load_policy_safe(self) -> tool_policy.ToolPolicy:
         policy_file = self._repo_root / "gateway" / "tool_policy.json"
@@ -178,7 +182,10 @@ class RecoveryToolbox:
 
     @property
     def tool_names(self) -> list[str]:
-        return ["probe_health", "list_logs", "read_log_tail", "load_skill", "read_file", "run_shell"]
+        return [
+            "probe_health", "list_logs", "read_log_tail", "load_skill", "read_file", "run_shell",
+            *self._repo.names,
+        ]
 
     def schemas(self, names: list[str] | None = None) -> list[dict[str, Any]]:
         allowed = set(names or self.tool_names)
@@ -251,6 +258,7 @@ class RecoveryToolbox:
                 },
             },
         ]
+        all_schemas.extend(self._repo.schemas(self._repo.names))
         return [s for s in all_schemas if s["function"]["name"] in allowed]
 
     async def call(self, name: str, args: dict[str, Any]) -> str:
@@ -293,62 +301,34 @@ class RecoveryToolbox:
                 return f"Скилл {raw_name!r} не найден"
             return skill_path.read_text(encoding="utf-8", errors="replace")[:MAX_FILE_READ_CHARS]
 
+        if name in repo_tools.ALL_REPO_TOOLS:
+            return await self._repo.call(name, args)
+
         if name == "read_file":
-            rel = str(args.get("path") or "").strip()
-            if not rel:
-                return "Ошибка: не указан path"
-            target = (self._repo_root / rel).resolve()
             try:
-                rel_norm = target.relative_to(self._repo_root).as_posix()
-            except ValueError:
-                return "Ошибка: выход за пределы репозитория запрещён"
-            if rel_norm.startswith("data/secrets") or rel_norm.endswith(".env"):
-                return "Ошибка: доступ к секретам запрещён"
+                target, _ = repo_tools.resolve_repo_path(self._repo_root, str(args.get("path") or ""))
+            except ValueError as e:
+                return f"Ошибка: {e}"
             if not target.is_file():
-                return f"Файл {rel!r} не найден"
+                return f"Файл {args.get('path')!r} не найден"
             raw = target.read_text(encoding="utf-8", errors="replace")[:MAX_FILE_READ_CHARS]
             return log_tail.scrub_log_text(raw)
 
         if name == "run_shell":
-            cmd = str(args.get("command") or "").strip()
-            if not cmd:
-                return "Ошибка: пустая команда"
-            # Неотключаемые гарды: паттерны + tool_policy (ADR-030).
-            if _is_dangerous_cmd(cmd):
-                return f"Заблокировано гардом: опасная команда {cmd!r}"
-            decision = self._policy.decide("mcp_call", {"tool": "run_command", "args": {"command": cmd}})
-            if decision == tool_policy.DENY:
-                return f"Заблокировано tool_policy: {cmd!r}"
-            return await asyncio.to_thread(self._exec_shell, cmd)
+            return await self._repo.call("repo_exec", {"command": str(args.get("command") or "")})
 
         return f"Неизвестный инструмент: {name}"
-
-    def _exec_shell(self, cmd: str) -> str:
-        try:
-            proc = subprocess.run(
-                cmd,
-                shell=True,
-                cwd=str(self._repo_root),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=SHELL_TIMEOUT_S,
-                check=False,
-            )
-            combined = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
-            return log_tail.scrub_log_text(f"exit={proc.returncode}\n{combined[:8192]}")
-        except subprocess.TimeoutExpired:
-            return f"Ошибка: команда превысила таймаут {SHELL_TIMEOUT_S} с"
-        except OSError as e:
-            return f"Ошибка запуска команды: {e}"
 
     def build_deps(self, *, llm_client_mod: Any = None) -> agent_loop.AgentLoopDeps:
         impl = {name: (lambda args, _n=name: self.call(_n, args)) for name in self.tool_names}
 
         async def _guard_syntax(tool_name: str, args: dict) -> bool:
-            if tool_name == "run_shell" and _is_dangerous_cmd(str(args.get("command") or "")):
+            if tool_name in ("run_shell", "repo_exec") and _is_dangerous_cmd(str(args.get("command") or "")):
                 return False
+            if tool_name == "repo_edit":
+                path = str((args or {}).get("path") or "")
+                if repo_tools.is_secret_path(path) or repo_tools.is_write_protected(path):
+                    return False
             return True
 
         async def _guard_tool(tool_name: str, args: dict, cfg: dict) -> bool:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 from common.env import parse_int, read
 
@@ -14,6 +15,7 @@ SEARCH_MIN_TOOLS_ENV = "SAM_CORTEX_TOOL_SEARCH_MIN"
 CORE_TOOLS_ENV = "SAM_CORTEX_CORE_TOOLS"
 SEARCH_LIMIT_ENV = "SAM_CORTEX_TOOL_SEARCH_LIMIT"
 LATE_INJECTS_ENV = "SAM_CORTEX_LATE_INJECTS"
+REPO_ROOT_ENV = "SAM_CORTEX_REPO_ROOT"
 
 # Шагов цикла на ход: как у главного хода шлюза (run_agent_loop по умолчанию)
 DEFAULT_MAX_TURNS = 20
@@ -26,6 +28,7 @@ SELF_SOURCE = "acp"
 DEFAULT_PERMISSION_TOOLS = (
     "run_command", "open_terminal", "powershell", "bg_start",
     "write_file", "edit_file", "move_file", "create_directory",
+    "repo_edit", "repo_exec",
     "browser_run_code", "browser_evaluate", "browser_file_upload",
     "git_commit", "git_add", "git_reset", "git_checkout", "git_create_branch",
 )
@@ -51,11 +54,17 @@ class CortexConfig:
     core_tools: tuple[str, ...] = DEFAULT_CORE_TOOLS
     search_limit: int = DEFAULT_SEARCH_LIMIT
     late_injects: int = DEFAULT_LATE_INJECTS
+    repo_root: Path | None = None
+
+
+_DISABLED_ROOT_VALUES = frozenset({"0", "false", "none", "off"})
 
 
 def from_env(environ: dict | None = None) -> CortexConfig:
     env = os.environ if environ is None else environ
     tools = _names(env.get(PERMISSION_TOOLS_ENV), DEFAULT_PERMISSION_TOOLS)
+    raw_root = (env.get(REPO_ROOT_ENV) or "").strip()
+    repo_root = Path(raw_root).resolve() if raw_root and raw_root.lower() not in _DISABLED_ROOT_VALUES else None
     return CortexConfig(
         max_turns=read(MAX_TURNS_ENV, DEFAULT_MAX_TURNS, parse_int, environ=env),
         llm_task=(env.get(TASK_ENV) or DEFAULT_TASK).strip(),
@@ -64,7 +73,19 @@ def from_env(environ: dict | None = None) -> CortexConfig:
         core_tools=_names(env.get(CORE_TOOLS_ENV), DEFAULT_CORE_TOOLS),
         search_limit=read(SEARCH_LIMIT_ENV, DEFAULT_SEARCH_LIMIT, parse_int, environ=env),
         late_injects=read(LATE_INJECTS_ENV, DEFAULT_LATE_INJECTS, parse_int, environ=env),
+        repo_root=repo_root,
     )
+
+
+def resolve_repo_root(cfg: CortexConfig, default_root: Path, environ: dict | None = None) -> Path | None:
+    """Корень репозитория для встроенного тулбокса Cortex; off/none/0 отключает."""
+    env = os.environ if environ is None else environ
+    raw = (env.get(REPO_ROOT_ENV) or "").strip()
+    if raw.lower() in _DISABLED_ROOT_VALUES:
+        return None
+    if cfg.repo_root is not None:
+        return cfg.repo_root
+    return Path(default_root).resolve()
 
 
 def _names(raw: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
