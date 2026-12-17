@@ -28,9 +28,9 @@
       --purple: var(--muted); --yellow: var(--amber);
     }
 
-    /* Лента, ввод и вкладки панели - свои отступы; шкала 13 (служебное) / 15 (реплики) / 17 (каркас) */
-    .mon, .mon * { margin: 0; padding: 0; }
-    .mon { font-size: 13px; line-height: 1.4; }
+    /* Лента и ввод - свои отступы; кнопки и поля каркаса (.sam-btn, .sam-field) не трогаем */
+    .mon { font-size: 13px; line-height: 1.45; }
+    #mon, #mon .ev, #mon .ev-result, #mon .ev-body, #mon .task-section { margin: 0; }
     code, pre, .text-note, .llm-req-msg pre { font-family: var(--font-num); }
 
     /* Колонка каркаса на высоту окна: лента прокручивается внутри, ввод снизу; линии колонки сплошные */
@@ -42,10 +42,16 @@
     /* отладка: запросы к модели, рассуждения, пустые и фоновые вызовы - по флажку во вкладке «Фильтр» */
     body:not(.show-debug) .ev-debug { display: none; }   /* показ - своей раскладкой строки, без отката к браузерной */
 
-    /* В полосе: статус по центру, связь, счётчик, задачи и STOP справа */
-    .mon-status { display: inline-flex; gap: 14px; align-items: center; min-width: 0; }
-    .mon-status > * { overflow: hidden; text-overflow: ellipsis; }
-    #main-model, #history-off { flex: none; }   /* «кто ведёт» короткое и главное - не сжимается, многоточие у строки сжатия */
+    /* В полосе: лаконичные пилюли статуса по центру, связь, счётчик, задачи и STOP справа */
+    .mon-status { display: inline-flex; gap: 8px; align-items: center; min-width: 0; }
+    .mon-status > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .status-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 999px;
+      font-size: 12px; line-height: 1.4; border: 1px solid var(--line); background: var(--panel); color: var(--text); flex: none; }
+    .status-pill.dim { color: var(--muted); background: transparent; max-width: 240px; }
+    .status-pill.warn { border-color: var(--amber); color: var(--amber); }
+    .status-pill.bad { border-color: var(--alarm); color: var(--alarm); }
+    .status-pill[hidden], #compression[hidden], #history-off[hidden] { display: none; }
+    #main-model, #history-off { flex: none; }
     #conn { display: inline-flex; align-items: center; gap: 8px; }
     #ev-count { color: var(--muted); }
     .bar-btn, .stop-btn { height: 34px; padding: 0 10px; border-radius: var(--radius-sam); font: inherit;
@@ -83,9 +89,18 @@
     .ev-body pre, .ev-body code, .ev-res-body pre { max-width: 100%; white-space: pre-wrap; word-break: break-word;
       overflow-wrap: anywhere; }
     /* реплики крупнее и просторнее, служебное плотнее и тише */
-    .ev.ev-talk { padding: 8px 0; }
+    .ev.ev-talk { padding: 10px 0; }
     .ev.ev-talk .ev-ts { padding-top: 3px; }
-    .ev.ev-talk .ev-body { font-size: 15px; line-height: 1.5; color: var(--text); max-width: 80ch; }
+    .ev.ev-talk .ev-body { font-size: 15px; line-height: 1.55; color: var(--text); max-width: 78ch; }
+    .ev:not(.ev-talk) { opacity: 0.78; font-size: 12.5px; }
+    .ev:not(.ev-talk):hover { opacity: 1; }
+    .sam-flag-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0;
+      font-size: 12.5px; border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent); }
+    .sam-flag-row:last-child { border-bottom: 0; }
+    .sam-flag-dot { display: inline-block; width: 7px; height: 7px; border-radius: 999px; margin-right: 6px; background: var(--ice); }
+    .sam-flag-dot.off { background: var(--muted); opacity: 0.45; }
+    .sam-switch.is-disabled, .sam-field.is-disabled { opacity: 0.52; }
+    .sam-flag-hint { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
 
     .ev-result { display: grid; grid-template-columns: 62px 3px minmax(0, 1fr); column-gap: 10px; padding: 0 0 2px; }
     .ev-result .ev-hook { grid-column: 2; font-size: 0; }
@@ -274,11 +289,13 @@
 </head>
 <body>
 
-<!-- в полосу каркаса (statusbar/tools ниже переносит скрипт): статус по центру, связь, счётчик и STOP справа -->
+<!-- в полосу каркаса (statusbar/tools ниже переносит скрипт): чистые пилюли по центру, связь, счётчик и STOP справа -->
 <span class="mon-status" id="mon-status">
-  <span id="main-model" title="Основная модель SAM: кто ведёт ход сейчас (SAM-91)">ведёт: …</span>
-  <span id="compression" title="Сжатие истории по сессиям из /health (SAM-97)"></span>
-  <span id="history-off" class="t-red" hidden title="Настройки: «Отладка: не сохранять историю»">история не сохраняется</span>
+  <span id="main-model" class="status-pill" title="Активная модель SAM">…</span>
+  <span id="disabled-mods" class="status-pill dim" hidden title="Модули, выключенные в настройках (config/features.json / .env)"></span>
+  <span id="cortex-sup" class="status-pill warn" hidden title="Статус автономного надзора CortexSup (/sam/stand/recovery)"></span>
+  <span id="compression" class="status-pill dim" hidden title="Сжатие истории по сессиям из /health"></span>
+  <span id="history-off" class="status-pill bad" hidden title="Настройки: «Отладка: не сохранять историю»">история выкл</span>
 </span>
 <span id="mon-tools" style="display:contents">
   <span id="conn" title="Связь монитора со шлюзом"><span id="conn-dot" class="sam-live"></span><span id="conn-lbl">нет связи</span>

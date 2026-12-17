@@ -168,10 +168,9 @@ body.wide #sam-content .wrap { width: auto; margin-left: 0; }
 
 /* вкладки панели: подчёркивание переезжает к выбранной (transform) */
 .sam-tabbed { display: grid; gap: 10px; }
-.sam-tabs { position: relative; display: flex; gap: 2px; border-bottom: 1px solid var(--line); overflow-x: auto;
-  scrollbar-width: none; }
-.sam-tab { flex: none; padding: 0.35rem 0.6rem 0.5rem; border: 0; background: none; color: var(--muted); font: inherit;
-  font-size: 15px; cursor: pointer; transition: color var(--dur-fast) var(--ease-out); }
+.sam-tabs { position: relative; display: flex; flex-wrap: wrap; gap: 2px 4px; border-bottom: 1px solid var(--line); }
+.sam-tab { flex: none; padding: 0.35rem 0.5rem 0.45rem; border: 0; background: none; color: var(--muted); font: inherit;
+  font-size: 13.5px; cursor: pointer; transition: color var(--dur-fast) var(--ease-out); }
 .sam-tab:hover, .sam-tab[aria-selected="true"] { color: var(--text); }
 .sam-tab-line { position: absolute; left: 0; bottom: -1px; width: 1px; height: 2px; background: var(--focus);
   transform-origin: 0 0; transition: transform var(--dur-panel) var(--ease-spring); }

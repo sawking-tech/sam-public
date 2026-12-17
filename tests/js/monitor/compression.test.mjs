@@ -46,10 +46,10 @@ test('progress and done', () => {
 });
 
 test('summary: model tags dropped, roles named for people', () => {
-  assert.equal(cleanSummary('user: привет <think>x</think> assistant: да'), 'Человек: привет x SAM: да');
+  assert.equal(cleanSummary('user: привет <think>x</think> assistant: да'), 'Пользователь: привет x SAM: да');
   const s = summaryLine({time_range: '10:00-11:00', content: 'user: <b>'});
   assert.equal(s.mark, '⊡');
-  assert.ok(s.html.includes('[сжато 10:00-11:00]') && s.html.includes('Человек: '));
+  assert.ok(s.html.includes('[сжато 10:00-11:00]') && s.html.includes('Пользователь: '));
 });
 
 test('error and waiting lines', () => {

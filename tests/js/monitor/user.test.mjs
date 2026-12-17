@@ -13,7 +13,7 @@ test('user line: owner by default, command with a slash mark', () => {
   const plain = userLine({content: '<b>свет</b>'});
   assert.equal(plain.mark, '👤');
   assert.equal(plain.dot, 'dot-amber');
-  assert.ok(plain.html.includes('человек:') && plain.html.includes('&lt;b&gt;свет&lt;/b&gt;'));
+  assert.ok(plain.html.includes('Пользователь:') && plain.html.includes('&lt;b&gt;свет&lt;/b&gt;'));
   const cmd = userLine({content: '/drift-guard', who: 'человек', command: true});
   assert.equal(cmd.mark, '/');
   assert.ok(cmd.html.includes('человек · команда:'));

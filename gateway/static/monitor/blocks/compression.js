@@ -63,7 +63,7 @@ export function compressionWaitingLine(ev) {
 // сжатая история хранит реплики с ролями и мета-тегами модели: человеку - текст с подписью, без тегов
 export function cleanSummary(text) {
   return String(text || '').replace(/<\/?[a-z_]+>/gi, '')
-    .replace(/\bassistant:\s*/g, 'SAM: ').replace(/\buser:\s*/g, 'Человек: ');
+    .replace(/\bassistant:\s*/g, 'SAM: ').replace(/\buser:\s*/g, 'Пользователь: ');
 }
 
 export const SUMMARY_MARK = '⊡', SUMMARY_DOT = 'dot-muted';

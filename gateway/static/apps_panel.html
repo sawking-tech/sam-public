@@ -15,7 +15,10 @@
   /* Домашний экран приложений: плитка - миниатюра страницы, имя под ней, живая точка состояния. Подробности,
      настройки и удаление - в панели каркаса по шестерёнке. Цвета, шрифт, кнопки и поля - каркаса (sam.css). */
   .home { padding-block: 1.6rem 3rem; min-height: calc(100dvh - var(--barh)); }
-  .home .lead { color: var(--muted); margin: 0 0 1.6rem; }
+  .home .lead { color: var(--muted); margin: 0 0 1.2rem; }
+  .runtime-note { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; margin: 0 0 1.4rem;
+    border-radius: var(--radius-sam); border: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 13px; }
+  .runtime-note[hidden] { display: none; }
   .row { display: grid; gap: 1.6rem 1.2rem; grid-template-columns: repeat(auto-fill, minmax(min(190px, 40vw), 1fr));
          margin: 0 0 2.2rem; padding: 0; list-style: none; }
   .row-title { font-size: 15px; font-weight: 500; color: var(--muted); margin: 0 0 0.8rem; }
@@ -87,6 +90,7 @@
 <main class="wrap home sam-grid">
   <h1 class="sam-h1">Приложения</h1>
   <p class="lead">Страницы, которые SAM сделала по просьбе, и её встроенные приложения.</p>
+  <p class="runtime-note" id="docker-off-note" hidden>Docker выключен в настройках (dep:docker) — доступны встроенные и статические приложения.</p>
   <h2 class="row-title" id="pinned-title">Закреплённые</h2>
   <ul class="row" id="pinned" aria-labelledby="pinned-title"></ul>
   <h2 class="row-title" id="rest-title" hidden>Остальные</h2>
@@ -346,6 +350,11 @@ function deleteBlock(a, done) {
 
 render();                      // скрипт в конце body: разметка уже есть, плитки - в первом кадре
 data.apps.forEach(ping);
+fetch('/sam/features').then((r) => (r.ok ? r.json() : null)).then((snap) => {
+  const dockerDep = (snap && snap.dependencies || []).find((d) => d.key === 'docker');
+  const note = document.getElementById('docker-off-note');
+  if (note && dockerDep) note.hidden = !!dockerDep.enabled;
+}).catch(() => {});
 setInterval(load, POLL_MS);
 </script>
 </body>

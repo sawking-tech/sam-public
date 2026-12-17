@@ -10,8 +10,8 @@ const PERSIST_TOOLS = new Set([
   'tune_self', 'set_env',
   'create_task',
 ]);
-// вызовы без действия для человека: пустой ход и фоновая сверка скиллов (workflow skills-sync) - в отладку
-const DEBUG_TOOLS = new Set(['noop', 'sync_skills']);
+// фоновые служебные вызовы (не живой диалог) - в отладку (#66)
+const DEBUG_TOOLS = new Set(['noop', 'sync_skills', 'dialogue_context', 'update_dialogue_notes']);
 
 // Строка вызова; debug - вызов прячется в отладку
 export function callLine(ev) {
