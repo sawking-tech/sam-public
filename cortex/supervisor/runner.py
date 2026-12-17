@@ -724,6 +724,7 @@ class SupervisorRunner:
             reset_halt=reset_halt,
             now=now,
         )
+        prev_state = self.fsm.state
         tr = transition(self.fsm, sig, self._cfg)
         self.fsm = tr.next_ctx
         self._last_reason = proof.reason
@@ -753,18 +754,23 @@ class SupervisorRunner:
 
             elif eff == Effect.HALT_NEEDS_HUMAN:
                 clear_recovery_lease(self._bus_dir)
-                self._append_audit(
-                    {
-                        "type": "halted_needs_human",
-                        "incident_id": self.incident_id,
-                        "at": now,
-                        "reason": proof.reason,
-                        "tamper": tamper,
-                        "anomalies": [a.code for a in perimeter_anomalies],
-                    },
-                    bus_ok=bus_ok,
-                )
-                self._log(f"[cortex-supervisor] HALTED (нужен человек): {proof.reason}")
+                # Не дублируем запись в аудит на каждом тике, если уже находимся в HALTED
+                if prev_state != SupervisorState.HALTED:
+                    self._append_audit(
+                        {
+                            "type": "halted_needs_human",
+                            "incident_id": self.incident_id,
+                            "at": now,
+                            "reason": proof.reason,
+                            "tamper": tamper,
+                            "anomalies": [a.code for a in perimeter_anomalies],
+                        },
+                        bus_ok=bus_ok,
+                    )
+                    self._log(
+                        f"[cortex-supervisor] Остановлен до ручного сброса "
+                        f"(python -m cortex.supervisor --reset-halt): {proof.reason}"
+                    )
 
             elif eff == Effect.RESTART_SUPERVISOR:
                 self._log("[cortex-supervisor] stand_watch не отвечает при зелёном шлюзе — перезапускаю")

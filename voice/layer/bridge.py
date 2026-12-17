@@ -173,6 +173,12 @@ class OwnReplies:
         return {"type": "spoken", "id": key, "sentences": [{"text": text, "status": status}]}
 
 
+def _log(msg: str) -> None:
+    """Строка в лог моста с локальным временем HH:MM:SS для интервала повторов в /logs."""
+    ts = time.strftime("%H:%M:%S")
+    print(f"{ts} [мост] {msg}", flush=True)
+
+
 async def run_bridge(d: Path, url: str = GATEWAY_URL, session: str = SESSION) -> None:
     """Переподключаться к gateway, пока процесс жив: мост во вкладке с автоподъёмом."""
     import websockets
@@ -185,14 +191,14 @@ async def run_bridge(d: Path, url: str = GATEWAY_URL, session: str = SESSION) ->
     while True:
         try:
             async with websockets.connect(url, additional_headers=auth_headers()) as ws:
-                print(f"[мост] gateway {url}, сессия {session}", flush=True)
+                _log(f"gateway {url}, сессия {session}")
                 link["up"] = True
                 try:
                     await _serve(ws, d, phrases, session)
                 finally:
                     link["up"] = False
         except Exception as exc:  # сеть или gateway: строка и повтор
-            print(f"[мост] нет связи с gateway ({exc}); повтор через {RECONNECT_S:g} с", flush=True)
+            _log(f"нет связи с gateway ({exc}); повтор через {RECONNECT_S:g} с")
             await asyncio.sleep(RECONNECT_S)
 
 

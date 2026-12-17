@@ -34,6 +34,9 @@
   .log-err { color: var(--alarm); }
   .log-warn { color: var(--amber); }
   .log-bus { color: var(--ice); }
+  .log-dup { display: inline-block; margin-left: 8px; padding: 0 7px; border-radius: 999px;
+    font-size: 11px; border: 1px solid var(--amber); color: var(--amber); background: color-mix(in srgb, var(--amber) 10%, transparent); }
+  .dedup-lbl { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); cursor: pointer; user-select: none; }
 
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 1rem; }
   .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sam); padding: 12px 14px; }
@@ -77,6 +80,7 @@
     <div class="controls">
       <div class="file-pills" id="log-files"></div>
       <input type="search" class="filter-inp" id="log-filter" placeholder="Фильтр строк (ERROR, Bus, Tool…)">
+      <label class="dedup-lbl"><input type="checkbox" id="log-dedup" checked> Сворачивать повторы</label>
     </div>
     <div class="log-box" id="log-content">Загрузка…</div>
   </section>
@@ -121,20 +125,51 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
   });
 });
 
+const TS_RE = /^(?:\[?(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?|\d{2}:\d{2}:\d{2})\]?\s+)/;
+
+function splitLineTs(line) {
+  const m = line.match(TS_RE);
+  if (!m) return { ts: '', body: line };
+  const raw = m[1];
+  const hhmmss = raw.length >= 19 ? raw.slice(11, 19) : raw.slice(0, 8);
+  return { ts: hhmmss, body: line.slice(m[0].length) };
+}
+
+function collapseRepeats(lines) {
+  const groups = [];
+  for (const line of lines) {
+    const { ts, body } = splitLineTs(line);
+    const prev = groups[groups.length - 1];
+    if (prev && prev.body === body) {
+      prev.count += 1;
+      if (ts) prev.lastTs = ts;
+    } else {
+      groups.push({ line, body, firstTs: ts, lastTs: ts, count: 1 });
+    }
+  }
+  return groups;
+}
+
 function renderLogLines() {
   const q = document.getElementById('log-filter').value.trim().toLowerCase();
+  const dedup = document.getElementById('log-dedup').checked;
   const box = document.getElementById('log-content');
   const filtered = q ? rawLogLines.filter((l) => l.toLowerCase().includes(q)) : rawLogLines;
   if (!filtered.length) { box.textContent = 'Нет строк.'; return; }
-  box.innerHTML = filtered.map((line) => {
+  const items = dedup ? collapseRepeats(filtered) : filtered.map((line) => ({ line, count: 1, firstTs: '', lastTs: '' }));
+  box.innerHTML = items.map(({ line, count, firstTs, lastTs }) => {
     const cls = /error|exception|traceback|fail/i.test(line) ? 'log-err'
-      : /warn|timeout|halted/i.test(line) ? 'log-warn'
+      : /warn|timeout|halted|остановлен/i.test(line) ? 'log-warn'
       : /\[bus\]|\[tool\]/i.test(line) ? 'log-bus' : '';
-    return cls ? `<span class="${cls}">${esc(line)}</span>` : esc(line);
+    const range = firstTs && lastTs && firstTs !== lastTs ? `${firstTs}–${lastTs} · ` : '';
+    const badge = count > 1 ? `<span class="log-dup" title="Повторялось подряд ${count} раз">${range}×${count}</span>` : '';
+    const text = cls ? `<span class="${cls}">${esc(line)}</span>` : esc(line);
+    return text + badge;
   }).join('\n');
   box.scrollTop = box.scrollHeight;
 }
 document.getElementById('log-filter').addEventListener('input', renderLogLines);
+document.getElementById('log-dedup').addEventListener('change', renderLogLines);
 
 async function loadLogFile(name) {
   activeLog = name;
@@ -198,27 +233,51 @@ async function loadTokens() {
   }
 }
 
+const STATE_LABELS = {
+  green: 'В норме',
+  degraded: 'Деградация',
+  degraded_supervisor: 'Сбой надзора',
+  recovering: 'Восстановление',
+  halted: 'Остановлен',
+  stopped: 'Выключен',
+};
+
+const AUDIT_LABELS = {
+  lease_granted: 'Аварийная аренда выдана',
+  lease_revoked: 'Аварийная аренда снята',
+  halted_needs_human: 'Остановлен до сброса',
+  halt_reset: 'Сброс остановки',
+  mission_failed: 'Сбой восстановления',
+  mission_succeeded: 'Восстановление успешно',
+};
+
 async function loadRecovery() {
   try {
     const r = await fetch('/sam/stand/recovery');
     const d = await r.json();
-    const st = String(d.state || 'unknown');
+    const st = String(d.state || 'unknown').toLowerCase();
+    const stLabel = STATE_LABELS[st] || st;
     const stCls = st === 'green' ? 'ok' : st === 'halted' ? 'bad' : 'warn';
     document.getElementById('rec-kpis').innerHTML = `
-      <div class="kpi"><div class="kpi-lbl">Состояние FSM</div><div class="kpi-val ${stCls}">${esc(st)}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Состояние надзора</div><div class="kpi-val ${stCls}" title="${esc(st)}">${esc(stLabel)}</div></div>
       <div class="kpi"><div class="kpi-lbl">Цепочка SHA-256</div><div class="kpi-val ${d.audit_chain_ok ? 'ok' : 'bad'}">${d.audit_chain_ok ? 'цела' : 'нарушена'}</div></div>
       <div class="kpi"><div class="kpi-lbl">Записей аудита</div><div class="kpi-val">${d.audit_total || 0}</div></div>
-      <div class="kpi"><div class="kpi-lbl">BreakGlassLease</div><div class="kpi-val">${d.lease && d.lease.active ? 'активен' : 'нет'}</div></div>`;
+      <div class="kpi"><div class="kpi-lbl">Аварийная аренда</div><div class="kpi-val">${d.lease && d.lease.active ? 'активна' : 'нет'}</div></div>`;
     const tbody = document.getElementById('rec-audit');
     const items = (d.recent_audit || []).slice().reverse();
     if (!items.length) { tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">Аудит пуст</td></tr>'; return; }
-    tbody.innerHTML = items.map((a) => `<tr>
+    tbody.innerHTML = items.map((a) => {
+      const code = String(a.type || '');
+      const label = AUDIT_LABELS[code] || code;
+      const bad = code.includes('fail') || code.includes('halt') && code !== 'halt_reset';
+      return `<tr>
       <td class="num">${a.seq ?? ''}</td>
-      <td><span class="badge ${String(a.type).includes('fail') || String(a.type).includes('halt') ? 'bad' : 'ok'}">${esc(a.type)}</span></td>
+      <td><span class="badge ${bad ? 'bad' : 'ok'}" title="${esc(code)}">${esc(label)}</span></td>
       <td>${esc(a.mission_id || a.incident_id || '')}</td>
       <td>${esc(a.outcome || a.reason || '')}</td>
       <td class="num" title="${esc(a.hash || '')}">${esc(String(a.hash || '').slice(0, 12))}…</td>
-    </tr>`).join('');
+    </tr>`;
+    }).join('');
   } catch (e) {
     document.getElementById('rec-audit').innerHTML = `<tr><td colspan="5" class="log-err">${esc(e)}</td></tr>`;
   }

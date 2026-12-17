@@ -2979,7 +2979,11 @@ async def _impl_create_task(
     asked = device
     device = _resolve_device(device)
     if not device:
-        return f"Устройство '{asked}' не найдено. Нет online устройств."
+        from . import catalog as cat
+        if not asked:
+            device = cat.LOCAL_DEVICE
+        else:
+            return f"Устройство '{asked}' не найдено. Нет online устройств."
 
     # creator: главный агент = "orchestrator", иначе если есть worker_session_var
     # — то задачу создал воркер (chain-task).
@@ -3046,20 +3050,18 @@ def _own_idle_task(name: str, device: str, session: str) -> dict | None:
 
 
 def _resolve_device(device: str | None) -> str | None:
-    """Устройство воркера: указанное, если есть в каталоге, иначе первое online; если online нет — локальная машина."""
+    """Устройство воркера: указанное, если есть в каталоге, иначе первое online; None - online нет."""
     from . import catalog as cat
-    requested = (device or "").strip()
-    if not requested:
+    if not device:
         online_list = cat.get_online_devices(_db)
-        return online_list[0]["name"] if online_list else cat.LOCAL_DEVICE
-    if cat.get(_db, "device", requested):
-        return requested
+        device = online_list[0]["name"] if online_list else cat.LOCAL_DEVICE
+    if cat.get(_db, "device", device):
+        return device
     online = cat.get_online_devices(_db)
     if not online:
-        # Локальный воркер не требует удалённого client_agent в каталоге
-        return cat.LOCAL_DEVICE if requested.lower() in (cat.LOCAL_DEVICE.lower(), "local", "default", "voice") else None
+        return None
     # Auto-fallback на первый online вместо ошибки — частый кейс, когда LLM передала session_id вместо device-name
-    print(f"[Task] device '{requested}' not in catalog, fallback to '{online[0]['name']}'")
+    print(f"[Task] device '{device}' not in catalog, fallback to '{online[0]['name']}'")
     return online[0]["name"]
 
 

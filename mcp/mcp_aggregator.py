@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import sys
+import time
 import argparse
 import logging
 from contextlib import AsyncExitStack
@@ -256,6 +257,11 @@ async def _mcp_spinner() -> None:
         await asyncio.sleep(READY_POLL_S)
     servers = [s for s in _aggregator.servers if s.tools]
     total = sum(len(s.tools) for s in servers)
+    if not sys.stdout.isatty():
+        # Вывод в файл лога (не TTY): никаких кадров анимации с \r — одна спокойная строка
+        summary = SEPARATOR.join(f"{s.name}: {', '.join(s.tools.keys())}" for s in servers)
+        print(f"{time.strftime('%H:%M:%S')} [MCP] Ready: {total} tools [ {summary} ]", flush=True)
+        return
     contents = {s.name: "  ".join(s.tools.keys()) + "   " for s in servers}
     offsets = {s.name: 0 for s in servers}
     i = 0

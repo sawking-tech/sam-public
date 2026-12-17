@@ -1461,8 +1461,10 @@ async def stand_tokens(limit: int = 40):
     rows: list[dict] = []
     if _db is not None:
         try:
-            docs = list(_db["_token_usage"].find({}, sort=[("timestamp", -1)], limit=n))
-            for d in docs:
+            since = datetime.utcnow() - timedelta(days=7)
+            docs = list(_token_usage_repo_for(_db).rows_since(since))
+            docs.sort(key=lambda d: str(d.get("timestamp") or ""), reverse=True)
+            for d in docs[:n]:
                 ts = d.get("timestamp")
                 rows.append({
                     "ts": ts.isoformat() if hasattr(ts, "isoformat") else str(ts or ""),

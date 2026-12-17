@@ -91,8 +91,8 @@ def test_pinned_apps_follow_the_builtins_in_the_nav_newest_first(tmp_path):
         apps.save(tmp_path, apps.Manifest(id=app_id, name=app_id[0], command="c", host_port=18400, created=created,
                                           slug=app_id[0], pinned=pinned))
     items = shell_config.nav(tmp_path, 8000)
-    assert [i["key"] for i in items] == ["apps", "monitor", "b", "a"]
-    assert items[2] == {"key": "b", "name": "b", "port": 8000, "path": "/apps/b", "pinned": True}
+    assert [i["key"] for i in items] == ["apps", "monitor", "logs", "b", "a"]
+    assert items[3] == {"key": "b", "name": "b", "port": 8000, "path": "/apps/b", "pinned": True}
 
 
 def panel(tmp_path):
