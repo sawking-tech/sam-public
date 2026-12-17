@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SAM / логи и траектория</title>
+<link rel="preload" href="/static/shell/fonts/onest-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/static/shell/shell.css">
+<link rel="stylesheet" href="/static/shell/sam.css">
+<script src="/shell/config.js"></script>
+<script src="/static/shell/boot.js"></script>
+<script src="/static/shell/shell.js" defer data-page="logs"></script>
+<style>
+  .logs-page { padding-block: 1.4rem 2.6rem; min-height: calc(100dvh - var(--barh)); display: flex; flex-direction: column; gap: 1.2rem; }
+  .logs-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 0.8rem; }
+  .logs-head p { margin: 0.25rem 0 0; color: var(--muted); font-size: 14px; }
+  .tabs-bar { display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid var(--line); padding-bottom: 8px; }
+  .tab-btn { padding: 6px 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel);
+    color: var(--muted); font: inherit; font-size: 13.5px; cursor: pointer; transition: border-color .15s, color .15s; }
+  .tab-btn:hover { color: var(--text); border-color: var(--ice); }
+  .tab-btn.active { color: var(--text); border-color: var(--ice); background: color-mix(in srgb, var(--ice) 12%, var(--panel)); font-weight: 600; }
+
+  .pane[hidden] { display: none; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 0.9rem; }
+  .file-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+  .file-pill { padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: none;
+    color: var(--muted); font: inherit; font-size: 12.5px; cursor: pointer; }
+  .file-pill.active { color: var(--text); border-color: var(--amber); background: color-mix(in srgb, var(--amber) 12%, transparent); }
+  .filter-inp { flex: 1; min-width: 180px; max-width: 320px; padding: 5px 10px; border-radius: var(--radius-sam);
+    border: 1px solid var(--line); background: var(--panel); color: var(--text); font: inherit; font-size: 13px; }
+  .log-box { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sam);
+    padding: 12px 14px; font-family: var(--font-num); font-size: 12.5px; line-height: 1.5;
+    max-height: 62dvh; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+  .log-err { color: var(--alarm); }
+  .log-warn { color: var(--amber); }
+  .log-bus { color: var(--ice); }
+
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 1rem; }
+  .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sam); padding: 12px 14px; }
+  .kpi-lbl { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .kpi-val { font-family: var(--font-num); font-variant-numeric: tabular-nums; font-size: 22px; font-weight: 600; color: var(--text); }
+  .kpi-val.ok { color: var(--ice); }
+  .kpi-val.bad { color: var(--alarm); }
+  .kpi-val.warn { color: var(--amber); }
+
+  .tbl-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-sam); background: var(--panel); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }
+  th { font-weight: 600; color: var(--muted); font-size: 12px; white-space: nowrap; }
+  td.num { font-family: var(--font-num); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+  tr:last-child td { border-bottom: 0; }
+  .bar-bg { display: inline-block; width: 56px; height: 6px; border-radius: 999px; background: var(--line); vertical-align: middle; margin-right: 6px; overflow: hidden; }
+  .bar-fill { display: block; height: 100%; background: var(--ice); }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; border: 1px solid var(--line); }
+  .badge.ok { border-color: var(--ice); color: var(--ice); }
+  .badge.bad { border-color: var(--alarm); color: var(--alarm); }
+  .badge.warn { border-color: var(--amber); color: var(--amber); }
+</style>
+</head>
+<body>
+<main class="wrap logs-page">
+  <div class="logs-head">
+    <div>
+      <h1 class="sam-h1" style="margin:0">Логи и траектория</h1>
+      <p>Логи сервисов, попадание в KV-кэш и аудит автономного надзора CortexSup.</p>
+    </div>
+    <button type="button" class="sam-btn" id="btn-refresh">Обновить</button>
+  </div>
+
+  <div class="tabs-bar" role="tablist">
+    <button type="button" class="tab-btn active" data-tab="service-logs">Логи сервисов</button>
+    <button type="button" class="tab-btn" data-tab="tokens">Токены и KV-кэш</button>
+    <button type="button" class="tab-btn" data-tab="recovery">Надзор CortexSup</button>
+  </div>
+
+  <section class="pane" id="pane-service-logs">
+    <div class="controls">
+      <div class="file-pills" id="log-files"></div>
+      <input type="search" class="filter-inp" id="log-filter" placeholder="Фильтр строк (ERROR, Bus, Tool…)">
+    </div>
+    <div class="log-box" id="log-content">Загрузка…</div>
+  </section>
+
+  <section class="pane" id="pane-tokens" hidden>
+    <div class="cards" id="token-kpis"></div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr><th>Время</th><th>Сессия</th><th>Роль</th><th>Модель</th><th class="num">Вход</th><th class="num">KV-кэш</th><th class="num">Выход</th><th class="num">Задержка</th></tr>
+        </thead>
+        <tbody id="token-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="pane" id="pane-recovery" hidden>
+    <div class="cards" id="rec-kpis"></div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr><th>#</th><th>Событие</th><th>Миссия / Инцидент</th><th>Причина / Итог</th><th>SHA-256</th></tr>
+        </thead>
+        <tbody id="rec-audit"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let activeTab = 'service-logs';
+let activeLog = '';
+let rawLogLines = [];
+
+document.querySelectorAll('.tab-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    activeTab = btn.dataset.tab;
+    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.pane').forEach((p) => { p.hidden = p.id !== 'pane-' + activeTab; });
+    refreshActive();
+  });
+});
+
+function renderLogLines() {
+  const q = document.getElementById('log-filter').value.trim().toLowerCase();
+  const box = document.getElementById('log-content');
+  const filtered = q ? rawLogLines.filter((l) => l.toLowerCase().includes(q)) : rawLogLines;
+  if (!filtered.length) { box.textContent = 'Нет строк.'; return; }
+  box.innerHTML = filtered.map((line) => {
+    const cls = /error|exception|traceback|fail/i.test(line) ? 'log-err'
+      : /warn|timeout|halted/i.test(line) ? 'log-warn'
+      : /\[bus\]|\[tool\]/i.test(line) ? 'log-bus' : '';
+    return cls ? `<span class="${cls}">${esc(line)}</span>` : esc(line);
+  }).join('\n');
+  box.scrollTop = box.scrollHeight;
+}
+document.getElementById('log-filter').addEventListener('input', renderLogLines);
+
+async function loadLogFile(name) {
+  activeLog = name;
+  document.querySelectorAll('.file-pill').forEach((b) => b.classList.toggle('active', b.dataset.name === name));
+  const box = document.getElementById('log-content');
+  try {
+    const r = await fetch(`/sam/stand/logs/${encodeURIComponent(name)}?lines=180`);
+    const d = await r.json();
+    rawLogLines = String(d.tail || d.content || '').split(/\r?\n/).filter(Boolean);
+    renderLogLines();
+  } catch (e) {
+    box.textContent = 'Не удалось прочитать лог: ' + e;
+  }
+}
+
+async function loadLogsList() {
+  const wrap = document.getElementById('log-files');
+  try {
+    const r = await fetch('/sam/stand/logs');
+    const d = await r.json();
+    const names = (d.logs || d.files || []).map((x) => (typeof x === 'string' ? x : x.name)).filter(Boolean);
+    if (!names.length) { wrap.textContent = 'Логов пока нет'; return; }
+    if (!activeLog || !names.includes(activeLog)) activeLog = names.includes('gateway') ? 'gateway' : names[0];
+    wrap.innerHTML = names.map((n) => `<button type="button" class="file-pill${n === activeLog ? ' active' : ''}" data-name="${esc(n)}">${esc(n)}</button>`).join('');
+    wrap.querySelectorAll('.file-pill').forEach((b) => b.addEventListener('click', () => loadLogFile(b.dataset.name)));
+    await loadLogFile(activeLog);
+  } catch (e) {
+    document.getElementById('log-content').textContent = 'Ошибка загрузки списка логов: ' + e;
+  }
+}
+
+async function loadTokens() {
+  try {
+    const r = await fetch('/sam/stand/tokens?limit=50');
+    const d = await r.json();
+    const s = d.summary || {};
+    document.getElementById('token-kpis').innerHTML = `
+      <div class="kpi"><div class="kpi-lbl">Вызовов (выборка)</div><div class="kpi-val">${s.calls || 0}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Попадание в KV-кэш</div><div class="kpi-val ok">${s.cache_pct ?? 0}%</div></div>
+      <div class="kpi"><div class="kpi-lbl">Средняя задержка</div><div class="kpi-val">${s.avg_latency_ms || 0} мс</div></div>
+      <div class="kpi"><div class="kpi-lbl">Входных токенов</div><div class="kpi-val">${(s.input_tokens || 0).toLocaleString('ru-RU')}</div></div>`;
+    const tbody = document.getElementById('token-rows');
+    const rows = d.rows || [];
+    if (!rows.length) { tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted)">Записей пока нет</td></tr>'; return; }
+    tbody.innerHTML = rows.map((row) => {
+      const pct = row.input_tokens ? Math.round((row.cached_input_tokens / row.input_tokens) * 100) : 0;
+      const t = row.ts ? row.ts.slice(11, 19) : '';
+      return `<tr>
+        <td class="num">${esc(t)}</td>
+        <td>${esc(row.session)}</td>
+        <td><span class="badge">${esc(row.role)}</span></td>
+        <td>${esc(row.model)}</td>
+        <td class="num">${row.input_tokens.toLocaleString('ru-RU')}</td>
+        <td class="num"><span class="bar-bg"><span class="bar-fill" style="width:${pct}%"></span></span>${pct}%</td>
+        <td class="num">${row.output_tokens}</td>
+        <td class="num">${row.latency_ms} мс</td>
+      </tr>`;
+    }).join('');
+  } catch (e) {
+    document.getElementById('token-rows').innerHTML = `<tr><td colspan="8" class="log-err">${esc(e)}</td></tr>`;
+  }
+}
+
+async function loadRecovery() {
+  try {
+    const r = await fetch('/sam/stand/recovery');
+    const d = await r.json();
+    const st = String(d.state || 'unknown');
+    const stCls = st === 'green' ? 'ok' : st === 'halted' ? 'bad' : 'warn';
+    document.getElementById('rec-kpis').innerHTML = `
+      <div class="kpi"><div class="kpi-lbl">Состояние FSM</div><div class="kpi-val ${stCls}">${esc(st)}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Цепочка SHA-256</div><div class="kpi-val ${d.audit_chain_ok ? 'ok' : 'bad'}">${d.audit_chain_ok ? 'цела' : 'нарушена'}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Записей аудита</div><div class="kpi-val">${d.audit_total || 0}</div></div>
+      <div class="kpi"><div class="kpi-lbl">BreakGlassLease</div><div class="kpi-val">${d.lease && d.lease.active ? 'активен' : 'нет'}</div></div>`;
+    const tbody = document.getElementById('rec-audit');
+    const items = (d.recent_audit || []).slice().reverse();
+    if (!items.length) { tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">Аудит пуст</td></tr>'; return; }
+    tbody.innerHTML = items.map((a) => `<tr>
+      <td class="num">${a.seq ?? ''}</td>
+      <td><span class="badge ${String(a.type).includes('fail') || String(a.type).includes('halt') ? 'bad' : 'ok'}">${esc(a.type)}</span></td>
+      <td>${esc(a.mission_id || a.incident_id || '')}</td>
+      <td>${esc(a.outcome || a.reason || '')}</td>
+      <td class="num" title="${esc(a.hash || '')}">${esc(String(a.hash || '').slice(0, 12))}…</td>
+    </tr>`).join('');
+  } catch (e) {
+    document.getElementById('rec-audit').innerHTML = `<tr><td colspan="5" class="log-err">${esc(e)}</td></tr>`;
+  }
+}
+
+function refreshActive() {
+  if (activeTab === 'service-logs') loadLogsList();
+  else if (activeTab === 'tokens') loadTokens();
+  else if (activeTab === 'recovery') loadRecovery();
+}
+
+document.getElementById('btn-refresh').addEventListener('click', refreshActive);
+refreshActive();
+setInterval(refreshActive, 5000);
+</script>
+</body>
+</html>

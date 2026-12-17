@@ -1449,6 +1449,54 @@ async def monitor_page():
     return FileResponse(_STATIC / "monitor.html")
 
 
+@app.get("/logs")
+async def logs_page():
+    return FileResponse(_STATIC / "logs.html")
+
+
+@app.get("/sam/stand/tokens")
+async def stand_tokens(limit: int = 40):
+    """Последние вызовы LLM и статистика KV-кэша для приложения «Логи / Траектория» (#67)."""
+    n = max(1, min(int(limit), 100))
+    rows: list[dict] = []
+    if _db is not None:
+        try:
+            docs = list(_db["_token_usage"].find({}, sort=[("timestamp", -1)], limit=n))
+            for d in docs:
+                ts = d.get("timestamp")
+                rows.append({
+                    "ts": ts.isoformat() if hasattr(ts, "isoformat") else str(ts or ""),
+                    "session": d.get("session_id") or "",
+                    "role": d.get("role") or "",
+                    "source": d.get("source") or "",
+                    "model": d.get("model") or "",
+                    "input_tokens": int(d.get("input_tokens") or 0),
+                    "cached_input_tokens": int(d.get("cached_input_tokens") or 0),
+                    "output_tokens": int(d.get("output_tokens") or 0),
+                    "latency_ms": int(d.get("latency_ms") or 0),
+                })
+        except Exception as e:
+            return JSONResponse({"ok": False, "error": str(e), "rows": []}, headers={"Cache-Control": "no-store"})
+    tot_in = sum(r["input_tokens"] for r in rows)
+    tot_cached = sum(r["cached_input_tokens"] for r in rows)
+    avg_lat = int(round(sum(r["latency_ms"] for r in rows) / len(rows))) if rows else 0
+    cache_pct = round((tot_cached / tot_in) * 100.0, 1) if tot_in else 0.0
+    return JSONResponse(
+        {
+            "ok": True,
+            "summary": {
+                "calls": len(rows),
+                "input_tokens": tot_in,
+                "cached_input_tokens": tot_cached,
+                "cache_pct": cache_pct,
+                "avg_latency_ms": avg_lat,
+            },
+            "rows": rows,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 # Радар присутствия (SAM-105) - отдельное приложение (radar/); шлюз зовёт только его функции (gateway/radar_client.py)
 radar = radar_client.build()
 
