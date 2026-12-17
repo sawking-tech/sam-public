@@ -21,8 +21,8 @@ function Get-ComponentLogName([string]$Title) {
 function New-ComponentScript([string]$Root, [string]$Title, [string]$Command, [string]$StopFlag,
                              [int]$RestartPause = 3, [string]$LogFile = '') {
     $tmp = [System.IO.Path]::GetTempFileName() -replace '\.tmp$', '.ps1'
-    # С логом: вывод и ошибки процесса - в файл UTF-8, Python без буфера, чтобы строка появлялась сразу
-    $run = if ($LogFile) { "& { $Command } 2>&1 | Out-File -FilePath '$LogFile' -Append -Encoding utf8" } else { $Command }
+    # С логом: вывод и ошибки процесса - в файл UTF-8 без обёртки PowerShell NativeCommandError на stderr
+    $run = if ($LogFile) { "& { $Command } 2>&1 | ForEach-Object { `"`$_`" } | Out-File -FilePath '$LogFile' -Append -Encoding utf8" } else { $Command }
     $say = if ($LogFile) { "Out-File -FilePath '$LogFile' -Append -Encoding utf8 -InputObject" } else { "Write-Host -ForegroundColor Yellow" }
     $rotate = if ($LogFile) { @"
     if ((Test-Path '$LogFile') -and (Get-Item '$LogFile').Length -gt $COMPONENT_LOG_MAX_BYTES) {
