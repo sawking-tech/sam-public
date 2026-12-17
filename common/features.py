@@ -361,9 +361,9 @@ def _cli_main(argv: list[str] | None = None) -> int:
     """Проверка флага для скриптов старта: `python -m gateway.features check dep|feature <key>` (exit 0/1)."""
     import sys
     from dotenv import load_dotenv
-    from .core_paths import REPO
+    repo = Path(__file__).resolve().parent.parent
 
-    load_dotenv(REPO / ".env")
+    load_dotenv(repo / ".env")
     args = sys.argv[1:] if argv is None else argv
     if len(args) == 3 and args[0] == "check":
         kind, key = args[1].lower(), args[2]
