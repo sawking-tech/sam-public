@@ -182,7 +182,7 @@
     <div class="cards" id="alerts-kpis"></div>
     <form class="alert-form" id="alert-form">
       <label>Название<input class="filter-sel" id="af-name" required placeholder="Всплеск ошибок MCP"></label>
-      <label>Сервис<input class="filter-sel" id="af-service" value="*" placeholder="* или gateway"></label>
+      <label>Сервис<select class="filter-sel" id="af-service"><option value="*">Все сервисы (*)</option></select></label>
       <label>Шаблон (regex)<input class="filter-sel" id="af-pattern" placeholder="ERROR|Traceback (пусто = все)"></label>
       <label>Окно, сек<input class="filter-sel" id="af-window" type="number" min="10" max="86400" value="300"></label>
       <label>Порог<input class="filter-sel" id="af-threshold" type="number" min="1" value="20"></label>
@@ -488,8 +488,17 @@ async function loadRecovery() {
 
 async function loadAlerts() {
   try {
-    const r = await fetch('/sam/stand/alerts');
+    const [r, rLogs] = await Promise.all([fetch('/sam/stand/alerts'), fetch('/sam/stand/logs')]);
     const d = await r.json();
+    const dLogs = await rLogs.json().catch(() => ({}));
+    const svcNames = (dLogs.logs || dLogs.files || []).map((x) => (typeof x === 'string' ? x : x.name)).filter(Boolean);
+    const svcSel = document.getElementById('af-service');
+    if (svcSel) {
+      const cur = svcSel.value || '*';
+      svcSel.innerHTML = ['<option value="*">Все сервисы (*)</option>']
+        .concat(svcNames.map((n) => `<option value="${esc(n)}"${n === cur ? ' selected' : ''}>${esc(n)}</option>`))
+        .join('');
+    }
     const s = d.summary || {};
     document.getElementById('alerts-kpis').innerHTML = `
       <div class="kpi"><div class="kpi-lbl">Всего правил</div><div class="kpi-val">${s.total || 0}</div></div>
@@ -498,10 +507,11 @@ async function loadAlerts() {
       <div class="kpi"><div class="kpi-lbl">Создано SAM</div><div class="kpi-val">${s.by_sam || 0}</div></div>`;
     const tbody = document.getElementById('alerts-rows');
     const rules = d.rules || [];
-    if (!rules.length) { tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted)">Правил пока нет</td></tr>'; return; }
+    if (!rules.length) { tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted)">Правил пока нет</td></tr>'; return; }
     tbody.innerHTML = rules.map((ru) => {
+      const hitsBySvc = (ru.matched_services || []).join(' · ');
       const stBadge = ru.status === 'firing'
-        ? statusBadge(`Сработал: ${ru.matches}`, 'bad', (ru.matched_services || []).join(', '))
+        ? `${statusBadge(`Сработал: ${ru.matches}`, 'bad')}${hitsBySvc ? `<div style="font-size:11px;color:var(--muted);margin-top:3px">${esc(hitsBySvc)}</div>` : ''}`
         : ru.status === 'disabled'
           ? statusBadge('Выключен', 'dim')
           : statusBadge(ru.matches ? `Норма (${ru.matches})` : 'Норма', 'ok');
