@@ -31,14 +31,14 @@ def test_validate_rule_rejects_invalid_inputs(bad_rule, err_part):
 def test_store_crud_and_defaults(tmp_path):
     store = la.LogAlertStore(tmp_path / "log_alerts.json")
     defaults = store.list_rules()
-    assert {r.id for r in defaults} == {"log-storm", "error-spike"}
+    assert {r.id for r in defaults} == {"log-storm", "error-spike", "http-5xx", "mcp-tool-fail", "supervisor-halt"}
 
     created = store.upsert_rule(
         {"id": "mcp-err", "name": "Ошибки MCP", "service": "mcp", "pattern": "ERROR", "threshold": 5},
         default_creator="sam",
     )
     assert created.created_by == "sam"
-    assert len(store.list_rules()) == 3
+    assert len(store.list_rules()) == 6
 
     toggled = store.toggle_rule("mcp-err", False)
     assert toggled is not None and toggled.enabled is False
