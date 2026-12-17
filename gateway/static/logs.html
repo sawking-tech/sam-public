@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SAM / логи и траектория</title>
+<title>SAM / логи</title>
 <link rel="preload" href="/static/shell/fonts/onest-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/shell/shell.css">
 <link rel="stylesheet" href="/static/shell/sam.css">
@@ -54,26 +54,34 @@
   tr:last-child td { border-bottom: 0; }
   .bar-bg { display: inline-block; width: 56px; height: 6px; border-radius: 999px; background: var(--line); vertical-align: middle; margin-right: 6px; overflow: hidden; }
   .bar-fill { display: block; height: 100%; background: var(--ice); }
-  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; border: 1px solid var(--line); }
-  .badge.ok { border-color: var(--ice); color: var(--ice); }
-  .badge.bad { border-color: var(--alarm); color: var(--alarm); }
-  .badge.warn { border-color: var(--amber); color: var(--amber); }
+  .badge { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px;
+    font-size: 12px; font-weight: 500; line-height: 1.4; border: 1px solid var(--line); color: var(--text); white-space: nowrap; }
+  .badge::before { content: ""; width: 6px; height: 6px; border-radius: 999px; background: var(--muted); flex: none; }
+  .badge.ok { border-color: color-mix(in srgb, var(--ice) 55%, transparent); color: var(--ice); background: color-mix(in srgb, var(--ice) 10%, transparent); }
+  .badge.ok::before { background: var(--ice); }
+  .badge.bad { border-color: color-mix(in srgb, var(--alarm) 55%, transparent); color: var(--alarm); background: color-mix(in srgb, var(--alarm) 10%, transparent); }
+  .badge.bad::before { background: var(--alarm); }
+  .badge.warn { border-color: color-mix(in srgb, var(--amber) 55%, transparent); color: var(--amber); background: color-mix(in srgb, var(--amber) 10%, transparent); }
+  .badge.warn::before { background: var(--amber); }
+  .badge.dim { color: var(--muted); background: transparent; }
+  .kpi-status { margin-top: 4px; }
+  .kpi-status .badge { font-size: 13px; padding: 3px 11px; }
 </style>
 </head>
 <body>
 <main class="wrap logs-page">
   <div class="logs-head">
     <div>
-      <h1 class="sam-h1" style="margin:0">Логи и траектория</h1>
-      <p>Логи сервисов, попадание в KV-кэш и аудит автономного надзора CortexSup.</p>
+      <h1 class="sam-h1" style="margin:0">Логи</h1>
+      <p>Вывод сервисов, расход токенов и журнал надзора.</p>
     </div>
     <button type="button" class="sam-btn" id="btn-refresh">Обновить</button>
   </div>
 
   <div class="tabs-bar" role="tablist">
-    <button type="button" class="tab-btn active" data-tab="service-logs">Логи сервисов</button>
-    <button type="button" class="tab-btn" data-tab="tokens">Токены и KV-кэш</button>
-    <button type="button" class="tab-btn" data-tab="recovery">Надзор CortexSup</button>
+    <button type="button" class="tab-btn active" data-tab="service-logs">Сервисы</button>
+    <button type="button" class="tab-btn" data-tab="tokens">Токены и кэш</button>
+    <button type="button" class="tab-btn" data-tab="recovery">Надзор</button>
   </div>
 
   <section class="pane" id="pane-service-logs">
@@ -102,7 +110,7 @@
     <div class="tbl-wrap">
       <table>
         <thead>
-          <tr><th>#</th><th>Событие</th><th>Миссия / Инцидент</th><th>Причина / Итог</th><th>SHA-256</th></tr>
+          <tr><th>#</th><th>Событие</th><th>Инцидент</th><th>Детали</th><th>Хэш</th></tr>
         </thead>
         <tbody id="rec-audit"></tbody>
       </table>
@@ -201,14 +209,27 @@ async function loadLogsList() {
   }
 }
 
+const ROLE_LABELS = {
+  main: 'Основная',
+  judge: 'Оценка',
+  guard: 'Страж',
+  workflow: 'Сценарий',
+  worker: 'Воркер',
+  summarize: 'Сжатие',
+  fast: 'Быстрая',
+};
+
+const statusBadge = (label, tone, raw = '') =>
+  `<span class="badge ${tone}"${raw ? ` title="${esc(raw)}"` : ''}>${esc(label)}</span>`;
+
 async function loadTokens() {
   try {
     const r = await fetch('/sam/stand/tokens?limit=50');
     const d = await r.json();
     const s = d.summary || {};
     document.getElementById('token-kpis').innerHTML = `
-      <div class="kpi"><div class="kpi-lbl">Вызовов (выборка)</div><div class="kpi-val">${s.calls || 0}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Попадание в KV-кэш</div><div class="kpi-val ok">${s.cache_pct ?? 0}%</div></div>
+      <div class="kpi"><div class="kpi-lbl">Запросов</div><div class="kpi-val">${s.calls || 0}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Попадание в кэш</div><div class="kpi-val ok">${s.cache_pct ?? 0}%</div></div>
       <div class="kpi"><div class="kpi-lbl">Средняя задержка</div><div class="kpi-val">${s.avg_latency_ms || 0} мс</div></div>
       <div class="kpi"><div class="kpi-lbl">Входных токенов</div><div class="kpi-val">${(s.input_tokens || 0).toLocaleString('ru-RU')}</div></div>`;
     const tbody = document.getElementById('token-rows');
@@ -217,10 +238,12 @@ async function loadTokens() {
     tbody.innerHTML = rows.map((row) => {
       const pct = row.input_tokens ? Math.round((row.cached_input_tokens / row.input_tokens) * 100) : 0;
       const t = row.ts ? row.ts.slice(11, 19) : '';
+      const roleCode = String(row.role || '');
+      const roleLbl = ROLE_LABELS[roleCode] || roleCode;
       return `<tr>
         <td class="num">${esc(t)}</td>
         <td>${esc(row.session)}</td>
-        <td><span class="badge">${esc(row.role)}</span></td>
+        <td>${statusBadge(roleLbl, roleCode === 'main' ? 'ok' : 'dim', roleCode)}</td>
         <td>${esc(row.model)}</td>
         <td class="num">${row.input_tokens.toLocaleString('ru-RU')}</td>
         <td class="num"><span class="bar-bg"><span class="bar-fill" style="width:${pct}%"></span></span>${pct}%</td>
@@ -233,22 +256,22 @@ async function loadTokens() {
   }
 }
 
-const STATE_LABELS = {
-  green: 'В норме',
-  degraded: 'Деградация',
-  degraded_supervisor: 'Сбой надзора',
-  recovering: 'Восстановление',
-  halted: 'Остановлен',
-  stopped: 'Выключен',
+const STATE_META = {
+  green: ['Норма', 'ok'],
+  degraded: ['Деградация', 'warn'],
+  degraded_supervisor: ['Сбой надзора', 'warn'],
+  recovering: ['Восстановление', 'warn'],
+  halted: ['Заблокирован', 'bad'],
+  stopped: ['Выключен', 'dim'],
 };
 
-const AUDIT_LABELS = {
-  lease_granted: 'Начат ремонт',
-  lease_revoked: 'Ремонт завершён',
-  halted_needs_human: 'Остановлен до сброса',
-  halt_reset: 'Остановка сброшена',
-  mission_failed: 'Сбой ремонта',
-  mission_succeeded: 'Ремонт успешен',
+const AUDIT_META = {
+  lease_granted: ['Запуск ремонта', 'warn'],
+  lease_revoked: ['Ремонт завершён', 'ok'],
+  halted_needs_human: ['Блокировка', 'bad'],
+  halt_reset: ['Сброс блокировки', 'ok'],
+  mission_failed: ['Сбой ремонта', 'bad'],
+  mission_succeeded: ['Ремонт успешен', 'ok'],
 };
 
 async function loadRecovery() {
@@ -256,25 +279,25 @@ async function loadRecovery() {
     const r = await fetch('/sam/stand/recovery');
     const d = await r.json();
     const st = String(d.state || 'unknown').toLowerCase();
-    const stLabel = STATE_LABELS[st] || st;
-    const stCls = st === 'green' ? 'ok' : st === 'halted' ? 'bad' : 'warn';
+    const [stLabel, stTone] = STATE_META[st] || [st, 'dim'];
+    const chainBadge = d.audit_chain_ok ? statusBadge('Проверен', 'ok') : statusBadge('Повреждён', 'bad');
+    const repairBadge = d.lease && d.lease.active ? statusBadge('Активен', 'warn') : statusBadge('Ожидание', 'dim');
     document.getElementById('rec-kpis').innerHTML = `
-      <div class="kpi"><div class="kpi-lbl">Состояние надзора</div><div class="kpi-val ${stCls}" title="${esc(st)}">${esc(stLabel)}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Цепочка SHA-256</div><div class="kpi-val ${d.audit_chain_ok ? 'ok' : 'bad'}">${d.audit_chain_ok ? 'цела' : 'нарушена'}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Записей аудита</div><div class="kpi-val">${d.audit_total || 0}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Режим ремонта</div><div class="kpi-val">${d.lease && d.lease.active ? 'идёт' : 'нет'}</div></div>`;
+      <div class="kpi"><div class="kpi-lbl">Надзор</div><div class="kpi-status">${statusBadge(stLabel, stTone, st)}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Журнал SHA-256</div><div class="kpi-status">${chainBadge}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Авторемонт</div><div class="kpi-status">${repairBadge}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Записей</div><div class="kpi-val">${d.audit_total || 0}</div></div>`;
     const tbody = document.getElementById('rec-audit');
     const items = (d.recent_audit || []).slice().reverse();
-    if (!items.length) { tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">Аудит пуст</td></tr>'; return; }
+    if (!items.length) { tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">Записей пока нет</td></tr>'; return; }
     tbody.innerHTML = items.map((a) => {
       const code = String(a.type || '');
-      const label = AUDIT_LABELS[code] || code;
-      const bad = code.includes('fail') || code.includes('halt') && code !== 'halt_reset';
+      const [label, tone] = AUDIT_META[code] || [code, 'dim'];
       return `<tr>
       <td class="num">${a.seq ?? ''}</td>
-      <td><span class="badge ${bad ? 'bad' : 'ok'}" title="${esc(code)}">${esc(label)}</span></td>
-      <td>${esc(a.mission_id || a.incident_id || '')}</td>
-      <td>${esc(a.outcome || a.reason || '')}</td>
+      <td>${statusBadge(label, tone, code)}</td>
+      <td>${esc(a.mission_id || a.incident_id || '—')}</td>
+      <td>${esc(a.outcome || a.reason || '—')}</td>
       <td class="num" title="${esc(a.hash || '')}">${esc(String(a.hash || '').slice(0, 12))}…</td>
     </tr>`;
     }).join('');

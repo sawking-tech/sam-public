@@ -49,7 +49,7 @@ def test_logs_page_and_stand_tokens_endpoint(monkeypatch):
 
     r_page = client.get("/logs")
     assert r_page.status_code == 200
-    assert "Логи и траектория" in r_page.text
+    assert ">Логи<" in r_page.text
 
     r_tok = client.get("/sam/stand/tokens?limit=10")
     assert r_tok.status_code == 200
