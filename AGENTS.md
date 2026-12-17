@@ -120,6 +120,24 @@ SAM (Smart Ambient Mate) - система мониторинга, реагиро
 | `gateway/tools/amend_reply.py` | `amend_reply` (шаг workflow, SAM-166) |
 | `gateway/tools/apps.py` | `app_make`, `app_update`, `app_list`, `app_stop` (живые приложения, SAM-183) |
 
+### Memory (`memory/`, автономный слой, `-> gateway = 0`)
+
+| Файл | Назначение |
+|------|------------|
+| `memory/context_builder.py` | Сборка промпта под KV-кэш: стабильный `system` префикс -> история -> динамический хвост (`WorkingBoard`, ассоциации) |
+| `memory/context_journal.py` | `ContextJournal`: Checkpoint + WAL с монотонным `seq`/`watermark_seq`, переживает недоступность БД (ADR-031) |
+| `memory/segments.py` | Зональная семантическая нумерация блоков (`t`/`b`/`a`) без поломки KV-кэша |
+| `memory/associations.py` | Система ассоциаций поверх Qdrant/эмбеддера с `AssociationCircuit` (мягкое самоустранение при отказе) |
+| `memory/repos/` | Чистые репозитории (`ContextThreadRepo`, `MemoryRepo`, `ArchiveRepo`, `DialogueNotesRepo`, `SoulRepo`); в `gateway/repos/` тонкие алиасы |
+
+### Workflow Engine (`workflow_engine/`, автономный слой, `-> gateway = 0`)
+
+| Файл | Назначение |
+|------|------------|
+| `workflow_engine/engine.py` | Планировщик сценариев (`workflows/*.yml`), подписка на `EventBus`, тики и аренда |
+| `workflow_engine/spec.py`, `gates.py`, `ask.py` | Парсер YAML-спецификаций, ворота условий и вызов модели |
+| `workflow_engine/push_queue.py`, `push_dispatch.py` | Очередь и диспетчер push в основную модель (ADR-020) |
+
 ### Repos (gateway/repos/)
 Mongo CRUD - DI для тестов с mongomock:
 
@@ -151,7 +169,8 @@ Mongo CRUD - DI для тестов с mongomock:
 
 | Файл | Назначение |
 |------|------------|
-| `gateway/static/monitor.html` | WebSocket монитор (300 events replay), вкладка «Душа» - правка характера SAM |
+| `gateway/static/monitor.html` | Рабочее окно SAM (WebSocket-лента, сессии, задачи, настройки, дом, душа) |
+| `gateway/static/logs.html`, `gateway/token_analytics.py` | Встроенное приложение «Монитор» (`/logs`): боковая панель (`Сервисы`, `Токены и кэш`, `Правила`, `Надзор`), прямые URL (`?tab=`), аналитика токенов в стиле CCR и динамические правила-хелсчеки (`common/log_alerts.py`) |
 | `gateway/radar_switch.py` | Выключатель радара `SAM_RADAR`, по умолчанию выключен: выключенный радар не виден модели и стенду, все места спрашивают здесь |
 | `radar/` | Радар присутствия отдельным приложением (SAM-198): `python -m radar.presence_service` (:8010, `start_radar.ps1`), функции для SAM - `radar/presence_sam_api.py` (`/sam/tools/*`), шлюз зовёт их через `gateway/radar_client.py` и модулей радара не импортирует, страница - `radar/static/` |
 | `gateway/soul_api.py` | REST души: `/sam/soul`, запись и откат с ключом привилегий или ключом команд |

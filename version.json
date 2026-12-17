@@ -1,6 +1,24 @@
 {
-  "version": "0.9.0-alpha",
+  "version": "0.9.0-beta",
   "releaseNotes": {
+    "0.9.0-beta": {
+      "headline": "Autonomous memory and workflow layers, KV-cache context builder, Monitor app with CCR-style token analytics, and Grafana-style dynamic log alerts.",
+      "highlights": [
+        "Memory and context layers moved into an autonomous memory/ package (ContextBuilder with 85%+ KV-cache hit rate, WorkingBoard with zoned segments, Checkpoint+WAL ContextJournal, and self-isolating AssociationCircuit) with zero imports from gateway or organs.",
+        "Workflow and push scheduler extracted into an autonomous workflow_engine/ package (workflow_engine -> gateway = 0), enforced by AST boundary tests alongside common/, cortex/, and memory/.",
+        "Unified canonical module feature flags (config/features.json and SAM_DEP__*__ENABLED=false) respected across start_sam.ps1, /health (disabled status), stand_watch, and restart_component.",
+        "Built-in Monitor app (/logs) separated from the Workspace (/monitor) with sidebar navigation, direct URL tabs surviving F5, CCR-style token analytics (model/role grouping, p50/p95 latency, SVG trend, pagination), backend log deduplication for both AI and UI, and Grafana-style dynamic log alert rules feeding EventBus and workflows/log-alert.yml."
+      ],
+      "ru": {
+        "headline": "Автономные слои памяти и workflow, сборщик контекста под KV-кэш, приложение «Монитор» с аналитикой токенов в стиле CCR и динамические хелсчеки по логам как в Grafana.",
+        "highlights": [
+          "Память и контекст вынесены в автономный пакет memory/ (ContextBuilder с попаданием в KV-кэш >85%, WorkingBoard с зональной нумерацией, ContextJournal на Checkpoint+WAL и самоустраняющаяся система ассоциаций AssociationCircuit) с нулём импортов из gateway и органов.",
+          "Движок сценариев и очередь push вынесены в автономный пакет workflow_engine/ (workflow_engine -> gateway = 0), границы закреплены AST-тестами вместе с common/, cortex/ и memory/.",
+          "Канонические фичефлаги модулей (config/features.json и SAM_DEP__*__ENABLED=false) согласованы в start_sam.ps1, /health (статус disabled), stand_watch и restart_component.",
+          "Встроенное приложение «Монитор» (/logs) отделено от «Рабочего окна» (/monitor): разделы в боковой панели с прямыми URL (переживают F5), аналитика токенов в стиле CCR (группировка по модели и роли, p50/p95, SVG-тренд, пагинация), бэкенд-дедуп логов для ИИ и UI, а также динамические правила-хелсчеки по логам (из UI и инструментом SAM) через EventBus и workflows/log-alert.yml."
+        ]
+      }
+    },
     "0.9.0-alpha": {
       "headline": "Zero-Docker local startup on SQLite and file-mode Qdrant, browser apps with persistent storage, and unified feature flags.",
       "highlights": [
