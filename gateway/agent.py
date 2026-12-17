@@ -1993,6 +1993,33 @@ class LoadSkillTool(BaseTool):
         return _skills.load_skill_impl(p, _skills_index)
 
 
+@register_tool("log_alert")
+class LogAlertTool(BaseTool):
+    description = (
+        "Управление динамическими правилами-хелсчеками по логам (#74): "
+        "action='list' (показать правила), 'upsert' (создать/обновить правило: name, service, pattern, window_s, "
+        "threshold, severity=warn|critical, reaction=status_only|investigate|alert_user, cooldown_s), "
+        "'toggle' (id, enabled), 'delete' (id)."
+    )
+    parameters = [
+        {"name": "action", "type": "string", "description": "list | upsert | toggle | delete", "required": True},
+        {"name": "id", "type": "string", "description": "slug правила (для upsert/toggle/delete)"},
+        {"name": "name", "type": "string", "description": "название правила (для upsert)"},
+        {"name": "service", "type": "string", "description": "имя лога (gateway, mcp, ...) или * для всех"},
+        {"name": "pattern", "type": "string", "description": "regex или подстрока; пусто - любые строки"},
+        {"name": "window_s", "type": "integer", "description": "окно в секундах (по умолчанию 300)"},
+        {"name": "threshold", "type": "integer", "description": "порог совпадений за окно"},
+        {"name": "severity", "type": "string", "description": "warn | critical"},
+        {"name": "reaction", "type": "string", "description": "status_only | investigate | alert_user"},
+        {"name": "cooldown_s", "type": "integer", "description": "пауза между срабатываниями, сек"},
+        {"name": "enabled", "type": "boolean", "description": "включено ли правило"},
+    ]
+    def call(self, params, **kwargs):
+        from .tools import log_alerts as _la_tool
+        p = params if isinstance(params, dict) else json.loads(params)
+        return _la_tool.log_alert_impl(p)
+
+
 def _memory_alive() -> bool:
     """Mongo отвечает сейчас: сверка скиллов с пустым ответом упавшей базы добавила бы всё заново."""
     if _db is None:
@@ -2234,6 +2261,8 @@ MAIN_TOOL_NAMES = [
     "recall_history",
     # Перезапуск компонента стенда без вопроса (SAM-195)
     "restart_component",
+    # Динамические правила-хелсчеки по логам (#74)
+    "log_alert",
     # Рабочее место задачи: ветка от dev в своей папке (SAM-234, ADR-026)
     "workspace",
     # План одним вызовом, без shell (SAM-235)
@@ -2336,6 +2365,7 @@ TOOL_IMPL: dict[str, callable] = {
     "soul_rollback":    lambda p: asyncio.to_thread(_impl_soul_rollback, p),
     "list_capabilities": lambda p: _async_wrap(_impl_list_capabilities, p),
     "load_skill":       lambda p: _async_wrap(lambda x: _skills.load_skill_impl(x, _skills_index), p),
+    "log_alert":        lambda p: _async_wrap(lambda x: __import__("gateway.tools.log_alerts", fromlist=["log_alert_impl"]).log_alert_impl(x), p),
     "sync_skills":      lambda p: _async_wrap(sync_skills, p),
     "noop":              lambda p: _async_wrap(lambda x: f"OK noop: {x.get('reason','')[:100]}", p),
     "set_env":          lambda p: _async_wrap(_impl_set_env, p),

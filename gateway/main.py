@@ -602,6 +602,61 @@ async def stand_logs_tail(name: str, lines: int = 80, dedup: int = 1):
     )
 
 
+_log_alert_cooldowns: dict[str, float] = {}
+LOG_ALERTS_INTERVAL_S = env_int("SAM_LOG_ALERTS_INTERVAL_S", 30)
+
+
+@app.get("/sam/stand/alerts")
+async def stand_alerts_list():
+    """Список правил-хелсчеков по логам с текущим статусом оценки (#74)."""
+    from common import log_alerts as _la
+    store = _la.LogAlertStore()
+    statuses, _ = await asyncio.to_thread(_la.evaluate_rules, store.list_rules(), state=_log_alert_cooldowns)
+    firing = sum(1 for s in statuses if s["status"] == "firing")
+    enabled = sum(1 for s in statuses if s["enabled"])
+    by_sam = sum(1 for s in statuses if s.get("created_by") == "sam")
+    return JSONResponse(
+        {
+            "ok": True,
+            "summary": {"total": len(statuses), "firing": firing, "enabled": enabled, "by_sam": by_sam},
+            "rules": statuses,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/sam/stand/alerts")
+async def stand_alerts_upsert(body: dict):
+    """Создать или обновить правило-хелсчек по логам (#74)."""
+    from common import log_alerts as _la
+    try:
+        rule = await asyncio.to_thread(_la.LogAlertStore().upsert_rule, body, default_creator="user")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return JSONResponse({"ok": True, "rule": rule.to_dict()}, headers={"Cache-Control": "no-store"})
+
+
+@app.patch("/sam/stand/alerts/{rule_id}")
+async def stand_alerts_toggle(rule_id: str, body: dict):
+    """Включить или выключить правило-хелсчек по логам (#74)."""
+    from common import log_alerts as _la
+    updated = await asyncio.to_thread(_la.LogAlertStore().toggle_rule, rule_id, bool(body.get("enabled", True)))
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"правило {rule_id!r} не найдено")
+    return JSONResponse({"ok": True, "rule": updated.to_dict()}, headers={"Cache-Control": "no-store"})
+
+
+@app.delete("/sam/stand/alerts/{rule_id}")
+async def stand_alerts_delete(rule_id: str):
+    """Удалить правило-хелсчек по логам (#74)."""
+    from common import log_alerts as _la
+    deleted = await asyncio.to_thread(_la.LogAlertStore().delete_rule, rule_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"правило {rule_id!r} не найдено")
+    _log_alert_cooldowns.pop(rule_id, None)
+    return JSONResponse({"ok": True, "deleted": rule_id}, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/sam/stand/recovery")
 async def stand_recovery_status(audit_tail: int = 20):
     """Снимок состояния конечного автомата самовосстановления и журнал аудита (ADR-030, Grafana/борда)."""
@@ -1132,6 +1187,17 @@ async def health():
         except Exception as e:
             body["workflows"] = {"error": str(e).splitlines()[0] if str(e) else type(e).__name__}
     body["quiet"] = await asyncio.to_thread(_quiet_book.active)   # тихие сессии (gateway/quiet_mode.py)
+    try:
+        from common import log_alerts as _la
+        _statuses, _ = await asyncio.to_thread(_la.evaluate_rules, _la.LogAlertStore().list_rules(), state=_log_alert_cooldowns)
+        _firing = [s for s in _statuses if s["status"] == "firing"]
+        body["log_alerts"] = {
+            "total": len(_statuses),
+            "firing": len(_firing),
+            "active": [{"id": s["id"], "name": s["name"], "severity": s["severity"], "matches": s["matches"]} for s in _firing],
+        }
+    except Exception:
+        pass
     from .agent import fast_backoff
     body["fast_backoff"] = fast_backoff.status()   # SAM-168: сессии, где быстрая молчит после поправок, и остаток в с
     body["stand_watch"] = _stand_reports.status()   # SAM-195: последняя отбивка надзора и её возраст
@@ -1719,6 +1785,29 @@ async def _sweep_sessions() -> None:
                 print(f"[Sessions] уборка не прошла: {type(e).__name__}: {e}")
             await asyncio.sleep(SESSION_SWEEP_S)
     asyncio.create_task(run(), name="session-sweep")
+
+
+@app.on_event("startup")
+async def _watch_log_alerts() -> None:
+    """Периодическая оценка правил по логам (#74): новые срабатывания уходят событием log_alert_fired в EventBus."""
+    if not env_bool("SAM_LOG_ALERTS_EVAL", True):
+        return
+
+    async def run() -> None:
+        from common import log_alerts as _la
+        while True:
+            try:
+                store = _la.LogAlertStore()
+                _, newly_fired = await asyncio.to_thread(
+                    _la.evaluate_rules, store.list_rules(), state=_log_alert_cooldowns,
+                )
+                for ev in newly_fired:
+                    event_bus.emit(_la.EVENT_FIRED, ev)
+            except Exception as e:
+                print(f"[LogAlerts] оценка не прошла: {type(e).__name__}: {e}")
+            await asyncio.sleep(max(10, LOG_ALERTS_INTERVAL_S))
+
+    asyncio.create_task(run(), name="log-alerts-eval")
 
 
 @app.on_event("startup")

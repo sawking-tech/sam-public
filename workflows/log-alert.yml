@@ -1,0 +1,21 @@
+# Алертинг по логам (#74): сработавшее правило из common/log_alerts.py уходит событием log_alert_fired в EventBus.
+# При action=investigate SAM тихо запускает фоновый разбор лога без болтовни в чат; при action=alert_user коротко
+# сообщает пользователю, какое правило сработало.
+name: log-alert
+category: stand
+tags: [proactive, speaks, llm]
+on:
+  event:
+    name: log_alert_fired
+    cooldown: 2m
+    collect: true
+steps:
+  - name: react
+    main_model: |
+      Этот ход - про сработавший алерт по логам (повод ниже): rule_id, name, severity, action, matches/threshold за
+      window_s, matched_services и пример строки sample. К старым просьбам из истории не возвращайся.
+      Если action == "investigate": не шуми в чат, тихо запусти фонового агента (spawn_agent с именем вроде
+      investigate_alert_<rule_id>, попроси прочитать хвост лога и найти первопричину) и заверши ход через <silent></silent>.
+      Если action == "alert_user": одной-двумя короткими фразами сообщи пользователю, какое правило и в каком сервисе
+      сработало (с числом совпадений), и при критичном сбое тоже запусти фоновый разбор через spawn_agent.
+      Время не называй.

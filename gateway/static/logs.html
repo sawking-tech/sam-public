@@ -85,6 +85,15 @@
   .badge.warn { border-color: color-mix(in srgb, var(--amber) 55%, transparent); color: var(--amber); background: color-mix(in srgb, var(--amber) 10%, transparent); }
   .badge.warn::before { background: var(--amber); }
   .badge.dim { color: var(--muted); background: transparent; }
+
+  .alert-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px;
+    padding: 12px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sam); margin-bottom: 1rem; }
+  .alert-form label { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--muted); }
+  .alert-form-actions { display: flex; align-items: end; gap: 8px; }
+  .mini-btn { padding: 3px 9px; border-radius: var(--radius-sam); border: 1px solid var(--line); background: none;
+    color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
+  .mini-btn:hover { border-color: var(--ice); color: var(--text); }
+  .mini-btn.danger:hover { border-color: var(--alarm); color: var(--alarm); }
 </style>
 </head>
 <body>
@@ -93,6 +102,7 @@
   <div id="mon-side-nav" class="side-nav" role="navigation" aria-label="Разделы Монитора">
     <button type="button" class="side-nav-btn" data-tab="services">Сервисы</button>
     <button type="button" class="side-nav-btn" data-tab="tokens">Токены и кэш</button>
+    <button type="button" class="side-nav-btn" data-tab="alerts">Правила</button>
     <button type="button" class="side-nav-btn" data-tab="recovery">Надзор</button>
     <div class="side-nav-hint">Разделы открываются по прямой ссылке (?tab=…) и сохраняются после обновления.</div>
   </div>
@@ -165,6 +175,31 @@
     </div>
   </section>
 
+  <section class="pane" id="pane-alerts" hidden>
+    <div class="cards" id="alerts-kpis"></div>
+    <form class="alert-form" id="alert-form">
+      <label>Название<input class="filter-sel" id="af-name" required placeholder="Всплеск ошибок MCP"></label>
+      <label>Сервис<input class="filter-sel" id="af-service" value="*" placeholder="* или gateway"></label>
+      <label>Шаблон (regex)<input class="filter-sel" id="af-pattern" placeholder="ERROR|Traceback (пусто = все)"></label>
+      <label>Окно, сек<input class="filter-sel" id="af-window" type="number" min="10" max="86400" value="300"></label>
+      <label>Порог<input class="filter-sel" id="af-threshold" type="number" min="1" value="20"></label>
+      <label>Уровень<select class="filter-sel" id="af-severity"><option value="warn">Внимание</option><option value="critical">Критично</option></select></label>
+      <label>Реакция<select class="filter-sel" id="af-action"><option value="investigate">Разбор SAM</option><option value="alert_user">Сообщить</option><option value="status_only">Только статус</option></select></label>
+      <div class="alert-form-actions">
+        <button type="submit" class="sam-btn primary">Добавить правило</button>
+      </div>
+    </form>
+    <div id="alert-form-msg" style="font-size:12.5px;color:var(--alarm);margin:-0.5rem 0 0.8rem" hidden></div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr><th>Статус</th><th>Правило</th><th>Сервис / шаблон</th><th class="num">Порог</th><th>Уровень</th><th>Реакция</th><th>Автор</th><th>Действия</th></tr>
+        </thead>
+        <tbody id="alerts-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
   <section class="pane" id="pane-recovery" hidden>
     <div class="cards" id="rec-kpis"></div>
     <div class="tbl-wrap">
@@ -180,17 +215,21 @@
 
 <script>
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const VALID_TABS = ['services', 'tokens', 'recovery'];
+const VALID_TABS = ['services', 'tokens', 'alerts', 'recovery'];
 const TAB_META = {
   services: ['Монитор · Сервисы', 'Логи сервисов со свёрткой повторов на сервере.'],
   tokens: ['Монитор · Токены и кэш', 'Группировка по моделям, медианы задержки, тренд KV-кэша и пагинация.'],
+  alerts: ['Монитор · Правила', 'Динамические хелсчеки по логам (из панели или от самой SAM) через шину событий.'],
   recovery: ['Монитор · Надзор', 'Состояние автономного надзора и журнал проверок SHA-256.'],
 };
 
 const ROLE_LABELS = {
   main: 'Основная', judge: 'Оценка', guard: 'Страж', workflow: 'Сценарий',
-  worker: 'Воркер', summarize: 'Сжатие', fast: 'Быстрая',
+  worker: 'Воркер', summarize: 'Сжатие', fast: 'Быстрая', unknown: 'Прочее',
 };
+const ALERT_ACTION_LABELS = { investigate: 'Разбор SAM', alert_user: 'Сообщить', status_only: 'Только статус' };
+const ALERT_CREATOR_LABELS = { system: 'Система', user: 'Пользователь', sam: 'SAM' };
+const ALERT_SEV_META = { warn: ['Внимание', 'warn'], critical: ['Критично', 'bad'] };
 const STATE_META = {
   green: ['Норма', 'ok'], degraded: ['Деградация', 'warn'], degraded_supervisor: ['Сбой надзора', 'warn'],
   recovering: ['Восстановление', 'warn'], halted: ['Заблокирован', 'bad'], stopped: ['Выключен', 'dim'],
@@ -444,9 +483,92 @@ async function loadRecovery() {
   }
 }
 
+async function loadAlerts() {
+  try {
+    const r = await fetch('/sam/stand/alerts');
+    const d = await r.json();
+    const s = d.summary || {};
+    document.getElementById('alerts-kpis').innerHTML = `
+      <div class="kpi"><div class="kpi-lbl">Всего правил</div><div class="kpi-val">${s.total || 0}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Сработало</div><div class="kpi-status">${s.firing ? statusBadge('Сработало: ' + s.firing, 'bad') : statusBadge('Норма', 'ok')}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Активных</div><div class="kpi-val">${s.enabled || 0}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Создано SAM</div><div class="kpi-val">${s.by_sam || 0}</div></div>`;
+    const tbody = document.getElementById('alerts-rows');
+    const rules = d.rules || [];
+    if (!rules.length) { tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted)">Правил пока нет</td></tr>'; return; }
+    tbody.innerHTML = rules.map((ru) => {
+      const stBadge = ru.status === 'firing'
+        ? statusBadge(`Сработал: ${ru.matches}`, 'bad', (ru.matched_services || []).join(', '))
+        : ru.status === 'disabled'
+          ? statusBadge('Выключен', 'dim')
+          : statusBadge(ru.matches ? `Норма (${ru.matches})` : 'Норма', 'ok');
+      const [sevLbl, sevTone] = ALERT_SEV_META[ru.severity] || [ru.severity, 'dim'];
+      const pat = ru.pattern ? `<code>${esc(ru.pattern)}</code>` : '<span style="color:var(--muted)">любые строки</span>';
+      return `<tr>
+        <td>${stBadge}</td>
+        <td><strong>${esc(ru.name)}</strong><div style="font-size:11px;color:var(--muted)">${esc(ru.id)}</div></td>
+        <td>${esc(ru.service)} · ${pat}</td>
+        <td class="num">≥ ${ru.threshold} / ${ru.window_s}с</td>
+        <td>${statusBadge(sevLbl, sevTone)}</td>
+        <td>${esc(ALERT_ACTION_LABELS[ru.action] || ru.action)}</td>
+        <td>${esc(ALERT_CREATOR_LABELS[ru.created_by] || ru.created_by)}</td>
+        <td style="white-space:nowrap">
+          <button type="button" class="mini-btn" data-toggle-id="${esc(ru.id)}" data-next="${ru.enabled ? '0' : '1'}">${ru.enabled ? 'Выкл' : 'Вкл'}</button>
+          <button type="button" class="mini-btn danger" data-del-id="${esc(ru.id)}">Удалить</button>
+        </td>
+      </tr>`;
+    }).join('');
+    tbody.querySelectorAll('[data-toggle-id]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        await fetch(`/sam/stand/alerts/${encodeURIComponent(btn.dataset.toggleId)}`, {
+          method: 'PATCH', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ enabled: btn.dataset.next === '1' }),
+        });
+        loadAlerts();
+      });
+    });
+    tbody.querySelectorAll('[data-del-id]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        await fetch(`/sam/stand/alerts/${encodeURIComponent(btn.dataset.delId)}`, { method: 'DELETE' });
+        loadAlerts();
+      });
+    });
+  } catch (e) {
+    document.getElementById('alerts-rows').innerHTML = `<tr><td colspan="8" class="log-err">${esc(e)}</td></tr>`;
+  }
+}
+
+document.getElementById('alert-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const msg = document.getElementById('alert-form-msg');
+  msg.hidden = true;
+  const payload = {
+    name: document.getElementById('af-name').value.trim(),
+    service: document.getElementById('af-service').value.trim() || '*',
+    pattern: document.getElementById('af-pattern').value,
+    window_s: parseInt(document.getElementById('af-window').value, 10) || 300,
+    threshold: parseInt(document.getElementById('af-threshold').value, 10) || 20,
+    severity: document.getElementById('af-severity').value,
+    action: document.getElementById('af-action').value,
+  };
+  const r = await fetch('/sam/stand/alerts', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
+  });
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({}));
+    msg.textContent = err.detail || 'Не удалось сохранить правило';
+    msg.hidden = false;
+    return;
+  }
+  document.getElementById('af-name').value = '';
+  document.getElementById('af-pattern').value = '';
+  loadAlerts();
+});
+
 function refreshActive() {
   if (state.tab === 'services') loadLogsList();
   else if (state.tab === 'tokens') loadTokens();
+  else if (state.tab === 'alerts') loadAlerts();
   else if (state.tab === 'recovery') loadRecovery();
 }
 
