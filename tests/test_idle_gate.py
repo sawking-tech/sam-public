@@ -136,7 +136,7 @@ async def test_text_and_voice_turns_hold_the_gate(monkeypatch, kind):
         return SimpleNamespace(addressed="background") if kind == "voice" else "ответ"
     if kind == "text":
         monkeypatch.setattr(agent._runner_module, "run_turn", turn)
-        monkeypatch.setattr(agent, "_get_runner_deps", lambda: None)
+        monkeypatch.setattr(agent, "_get_runner_deps", lambda *_a, **_kw: None)
         await agent.SAMAgentRunner().run("привет", device_id="t")
     else:
         monkeypatch.setattr(agent._voice_turn_module, "run_voice_turn", turn)

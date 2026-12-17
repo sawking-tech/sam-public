@@ -564,9 +564,10 @@ async def run_turn(
 ) -> str:
     """Один ход в рамке учёта внешнего текста (gateway/turn_taint.py): итог агента или системный ход - внешний
     вход, правка души в таком ходе не пройдёт."""
+    brief = deps.voice_limits_for(device_id or "default") if deps is not None else False
     with (
         turn_taint.turn_scope(turn_taint.external_input(message, _system_call)),
-        _reasoning.brief_scope(deps.voice_limits_for(device_id or "default")),
+        _reasoning.brief_scope(brief),
     ):
         return await _run_turn(deps, message, device_id, user_id, _system_call, images, persist_reply)
 
