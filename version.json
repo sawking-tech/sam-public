@@ -1,6 +1,22 @@
 {
-  "version": "0.9.0-beta",
+  "version": "0.9.0-beta.2",
   "releaseNotes": {
+    "0.9.0-beta.2": {
+      "headline": "Bottom-pinned live working focus (pin_down), cleaner history compression without stale skill leaks, and SQLite/Cortex runtime stability.",
+      "highlights": [
+        "WorkingBoard and ContextBuilder now support pin_down: active files stay pinned right before the current turn with a dedicated budget and turn TTL auto-unpin, keeping the upper prompt KV-cache intact when edited or swapped.",
+        "History compression properly expires stale loaded skills across summaries, deduplicates repeated skill loads, drains warm B0 overflow back within quota, protects meaningful user critiques, questions, and URLs from false ignore, and strips tool/linger metadata from generated summaries.",
+        "Local SQLite, Cortex, and stand management fixes eliminate startup stalls, log noise, summary/task edge-case failures, and keep disabled module probes out of startup, health checks, and restarts."
+      ],
+      "ru": {
+        "headline": "Горячий рабочий фокус внизу контекста (pin_down), чистое сжатие истории без утечек прочитанных скиллов и стабилизация локального рантайма.",
+        "highlights": [
+          "WorkingBoard и ContextBuilder получили режим pin_down: редактируемые файлы закрепляются прямо перед ходом с отдельным бюджетом и авто-откреплением по ходам, не сбрасывая верхний KV-кэш при правке или замене.",
+          "Сжатие истории корректно закрывает старые загруженные скиллы сквозь сводки, убирает дубли одинаковых скиллов, возвращает переполненный тёплый B0 в квоту, защищает важные замечания, вопросы и ссылки пользователя от ложного ignore и очищает служебные поля у сводок.",
+          "Исправления в SQLite, Cortex и управлении стендом убирают сбои сводок и задач, лишний шум логов и удерживают отключённые модули вне запуска, /health и перезапуска."
+        ]
+      }
+    },
     "0.9.0-beta": {
       "headline": "Autonomous memory and workflow layers, KV-cache context builder, Monitor app with CCR-style token analytics, and Grafana-style dynamic log alerts.",
       "highlights": [
