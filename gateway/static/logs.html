@@ -38,6 +38,11 @@
   .log-box { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sam);
     padding: 12px 14px; font-family: var(--font-num); font-size: 12.5px; line-height: 1.5;
     max-height: 66dvh; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+  .log-ts { color: var(--muted); opacity: 0.65; margin-right: 6px; }
+  .log-tag { color: var(--ice); font-weight: 600; }
+  .log-lvl-info { color: var(--ice); font-weight: 600; }
+  .log-lvl-warn { color: var(--amber); font-weight: 600; }
+  .log-lvl-err { color: var(--alarm); font-weight: 600; }
   .log-err { color: var(--alarm); }
   .log-warn { color: var(--amber); }
   .log-bus { color: var(--ice); }
@@ -295,22 +300,39 @@ function switchTab(tab, push = true) {
 }
 
 const DUP_SUFFIX_RE = /\s+\[((?:\d{2}:\d{2}:\d{2}-\d{2}:\d{2}:\d{2}\s+·\s+)?×\d+)\]$/;
+const LOG_TS_HEAD_RE = /^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})\s+(?:\d{2}:\d{2}:\d{2}\s+)?/;
+
+function formatLogLine(line) {
+  const mDup = line.match(DUP_SUFFIX_RE);
+  let rest = mDup ? line.slice(0, mDup.index) : line;
+  const badge = mDup ? `<span class="log-dup">${esc(mDup[1])}</span>` : '';
+
+  let tsHtml = '';
+  const mTs = rest.match(LOG_TS_HEAD_RE);
+  if (mTs) {
+    tsHtml = `<span class="log-ts">${esc(mTs[1].slice(11))}</span>`;
+    rest = rest.slice(mTs[0].length);
+  }
+
+  let bodyHtml = esc(rest);
+  if (/error|exception|traceback|fail|critical/i.test(rest)) {
+    bodyHtml = `<span class="log-err">${bodyHtml}</span>`;
+  } else if (/\[wrn\]|\bwarn(?:ing)?\b|timeout|halted|остановлен/i.test(rest)) {
+    bodyHtml = `<span class="log-warn">${bodyHtml}</span>`;
+  } else {
+    bodyHtml = bodyHtml
+      .replace(/^(\[[^\]]{1,24}\])/, '<span class="log-tag">$1</span>')
+      .replace(/^(INFO:)/, '<span class="log-lvl-info">$1</span>');
+  }
+  return tsHtml + bodyHtml + badge;
+}
 
 function renderLogLines() {
   const q = document.getElementById('log-filter').value.trim().toLowerCase();
   const box = document.getElementById('log-content');
   const filtered = q ? rawLogLines.filter((l) => l.toLowerCase().includes(q)) : rawLogLines;
   if (!filtered.length) { box.textContent = 'Нет строк.'; return; }
-  box.innerHTML = filtered.map((line) => {
-    const m = line.match(DUP_SUFFIX_RE);
-    const mainText = m ? line.slice(0, m.index) : line;
-    const badge = m ? `<span class="log-dup">${esc(m[1])}</span>` : '';
-    const cls = /error|exception|traceback|fail/i.test(mainText) ? 'log-err'
-      : /warn|timeout|halted|остановлен/i.test(mainText) ? 'log-warn'
-      : /\[bus\]|\[tool\]/i.test(mainText) ? 'log-bus' : '';
-    const html = cls ? `<span class="${cls}">${esc(mainText)}</span>` : esc(mainText);
-    return html + badge;
-  }).join('\n');
+  box.innerHTML = filtered.map(formatLogLine).join('\n');
   box.scrollTop = box.scrollHeight;
 }
 
