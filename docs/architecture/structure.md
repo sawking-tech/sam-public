@@ -7,10 +7,11 @@
 
 | Блок | Роль | Процесс |
 |---|---|---|
-| `common/` | чистый leaf-слой без зависимостей: `env`, `cli_base`, `access`, `privilege_key`, `secret_mask`, `app_tools`, `bus_health`, `speech_meta`, `cli_utils`, `log_tail` | библиотека (импортируется всеми пакетами) |
+| `common/` | чистый leaf-слой без зависимостей: `env`, `json_io`, `features`, `proc_tree`, `cli_base`, `access`, `privilege_key`, `secret_mask`, `app_tools`, `bus_health`, `speech_meta`, `cli_utils`, `log_tail`, `log_alerts` | библиотека (импортируется всеми пакетами) |
 | `cortex/` | **Слой 1 (базовый харнес):** агентское ядро (`core/`: `agent_loop`, `working_board`, `task_compaction`), ACP-агент (`acp/`), автономный надзор, пульс и восстановительный агент (`supervisor/`), карта (`SYSTEM_MAP.md`) | `python -m cortex.acp`, `python -m cortex.supervisor` |
 | `memory/` | **Автономный слой памяти и контекста (0 импортов из `gateway/` и органов):** `ContextJournal` (Checkpoint+WAL), `ContextThreadRepo` + `memory/repos/`, `ContextBuilder` (под KV-кэш), зональная разметка `segments`, система ассоциаций `associations` | библиотека (`memory/`) |
-| `gateway/` | **Слой 2 (HTTP/WS-фасад и корень композиции):** маршруты, шина-клей `EventBus`, сжатие, песочница, приложения (`/apps`), планировщик workflow | процесс `uvicorn gateway.main:app`, порт 8000 |
+| `workflow_engine/` | **Автономный движок проактивности и workflow (0 импортов из `gateway/` и органов, `#60`):** `engine` (планировщик), `spec`, `gates`, `ask`, `push_queue`, `push_dispatch` | библиотека (`workflow_engine/`, готово к отдельному процессу) |
+| `gateway/` | **Слой 2 (HTTP/WS-фасад и корень композиции):** маршруты, шина-клей `EventBus`, сжатие, песочница, приложения (`/apps`, `/logs`) | процесс `uvicorn gateway.main:app`, порт 8000 |
 | `voice/` | голосовой слой: слух, синтез, шина, мост, тикер | процессы `voice.layer.voice`, `.bridge`, `.ticker` |
 | `mcp/` | MCP-серверы и агрегатор | процесс `mcp/mcp_aggregator.py`, порт 3000; остальные — его дочерние |
 | `radar/` | радар присутствия, отдельное приложение (на паузе, `SAM_RADAR=1`) | процесс `python -m radar.presence_service`, порт 8010 |
@@ -41,7 +42,7 @@
 | `compression.py`, `compression_watch.py`, `memory_extract.py`, `dream.py` | контекст: сжатие, извлечение фактов, ночное обслуживание |
 | `rag.py`, `lexical.py`, `recall.py`, `recall_history.py`, `embed_model.py`, `embedder_client.py`, `embedder_service.py` | память: поиск, слова, эмбеддер |
 | `guard.py`, `guard_scope.py`, `tool_policy.py`, `readonly_command.py`, `turn_taint.py`, `command_auth.py`, `secret_mask.py`, `privilege_key.py`, `access.py`, `core_paths.py` | допуск и защита: политика, судья, ключи, маска секретов |
-| `workflows.py`, `workflow_spec.py`, `workflow_gates.py`, `workflow_ask.py`, `push_queue.py`, `push_dispatch.py` | проактивность: планировщик, файл, условие вызова, очередь к модели |
+| `workflows.py`, `workflow_spec.py`, `workflow_gates.py`, `workflow_ask.py`, `push_queue.py`, `push_dispatch.py` | тонкие `sys.modules`-алиасы на автономный пакет `workflow_engine/` (`#60`) |
 | `event_bus.py`, `session_lock.py`, `main_model.py`, `voice_turn.py`, `voice_socket.py`, `addressee.py`, `fast_voice_gate.py`, `fast_backoff.py`, `phrase_class.py`, `reply_class.py`, `spoken_history.py`, `speech_meta.py`, `stt_dedup.py` | ход и речь: шина, замок сессии, основная модель, голосовой ход, кому сказана фраза |
 | `stand_checks.py`, `stand_report.py`, `stand_watch_keeper.py`, `stand_silence.py`, `health.py`, `restart.py` | стенд: проверки, отчёты, надзор, перезапуск |
 | `static/` | монитор, каркас страниц, страница приложений |

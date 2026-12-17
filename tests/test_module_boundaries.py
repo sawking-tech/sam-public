@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SAM_PACKAGES = frozenset({"common", "gateway", "cortex", "voice", "radar", "mcp"})
+SAM_PACKAGES = frozenset({"common", "gateway", "cortex", "memory", "workflow_engine", "voice", "radar", "mcp"})
 MIGRATED_LEAF_MODULES = frozenset({"env", "access", "privilege_key", "secret_mask", "app_tools", "speech_meta"})
 # Храповик (ratchet) на срок жизни sys.modules-алиасов в gateway/: число не может расти, только уменьшаться до 0
 LEGACY_LEAF_TESTS_CEILING = 32
@@ -54,16 +54,16 @@ def test_packages_import_leaf_utils_from_common_not_gateway(pkg):
     assert violations == [], f"{pkg}/ должен импортировать leaf-утилиты из common/*: {violations}"
 
 
-@pytest.mark.parametrize("pkg", ["cortex", "memory"])
+@pytest.mark.parametrize("pkg", ["cortex", "memory", "workflow_engine"])
 def test_autonomous_packages_have_zero_imports_from_gateway(pkg):
     violations = []
     for rel, line, target in _iter_imports(REPO_ROOT / pkg):
         if target == "gateway" or target.startswith("gateway."):
             violations.append(f"{rel}:{line} -> {target}")
-    assert violations == [], f"{pkg}/ должен быть автономен от gateway/ (#27, #47): {violations}"
+    assert violations == [], f"{pkg}/ должен быть автономен от gateway/ (#27, #47, #60): {violations}"
 
 
-@pytest.mark.parametrize("pkg", ["cortex", "memory"])
+@pytest.mark.parametrize("pkg", ["cortex", "memory", "workflow_engine"])
 def test_autonomous_packages_have_zero_imports_from_organs(pkg):
     local_mcp = frozenset(p.stem for p in (REPO_ROOT / "mcp").glob("*.py"))
     violations = []
