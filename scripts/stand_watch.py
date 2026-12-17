@@ -90,14 +90,17 @@ BACKOFF_MAX = env_float("SAM_STAND_WATCH_BACKOFF_MAX", 8.0)
 
 
 def compression_stalled(session: dict, stale_s: float = COMPRESS_STALE_S) -> bool:
-    """Выше потолка, и последнее сжатие старше порога (или его не было), и сейчас не идёт и не ждёт паузы свежее.
-    Ожидание паузы в разговоре (до SAM_COMPRESS_IDLE_MAX_S) - работа, не остановка: 15 окт сжатие voice ждало паузы,
-    хвост тем временем перерос потолок, и надзор назвал ожидание остановкой, а голос рассказал об этом человеку."""
+    """Выше потолка, и либо держится на потолке дольше порога непрерывно, либо последнее сжатие старше порога,
+    и сейчас не идёт и не ждёт паузы свежее. Ожидание паузы (до SAM_COMPRESS_IDLE_MAX_S) - работа, не остановка;
+    above_ceiling_s ловит случай, когда мелкие проходы сбрасывают last_ok_ago_s, но не опускают хвост ниже потолка."""
     if not session.get("above_ceiling"):
         return False
     for busy in (session.get("running_s"), session.get("waiting_s")):
         if busy is not None and busy < stale_s:
             return False
+    above_s = session.get("above_ceiling_s")
+    if above_s is not None and above_s > stale_s:
+        return True
     ago = session.get("last_ok_ago_s")
     return ago is None or ago > stale_s
 

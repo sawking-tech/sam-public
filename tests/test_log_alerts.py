@@ -117,3 +117,33 @@ def test_log_alert_workflow_file_loads_cleanly():
     assert "name: log-alert" in text
     assert "name: log_alert_fired" in text
     assert "<silent></silent>" in text
+
+
+def test_legacy_store_merges_new_default_rules_and_remembers_deleted(tmp_path):
+    legacy = tmp_path / "log_alerts.json"
+    legacy.write_text(json.dumps({
+        "rules": [r.to_dict() for r in la.DEFAULT_RULES if r.id in {"log-storm", "error-spike"}],
+    }, ensure_ascii=False), encoding="utf-8")
+    store = la.LogAlertStore(legacy)
+    ids = {r.id for r in store.list_rules()}
+    assert ids == {"log-storm", "error-spike", "http-5xx", "mcp-tool-fail", "supervisor-halt"}
+
+    assert store.delete_rule("http-5xx") is True
+    assert "http-5xx" not in {r.id for r in la.LogAlertStore(legacy).list_rules()}
+
+
+def test_stand_alerts_endpoint_does_not_steal_eval_cooldowns(tmp_path, monkeypatch):
+    monkeypatch.setenv(la.RULES_FILE_ENV, str(tmp_path / "alerts.json"))
+    monkeypatch.setattr(la.log_tail, "LOGS_DIR", tmp_path)
+    gw_log = tmp_path / "gateway.log"
+    gw_log.write_text("\n".join(["ERROR: boom"] * 6), encoding="utf-8")
+    gw_main._log_alert_cooldowns.clear()
+    try:
+        client = TestClient(gw_main.app)
+        res = client.get("/sam/stand/alerts")
+        assert res.status_code == 200
+        assert gw_main._log_alert_cooldowns == {}
+        _, fired = la.evaluate_rules(la.LogAlertStore().list_rules(), logs_dir=tmp_path, state=gw_main._log_alert_cooldowns)
+        assert any(ev["rule_id"] == "error-spike" for ev in fired)
+    finally:
+        gw_main._log_alert_cooldowns.clear()

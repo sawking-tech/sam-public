@@ -26,10 +26,12 @@ def _health(**session):
     (_health(above_ceiling=True, last_ok_ago_s=3600, running_s=30), {"compress:voice": sw.UP}),
     (_health(above_ceiling=True, last_ok_ago_s=3600, waiting_s=100), {"compress:voice": sw.UP}),    # ждёт паузы (SAM-220)
     (_health(above_ceiling=True, last_ok_ago_s=3600, waiting_s=900), {"compress:voice": sw.STALLED}),  # ждёт слишком долго
+    (_health(above_ceiling=True, last_ok_ago_s=60, above_ceiling_s=700), {"compress:voice": sw.STALLED}),  # мелкие сжатия сбивают ago, но потолок висит
+    (_health(above_ceiling=True, last_ok_ago_s=60, above_ceiling_s=120), {"compress:voice": sw.UP}),
     (None, {}),                                    # шлюз лежит
     ({"status": "ok"}, {}),                        # старый шлюз без раздела compression
 ], ids=["no-recent", "never", "hung", "below-ceiling", "recent", "running", "waiting-pause", "waiting-too-long",
-        "gateway-down", "old-gateway"])
+        "stuck-above-ceiling", "briefly-above-ceiling", "gateway-down", "old-gateway"])
 def test_stand_watch_flags_stalled_compression(health, expected):
     assert sw.compression_states(health, STALE) == expected
 

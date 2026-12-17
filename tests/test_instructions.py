@@ -81,3 +81,14 @@ def test_instruction_texts_carry_no_service_comments():
     text = instructions.DEFAULT_PATH.read_text(encoding="utf-8")
     comments = [c for c in prompt_md._COMMENT.findall(text)]
     assert [c for c in comments if any(m in c for m in ("Решение", "SAM-", "ADR", " окт"))] == []
+
+
+@pytest.mark.parametrize("voice, expect_section, forbid_sections", [
+    (True, "ORAL_SPEECH", ("TEXT_CHAT",)),
+    (False, "TEXT_CHAT", ("ORAL_SPEECH", "HEARD", "HEARING")),
+], ids=["voice", "text-chat"])
+def test_system_prompt_template_branches_voice_and_text_chat(voice, expect_section, forbid_sections):
+    tmpl = system.system_prompt_template(voice=voice)
+    assert instructions.section(expect_section) in tmpl
+    for name in forbid_sections:
+        assert instructions.section(name) not in tmpl

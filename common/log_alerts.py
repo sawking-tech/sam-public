@@ -196,6 +196,9 @@ def validate_rule(raw: dict, *, default_creator: str = "user") -> LogAlertRule:
     )
 
 
+_DEFAULT_RULE_IDS = frozenset(r.id for r in DEFAULT_RULES)
+
+
 class LogAlertStore:
     """Атомарное хранилище правил в JSON-файле; при первом чтении засевает DEFAULT_RULES."""
 
@@ -206,35 +209,54 @@ class LogAlertStore:
     def path(self) -> Path:
         return self._path if self._path is not None else rules_file_path()
 
-    def _save(self, rules: list[LogAlertRule]) -> None:
-        p = self.path
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(p.suffix + ".tmp")
-        payload = {"rules": [r.to_dict() for r in rules]}
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, p)
-
-    def list_rules(self) -> list[LogAlertRule]:
+    def _read_raw(self) -> tuple[list[LogAlertRule], list[str]] | None:
         p = self.path
         if not p.is_file():
-            return list(DEFAULT_RULES)
+            return None
         try:
             doc = json.loads(p.read_text(encoding="utf-8"))
             raw_list = doc.get("rules") if isinstance(doc, dict) else doc
             if not isinstance(raw_list, list):
-                return list(DEFAULT_RULES)
+                return None
+            deleted = (
+                [str(x) for x in (doc.get("deleted_defaults") or []) if isinstance(x, str)]
+                if isinstance(doc, dict) else []
+            )
             out: list[LogAlertRule] = []
             for item in raw_list:
                 try:
                     out.append(validate_rule(item))
                 except ValueError:
                     continue
-            return out
+            return out, deleted
         except (OSError, ValueError):
+            return None
+
+    def _save(self, rules: list[LogAlertRule], deleted_defaults: list[str] | None = None) -> None:
+        p = self.path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        payload: dict[str, Any] = {"rules": [r.to_dict() for r in rules]}
+        if deleted_defaults:
+            payload["deleted_defaults"] = sorted(set(deleted_defaults))
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+
+    def list_rules(self) -> list[LogAlertRule]:
+        loaded = self._read_raw()
+        if loaded is None:
             return list(DEFAULT_RULES)
+        out, deleted = loaded
+        skip = {r.id for r in out} | set(deleted)
+        for default in DEFAULT_RULES:
+            if default.id not in skip:
+                out.append(default)
+        return out
 
     def upsert_rule(self, raw: dict, *, default_creator: str = "user") -> LogAlertRule:
         rule = validate_rule(raw, default_creator=default_creator)
+        loaded = self._read_raw()
+        deleted = loaded[1] if loaded is not None else []
         rules = self.list_rules()
         replaced = False
         for i, existing in enumerate(rules):
@@ -244,25 +266,32 @@ class LogAlertStore:
                 break
         if not replaced:
             rules.append(rule)
-        self._save(rules)
+        deleted = [d for d in deleted if d != rule.id]
+        self._save(rules, deleted)
         return rule
 
     def toggle_rule(self, rule_id: str, enabled: bool) -> LogAlertRule | None:
+        loaded = self._read_raw()
+        deleted = loaded[1] if loaded is not None else []
         rules = self.list_rules()
         for i, existing in enumerate(rules):
             if existing.id == rule_id:
                 updated = LogAlertRule(**{**existing.to_dict(), "enabled": bool(enabled)})
                 rules[i] = updated
-                self._save(rules)
+                self._save(rules, deleted)
                 return updated
         return None
 
     def delete_rule(self, rule_id: str) -> bool:
+        loaded = self._read_raw()
+        deleted = list(loaded[1]) if loaded is not None else []
         rules = self.list_rules()
         kept = [r for r in rules if r.id != rule_id]
         if len(kept) == len(rules):
             return False
-        self._save(kept)
+        if rule_id in _DEFAULT_RULE_IDS and rule_id not in deleted:
+            deleted.append(rule_id)
+        self._save(kept, deleted)
         return True
 
 
