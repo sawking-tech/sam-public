@@ -49,6 +49,19 @@ def test_features_cli_check_exit_codes(monkeypatch):
     assert features._cli_main(["bad"]) == 2
 
 
+@pytest.mark.parametrize("module_name", ["common.features", "gateway.features"])
+def test_features_cli_subprocess_respects_disabled_flag(module_name):
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "SAM_DEP__VOICE__ENABLED": "false", "SAM_DEP__TTS__ENABLED": "false"}
+    res_voice = subprocess.run([sys.executable, "-m", module_name, "check", "dep", "voice"], env=env)
+    res_tts = subprocess.run([sys.executable, "-m", module_name, "check", "dep", "tts"], env=env)
+    assert res_voice.returncode == 1
+    assert res_tts.returncode == 1
+
+
 def test_restart_refuses_disabled_components():
     env = {
         "SAM_DEP__VOICE__ENABLED": "false",

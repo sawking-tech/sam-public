@@ -371,7 +371,7 @@ $pids = @()
 function Test-SamFeature([string]$Kind, [string]$Key) {
     Push-Location $ROOT
     try {
-        & $PYTHON -m gateway.features check $Kind $Key *> $null
+        & $PYTHON -m common.features check $Kind $Key *> $null
         return ($LASTEXITCODE -eq 0)
     } finally {
         Pop-Location
