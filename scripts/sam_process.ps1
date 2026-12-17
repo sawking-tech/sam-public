@@ -21,8 +21,10 @@ function Get-ComponentLogName([string]$Title) {
 function New-ComponentScript([string]$Root, [string]$Title, [string]$Command, [string]$StopFlag,
                              [int]$RestartPause = 3, [string]$LogFile = '') {
     $tmp = [System.IO.Path]::GetTempFileName() -replace '\.tmp$', '.ps1'
-    # С логом: вывод и ошибки процесса - в файл UTF-8 без обёртки PowerShell NativeCommandError/RemoteException на stderr
-    $run = if ($LogFile) { "& { $Command } 2>&1 | ForEach-Object { if (`$_ -is [System.Management.Automation.ErrorRecord]) { `$_.Exception.Message } else { `"`$_`" } } | Where-Object { `$_ -ne '' } | Out-File -FilePath '$LogFile' -Append -Encoding utf8" } else { $Command }
+    # Единый формат лога всех компонентов: YYYY-MM-DD HH:MM:SS <строка> (без обёртки PowerShell RemoteException на stderr)
+    $run = if ($LogFile) {
+        "& { $Command } 2>&1 | ForEach-Object { `$m = if (`$_ -is [System.Management.Automation.ErrorRecord]) { `$_.Exception.Message } else { `"`$_`" }; if (`$m -and `$m.Trim()) { if (`$m -match '^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}') { `$m } else { `"`$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') `$m`" } } } | Out-File -FilePath '$LogFile' -Append -Encoding utf8"
+    } else { $Command }
     $say = if ($LogFile) { "Out-File -FilePath '$LogFile' -Append -Encoding utf8 -InputObject" } else { "Write-Host -ForegroundColor Yellow" }
     $rotate = if ($LogFile) { @"
     if ((Test-Path '$LogFile') -and (Get-Item '$LogFile').Length -gt $COMPONENT_LOG_MAX_BYTES) {
@@ -40,7 +42,7 @@ while (-not (Test-Path '$StopFlag')) {
     $run
     if (Test-Path '$StopFlag') { break }
     `$restarts++
-    $say "[SAM] $Title stopped (exit `$LASTEXITCODE), restart #`$restarts in $RestartPause s"
+    $say "`$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [SAM] $Title stopped (exit `$LASTEXITCODE), restart #`$restarts in $RestartPause s"
     Start-Sleep $RestartPause
 }
 exit 0
