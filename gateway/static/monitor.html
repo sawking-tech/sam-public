@@ -40,7 +40,7 @@
     #log::-webkit-scrollbar-thumb { background: var(--line); }
     #log-older[hidden] { display: none; }
     /* отладка: запросы к модели, рассуждения, пустые и фоновые вызовы - по флажку во вкладке «Фильтр» */
-    body:not(.show-debug) .ev-debug { display: none; }   /* показ - своей раскладкой строки, без отката к браузерной */
+    body:not(.show-debug) .ev-debug, body:not(.show-debug) .ev-div { display: none; }   /* показ - своей раскладкой строки */
 
     /* В полосе: лаконичные пилюли статуса по центру, связь, счётчик, задачи и STOP справа */
     .mon-status { display: inline-flex; gap: 8px; align-items: center; min-width: 0; }
