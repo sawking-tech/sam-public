@@ -1513,12 +1513,12 @@ async def shell_config(request: Request):
 
 @app.get("/monitor")
 async def monitor_page():
-    return FileResponse(_STATIC / "monitor.html")
+    return FileResponse(_STATIC / "monitor.html", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/logs")
 async def logs_page():
-    return FileResponse(_STATIC / "logs.html")
+    return FileResponse(_STATIC / "logs.html", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/sam/stand/tokens")

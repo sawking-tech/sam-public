@@ -116,19 +116,28 @@ class CompressionWatch:
 
     def _session_status(self, session_id: str, state: _State) -> dict:
         msgs, tokens = compression.pending_tail(self._load(session_id))
-        last_ok = self._last_ok(session_id)
-        now, tick = self._now(), self._clock()
+        last_ok = _as_utc_naive(self._last_ok(session_id))
+        now, tick = _as_utc_naive(self._now()), self._clock()
         return {
             "pending_msgs": msgs,
             "pending_tokens": tokens,
             "above_ceiling": msgs >= self._ceiling_msgs or tokens >= self._ceiling_tokens,
             "last_ok": last_ok.isoformat() + "Z" if last_ok else None,
-            "last_ok_ago_s": round((now - last_ok).total_seconds()) if last_ok else None,
+            "last_ok_ago_s": round((now - last_ok).total_seconds()) if (last_ok and now) else None,
             "waiting_s": _since(tick, state.waiting_since),
             "running_s": _since(tick, state.running_since),
             "last_error": state.last_error,
             "last_error_at": state.last_error_at.isoformat() + "Z" if state.last_error_at else None,
         }
+
+
+def _as_utc_naive(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        from datetime import timezone
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 
 def _since(tick: float, start: float | None) -> int | None:

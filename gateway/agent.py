@@ -2810,7 +2810,10 @@ def _record_pool(short_id: str) -> None:
     if pool is None or not _mongo_ok:
         return
     try:
-        _db.tasks.update_one({"id": {"$regex": f"^{short_id}"}}, {"$set": {"pool_steps": pool}})
+        if isinstance(_db, _SqliteStore):
+            _sqlite_tasks.update_fields(_db, short_id, {"pool_steps": pool})
+        else:
+            _db.tasks.update_one({"id": {"$regex": f"^{short_id}"}}, {"$set": {"pool_steps": pool}})
     except Exception as e:
         print(f"[DevBudget] ERROR размер пула {short_id} не записан ({type(e).__name__}): {e}")
 
@@ -2871,7 +2874,10 @@ _RECENT_NAMES = 20   # имён задач для подсказки при пр
 
 def _running_duplicate(name: str, description: str, creator: str) -> dict | None:
     """Идущая задача о той же работе (gateway/tools/tasks.duplicate_task); создатель-агент себе не дубль."""
-    running = list(_db.tasks.find({"status": {"$in": ["pending", "running"]}}, {"_id": 0, "stages": 0}))
+    if isinstance(_db, _SqliteStore):
+        running = _sqlite_tasks.list_tasks(_db, limit=100)
+    else:
+        running = list(_db.tasks.find({"status": {"$in": ["pending", "running"]}}, {"_id": 0, "stages": 0}))
     found, _ = _apps.scan(_apps.APPS_DIR)
     own = creator[len("task:"):] if creator.startswith("task:") else ""
     return _tasks_tool.duplicate_task(name, description, running, [m.slug for m in found], own_id=own)
@@ -2917,12 +2923,18 @@ def _dev_budget_state(now=None):
     explicit = os.getenv(dev_budget.BUDGET_SOURCES_ENV)
     alive = dev_budget.budget_sources() if explicit else (balance.alive_sources(balances, book.fx_per_usd) or None)
     money = balance.total_rub(balances, alive or frozenset(balances), book.fx_per_usd)   # общая сумма денег по всем счетам
-    light = frozenset(f"task:{str(t['id'])[:8]}" for t in _db.tasks.find(
-        {"pool_steps": {"$lte": dev_budget.LIGHT_TASK_STEPS}}, {"id": 1}))     # лёгкие задачи окно не занимают
-    spent = dev_budget.spent_heavy(TokenUsageRepo(_db).rows_since(now - _td(days=dev_budget.DAYS_IN_MONTH)),
-                                   book, now, light_sessions=light, sources=alive)
-    rows = TokenUsageRepo(_db).rows_since(now - _td(days=dev_budget.DAYS_IN_MONTH))
-    total = dev_budget.spent_all_month(rows, book, now, sources=alive)
+    if isinstance(_db, _SqliteStore):
+        recent = _sqlite_tasks.recent_rows(_db, 200)
+        light = frozenset(
+            f"task:{str(t['id'])[:8]}" for t in recent
+            if t.get("pool_steps") is not None and int(t["pool_steps"]) <= dev_budget.LIGHT_TASK_STEPS
+        )
+    else:
+        light = frozenset(f"task:{str(t['id'])[:8]}" for t in _db.tasks.find(
+            {"pool_steps": {"$lte": dev_budget.LIGHT_TASK_STEPS}}, {"id": 1}))     # лёгкие задачи окно не занимают
+    usage_rows = _active_token_usage_repo().rows_since(now - _td(days=dev_budget.DAYS_IN_MONTH))
+    spent = dev_budget.spent_heavy(usage_rows, book, now, light_sessions=light, sources=alive)
+    total = dev_budget.spent_all_month(usage_rows, book, now, sources=alive)
     current, changed = _budget_stager.update(dev_budget.target_stage(spent.month, money, total_spent=total), now)
     if changed:   # каждая смена ступени - событие для монитора и строка в лог
         event_bus.emit("budget_stage", {"stage": current, "money_rub": money, "month_spent_rub": round(spent.month, 2)})
@@ -3069,10 +3081,17 @@ def _own_idle_task(name: str, device: str, session: str) -> dict | None:
     """Завершённый воркер с этим именем, который можно оживить, - только своей сессии. Оживлённый воркер действует
     от сессии, сохранённой при создании; воркер другой сессии с тем же именем не оживляется - для этой сессии
     создаётся новый: имя - метка модели, а не право на чужой воркер, и отказ оставил бы сессию без воркера."""
-    existing = _db.tasks.find_one(
-        {"name": name, "device": device, "status": {"$in": ["done", "idle"]}},
-        sort=[("created_at", -1)],
-    )
+    if isinstance(_db, _SqliteStore):
+        existing = next(
+            (t for t in _sqlite_tasks.recent_rows(_db, 100)
+             if t.get("name") == name and t.get("device") == device and t.get("status") in ("done", "idle")),
+            None,
+        )
+    else:
+        existing = _db.tasks.find_one(
+            {"name": name, "device": device, "status": {"$in": ["done", "idle"]}},
+            sort=[("created_at", -1)],
+        )
     if not existing:
         return None
     saved = _ws_module.load_session(_db, existing["id"]) or {}
@@ -3242,6 +3261,8 @@ def _native_tool_history(cfg: dict) -> bool:
 def _recent_tasks() -> list[dict]:
     if not _mongo_ok:
         return []
+    if isinstance(_db, _SqliteStore):
+        return _sqlite_tasks.recent_rows(_db, _own_work_module.MAX_TASKS)
     return list(_db.tasks.find({}, {"_id": 0, "stages": 0}).sort("created_at", -1).limit(_own_work_module.MAX_TASKS))
 
 

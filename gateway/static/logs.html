@@ -86,6 +86,8 @@
   .badge.warn::before { background: var(--amber); }
   .badge.dim { color: var(--muted); background: transparent; }
 
+  .mon-head-actions { display: inline-flex; align-items: center; gap: 6px; }
+  .pat-clip { display: inline-block; max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
   .alert-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px;
     padding: 12px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sam); margin-bottom: 1rem; }
   .alert-form label { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--muted); }
@@ -114,7 +116,10 @@
       <h1 class="sam-h1" style="margin:0" id="page-title">Монитор</h1>
       <p id="page-sub">Вывод сервисов, расход токенов и журнал надзора.</p>
     </div>
-    <button type="button" class="sam-btn" id="btn-refresh">Обновить</button>
+    <div class="mon-head-actions">
+      <button type="button" class="sam-btn" id="btn-sections" onclick="window.SAMShell && SAMShell.openPanel()">Разделы</button>
+      <button type="button" class="sam-btn" id="btn-refresh">Обновить</button>
+    </div>
   </div>
 
   <section class="pane" id="pane-services">
@@ -193,7 +198,7 @@
     <div class="tbl-wrap">
       <table>
         <thead>
-          <tr><th>Статус</th><th>Правило</th><th>Сервис / шаблон</th><th class="num">Порог</th><th>Уровень</th><th>Реакция</th><th>Автор</th><th>Действия</th></tr>
+          <tr><th>Статус</th><th>Правило</th><th>Сервис / шаблон</th><th class="num">Порог</th><th>Уровень</th><th>Реакция / автор</th><th>Действия</th></tr>
         </thead>
         <tbody id="alerts-rows"></tbody>
       </table>
@@ -503,15 +508,14 @@ async function loadAlerts() {
           ? statusBadge('Выключен', 'dim')
           : statusBadge(ru.matches ? `Норма (${ru.matches})` : 'Норма', 'ok');
       const [sevLbl, sevTone] = ALERT_SEV_META[ru.severity] || [ru.severity, 'dim'];
-      const pat = ru.pattern ? `<code>${esc(ru.pattern)}</code>` : '<span style="color:var(--muted)">любые строки</span>';
+      const pat = ru.pattern ? `<code class="pat-clip" title="${esc(ru.pattern)}">${esc(ru.pattern)}</code>` : '<span style="color:var(--muted)">любые строки</span>';
       return `<tr>
         <td>${stBadge}</td>
         <td><strong>${esc(ru.name)}</strong><div style="font-size:11px;color:var(--muted)">${esc(ru.id)}</div></td>
         <td>${esc(ru.service)} · ${pat}</td>
         <td class="num">≥ ${ru.threshold} / ${ru.window_s}с</td>
         <td>${statusBadge(sevLbl, sevTone)}</td>
-        <td>${esc(ALERT_ACTION_LABELS[ru.action] || ru.action)}</td>
-        <td>${esc(ALERT_CREATOR_LABELS[ru.created_by] || ru.created_by)}</td>
+        <td>${esc(ALERT_ACTION_LABELS[ru.action] || ru.action)} · <span style="color:var(--muted)">${esc(ALERT_CREATOR_LABELS[ru.created_by] || ru.created_by)}</span></td>
         <td style="white-space:nowrap">
           <button type="button" class="mini-btn" data-toggle-id="${esc(ru.id)}" data-next="${ru.enabled ? '0' : '1'}">${ru.enabled ? 'Выкл' : 'Вкл'}</button>
           <button type="button" class="mini-btn danger" data-del-id="${esc(ru.id)}">Удалить</button>

@@ -10,8 +10,13 @@ const PERSIST_TOOLS = new Set([
   'tune_self', 'set_env',
   'create_task',
 ]);
-// фоновые служебные вызовы (не живой диалог) - в отладку (#66)
-const DEBUG_TOOLS = new Set(['noop', 'sync_skills', 'dialogue_context', 'update_dialogue_notes']);
+// фоновые и служебные вызовы агента (внутренняя кухня, не живой диалог) - в отладку (#66, #74)
+const DEBUG_TOOLS = new Set([
+  'noop', 'sync_skills', 'dialogue_context', 'update_dialogue_notes',
+  'spawn_agent', 'list_agents', 'send_to_agent', 'cancel_agent', 'grant_steps',
+  'set_agent_effort', 'agent_info', 'restart_component', 'log_alert',
+  'load_skill', 'list_capabilities', 'compress_session', 'recall_history',
+]);
 
 // Строка вызова; debug - вызов прячется в отладку
 export function callLine(ev) {
