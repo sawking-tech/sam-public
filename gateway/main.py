@@ -61,7 +61,7 @@ from . import monitor_commands
 from . import radar_client
 from supervisor import keeper as supervisor_keeper
 from . import stand_report, stand_silence
-from . import apps_api, features_api, household_api, soul_api
+from . import apps_api, context_api, features_api, household_api, soul_api
 from .health import NO_LLM, check as health_check
 from .env import env_bool, env_int
 from .session_lock import (
@@ -1386,6 +1386,14 @@ def _household_changed() -> None:
 app.include_router(household_api.make_router(lambda: _db if _mongo_ok else None, _household_changed))
 
 
+def _attach_context_router():
+    from . import agent
+    return context_api.make_router(agent.context_api_deps)
+
+
+app.include_router(_attach_context_router())
+
+
 # ─── Health ───────────────────────────────────────────────────────────────────
 
 @app.get("/health")
@@ -1736,6 +1744,10 @@ def shared_assets(inner):
 app.mount("/static/shell", shared_assets(StaticFiles(directory=SHELL_DIR)), name="shell")
 MONITOR_DIR = _STATIC / "monitor"   # модули страницы монитора (корень сборки main.js), их грузит monitor.html
 app.mount("/static/monitor", revalidated(StaticFiles(directory=MONITOR_DIR)), name="monitor_static")
+CONTEXT_DIR = _STATIC / "context"
+app.mount("/static/context", revalidated(StaticFiles(directory=CONTEXT_DIR)), name="context_static")
+VENDOR_DIR = _STATIC / "vendor"
+app.mount("/static/vendor", revalidated(StaticFiles(directory=VENDOR_DIR)), name="vendor_static")
 
 
 @app.get("/shell/config.js")
@@ -1754,6 +1766,11 @@ async def monitor_page():
 @app.get("/logs")
 async def logs_page():
     return FileResponse(_STATIC / "logs.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/context")
+async def context_page():
+    return FileResponse(_STATIC / "context.html", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/sam/stand/tokens")

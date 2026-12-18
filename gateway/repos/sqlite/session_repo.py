@@ -355,3 +355,46 @@ class SqliteSessionRepo:
         else:
             return 0
         return self.delete_by_ids(to_delete)
+
+    def unignore_ids(self, ids: Iterable) -> int:
+        id_list = [str(x) for x in ids]
+        if self._store is None or not id_list:
+            return 0
+        modified = 0
+        with self._store.transaction() as conn:
+            for doc_id in id_list:
+                row = conn.execute("SELECT doc FROM sessions WHERE id = ?", (doc_id,)).fetchone()
+                if row is None:
+                    continue
+                doc = loads_doc(row["doc"])
+                doc.pop(IGNORE, None)
+                cur = conn.execute("UPDATE sessions SET ignored = 0, doc = ? WHERE id = ?", (dumps_doc(doc), doc_id))
+                modified += cur.rowcount
+        return modified
+
+    def update_summary_content(self, doc_id, new_content: str) -> bool:
+        if self._store is None:
+            return False
+        with self._store.transaction() as conn:
+            row = conn.execute("SELECT doc, is_summary FROM sessions WHERE id = ?", (str(doc_id),)).fetchone()
+            if row is None or not int(row["is_summary"] or 0):
+                return False
+            doc = loads_doc(row["doc"])
+            doc["content"] = self._scrub(new_content)
+            cur = conn.execute("UPDATE sessions SET doc = ? WHERE id = ?", (dumps_doc(doc), str(doc_id)))
+            return cur.rowcount > 0
+
+    def get_ignored(self, session_id: str, limit: int = 50) -> list[dict]:
+        if self._store is None:
+            return []
+        rows = self._store.fetchall(
+            "SELECT doc FROM sessions WHERE session_id = ? AND ignored = 1 ORDER BY timestamp DESC, id DESC LIMIT ?",
+            (session_id, max(1, min(int(limit), 200))),
+        )
+        return [loads_doc(r["doc"]) for r in rows]
+
+    def clear_session(self, session_id: str) -> int:
+        if self._store is None:
+            return 0
+        cur = self._store.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+        return cur.rowcount

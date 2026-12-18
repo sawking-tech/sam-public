@@ -47,6 +47,7 @@ class CompressionWatch:
                  last_compressed_at: Callable[[str], datetime | None],
                  schedule: Callable[[str, bool], bool],
                  buckets: tuple[compression.BucketSpec, ...] | None = None,
+                 buckets_getter: Callable[[], tuple[compression.BucketSpec, ...]] | None = None,
                  in_progress: Callable[[str], bool] = compression.in_progress,
                  clock: Callable[[], float] = time.monotonic,
                  now: Callable[[], datetime] = datetime.utcnow,
@@ -54,12 +55,17 @@ class CompressionWatch:
                  min_gap_s: float = MIN_GAP_S) -> None:
         self._load, self._last_ok, self._schedule = load_messages, last_compressed_at, schedule
         self._buckets = buckets
+        self._buckets_getter = buckets_getter
         self._in_progress, self._clock, self._now, self._skip = in_progress, clock, now, skip_prefixes
         self._min_gap_s = min_gap_s
         self._states: dict[str, _State] = {}
 
     def _matrix(self) -> tuple[compression.BucketSpec, ...]:
-        return self._buckets or compression.build_bucket_matrix()
+        if self._buckets is not None:
+            return self._buckets
+        if self._buckets_getter is not None:
+            return self._buckets_getter()
+        return compression.build_bucket_matrix()
 
     # ── постановка ───────────────────────────────────────────────────────────
 

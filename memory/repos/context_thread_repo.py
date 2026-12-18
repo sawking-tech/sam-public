@@ -86,6 +86,65 @@ class ContextThreadRepo:
             query[SUMMARY_CHANNEL] = THOUGHTS_CHANNEL if channel == THOUGHTS_CHANNEL else {"$ne": THOUGHTS_CHANNEL}
         return list(self.col.find(query, sort=[("timestamp", 1)]))
 
+    @staticmethod
+    def _id_candidates(ids: Iterable) -> list:
+        out: list = []
+        try:
+            from bson import ObjectId
+        except Exception:
+            ObjectId = None  # type: ignore[assignment]
+        for raw in ids:
+            out.append(raw)
+            if isinstance(raw, str) and ObjectId is not None and len(raw) == 24:
+                try:
+                    out.append(ObjectId(raw))
+                except Exception:
+                    pass
+        return out
+
+    def unignore_ids(self, ids: Iterable) -> int:
+        """Снять флаг ignore со скрытых записей треда (возврат в контекст)."""
+        cands = self._id_candidates(ids)
+        if self._db is None or not cands:
+            return 0
+        return self.col.update_many({"_id": {"$in": cands}}, {"$unset": {IGNORE: ""}}).modified_count
+
+    def update_summary_content(self, doc_id, new_content: str) -> bool:
+        """Отредактировать текст существующей сводки (ручная правка галлюцинации/конфликта)."""
+        cands = self._id_candidates([doc_id])
+        if self._db is None or not cands:
+            return False
+        res = self.col.update_one(
+            {"_id": {"$in": cands}, "is_summary": True},
+            {"$set": {"content": self._scrub(new_content)}},
+        )
+        return (res.matched_count or 0) > 0
+
+    def get_ignored(self, session_id: str, limit: int = 50) -> list[dict]:
+        """Последние скрытые (`ignore`) записи сессии для панели аудита и возврата."""
+        if self._db is None:
+            return []
+        try:
+            return list(
+                self.col.find(
+                    {"session_id": session_id, IGNORE: {"$exists": True}},
+                    sort=[("timestamp", -1), ("_id", -1)],
+                    limit=max(1, min(int(limit), 200)),
+                )
+            )
+        except Exception:
+            return []
+
+    def clear_session(self, session_id: str) -> int:
+        """Удалить все записи данной сессии из треда (`/clear thread|soft|all`)."""
+        if self._db is None:
+            return 0
+        try:
+            r = self.col.delete_many({"session_id": session_id})
+            return r.deleted_count or 0
+        except Exception:
+            return 0
+
     def recent_for_monitor(self, limit: int, hidden_limit: int, before=None, session: str | None = None,
                            before_id=None) -> list[dict]:
         """Снимок монитора: последние `limit` видимых записей всех сессий и скрытые (ignore) за то же время, не больше

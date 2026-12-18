@@ -13,9 +13,14 @@ from memory import (
     ContextInput,
     ContextJournal,
     block_stats,
+    build_canonical_prompt,
     build_context_blocks,
     build_context_messages,
+    compute_kv_diff,
+    extract_context_slice,
+    format_context_toc,
     ingest_to_board_or_inline,
+    inspect_context_frame,
     memory_pressure_line,
 )
 
@@ -62,13 +67,13 @@ def test_system_prefix_is_immutable_when_dynamic_tail_changes() -> None:
 
     # Блок system (и история диалога) побайтово совпали!
     assert m1[0]["role"] == "system" and m1[0]["content"] == m2[0]["content"]
-    assert "### [PIN:sys_contract]" in m1[0]["content"]
+    assert "### [PIN_TOP:sys_contract @" in m1[0]["content"]
     # Незакреплённые слоты, RAG и время НЕ попали в system, а ушли в последний user-блок
     assert "file_a" not in m1[0]["content"]
     assert "2026-12-17" not in m1[0]["content"]
     assert "Факт 1" not in m1[0]["content"]
     # При этом pinned не дублируется в блоке <working_board> (render_blobs рендерит только unpinned + toc)
-    assert "### [PIN:sys_contract]" not in m2[-1]["content"]
+    assert "### [PIN_TOP:sys_contract" not in m2[-1]["content"]
     assert "### [BLOB:file_b]" in m2[-1]["content"]
     assert "Совсем другой факт 2" in m2[-1]["content"]
 
@@ -100,7 +105,7 @@ def test_context_builder_modes_and_placeholders(
     blocks = build_context_blocks(inp)
     stats = block_stats(blocks)
     assert stats["1a_identity"] > 0
-    assert stats["6_recommendations"] > 0  # рекомендации активны во всех 3 режимах, включая alone-workflow!
+    assert stats["6_associations"] > 0  # ассоциации активны во всех 3 режимах, включая alone-workflow!
 
     msgs = build_context_messages(inp)
     assert expected_marker in msgs[0]["content"]
@@ -120,7 +125,7 @@ def test_ingest_to_board_or_inline_and_memory_pressure_line() -> None:
     assert slot2 is not None and slot2 in stub and len(stub) < 400
 
     line = memory_pressure_line(board, incoming_rate_per_min=2.4, active_channels=("голос", "чат"))
-    assert "доска" in line and "pinned" in line and f"под вытеснением: {slot2}" in line
+    assert "доска" in line and "PIN_TOP" in line and f"под вытеснением: {slot2}" in line
     assert "поток ~2.4K/мин" in line and "голос, чат" in line
 
 
@@ -170,9 +175,9 @@ def test_pin_down_keeps_system_prefix_and_thread_byte_identical(pin_down_sequenc
             )
         )
 
-    board.pin_down("active_file", pin_down_sequence[0], ttl_turns=3)
+    board.pin_bottom("active_file", pin_down_sequence[0], ttl_turns=3)
     m0 = _snap("шаг 0")
-    assert "### [PIN:sys_contract]" in m0[0]["content"]
+    assert "### [PIN_TOP:sys_contract @" in m0[0]["content"]
     assert "active_file" not in m0[0]["content"]
     assert "<pinned_bottom>" in m0[-1]["content"]
     assert pin_down_sequence[0] in m0[-1]["content"]
@@ -183,7 +188,7 @@ def test_pin_down_keeps_system_prefix_and_thread_byte_identical(pin_down_sequenc
         if next_val is None:
             board.drop("active_file")
         else:
-            board.pin_down("active_file", next_val)
+            board.pin_bottom("active_file", next_val)
         mk = _snap(f"шаг {step_idx}")
         assert mk[0] == m0[0]
         assert mk[1:-1] == m0[1:-1]
@@ -192,3 +197,125 @@ def test_pin_down_keeps_system_prefix_and_thread_byte_identical(pin_down_sequenc
         else:
             assert next_val in mk[-1]["content"]
             assert pin_down_sequence[step_idx - 1] not in mk[-1]["content"]
+
+
+@pytest.mark.parametrize(
+    "case_name, prev_text, expect_mode, expect_sec, expect_line, expect_col, expect_at_end",
+    [
+        ("no_base", None, "no_baseline", None, None, None, False),
+        ("full_hit", "same", "full_hit", None, None, None, False),
+        ("pin_top_mid_line", "edit_mid", "break", "2_pinned", 1, 6, False),
+        ("pin_bot_added", "prefix_only", "break", "6b_pinned_bottom", 0, 0, False),
+        ("tail_removed", "extra_tail", "break", "7_turn_context", 1, 0, True),
+    ],
+)
+def test_compute_kv_diff_1to1_exact_line_and_col(
+    case_name: str,
+    prev_text: str | None,
+    expect_mode: str,
+    expect_sec: str | None,
+    expect_line: int | None,
+    expect_col: int | None,
+    expect_at_end: bool,
+) -> None:
+    sections_base = [
+        {"key": "1a_identity", "label": "[1a] Identity", "content": "Я SAM"},
+        {"key": "2_pinned", "label": "[2] PIN_TOP", "content": "### [PIN_TOP:plan]\nalpha beta"},
+        {"key": "6b_pinned_bottom", "label": "[6b] PIN_BOTTOM", "content": "### [PIN_BOTTOM:err]\ntrace"},
+        {"key": "7_turn_context", "label": "[7] Turn", "content": "step 1"},
+    ]
+    curr_text, spans = build_canonical_prompt(sections_base)
+    if prev_text == "same":
+        baseline = curr_text
+    elif prev_text == "edit_mid":
+        baseline = curr_text.replace("alpha beta", "alpha Xeta")
+    elif prev_text == "prefix_only":
+        base_only_prefix, _ = build_canonical_prompt(sections_base[:2])
+        baseline = base_only_prefix
+    elif prev_text == "extra_tail":
+        baseline = curr_text + "\nmore tail"
+    else:
+        baseline = None
+
+    kv = compute_kv_diff(baseline, curr_text, spans, baseline_source="test", baseline_seq=7)
+    assert kv["mode"] == expect_mode
+    assert kv["break_section"] == expect_sec
+    assert kv["break_section_line"] == expect_line
+    assert kv["break_col"] == expect_col
+    assert kv["break_at_end"] is expect_at_end
+    if expect_mode == "full_hit":
+        assert kv["hit_pct"] == 100.0
+    if case_name == "pin_top_mid_line":
+        assert kv["curr_line_preview"] == "alpha beta"
+        assert kv["prev_line_preview"] == "alpha Xeta"
+
+
+def test_extract_context_slice_guards_and_filters() -> None:
+    board = WorkingBoard(max_chars=8_000)
+    board.pin_top("plan", "шаг первый\nшаг второй", now=1_700_000_000.0)
+    frame = inspect_context_frame(
+        ContextInput(identity="SAM", board=board, chat_turns=[{"role": "user", "content": "привет"}], message="итог"),
+        thread_docs=[{"_id": "msg_123456", "role": "user", "content": "привет"}],
+        bucket_specs=[{"level": 0, "max_msgs": 10, "max_tokens": 1000, "evict_pct": 50}],
+    )
+
+    with pytest.raises(ValueError, match="фильтра"):
+        extract_context_slice(frame, session_id="demo")
+
+    toc = extract_context_slice(frame, session_id="demo", toc=True)
+    assert "SECTIONS:" in toc["text"] and "plan" in toc["text"]
+
+    sec = extract_context_slice(frame, session_id="demo", sections=["2_pinned"], include_headers=False)
+    assert "### [PIN_TOP:plan" in sec["text"] and "шаг второй" in sec["text"]
+
+    blk = extract_context_slice(frame, session_id="demo", blocks=["plan"])
+    assert "=== slot:plan [top] ===" in blk["text"]
+
+    msg_blk = extract_context_slice(frame, session_id="demo", blocks=["msg_12"])
+    assert "[user] привет" in msg_blk["text"]
+
+    b0 = extract_context_slice(frame, session_id="demo", buckets=["B0"])
+    assert "bucket:B0" in b0["text"] and "[user] привет" in b0["text"]
+
+    # Пагинация и жёсткая обрезка min cap=200
+    long_board = WorkingBoard(max_chars=8_000)
+    long_board.pin_top("big", "X" * 500, now=1_700_000_000.0)
+    long_frame = inspect_context_frame(ContextInput(identity="SAM", board=long_board))
+    paged = extract_context_slice(long_frame, session_id="demo", blocks=["big"], offset=50, max_chars=200)
+    assert paged["truncated"] is True and paged["returned_chars"] == 200
+    assert "offset=250&max_chars=200" in paged["text"]
+
+
+def test_inspect_context_frame_renders_openai_tool_calls_and_tool_names() -> None:
+    chat_turns = [
+        {"role": "user", "content": "прочти файл poem.md"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "h12345678",
+                    "type": "function",
+                    "function": {"name": "spawn_agent", "arguments": '{"name": "read_poem", "description": "read"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "h12345678", "content": "итог этого прошлого вызова в истории не сохранён"},
+    ]
+    thread_docs = [
+        {"_id": "u1", "role": "user", "content": "прочти файл poem.md"},
+        {"_id": "tc1", "role": "tool_call", "tool_name": "spawn_agent", "tool_args": {"name": "read_poem"}},
+        {"_id": "tr1", "role": "tool", "tool_name": "spawn_agent", "content": "ok"},
+    ]
+    frame = inspect_context_frame(
+        ContextInput(identity="SAM", chat_turns=chat_turns, message="дальше"),
+        thread_docs=thread_docs,
+    )
+    sec_4 = next(s for s in frame["sections"] if s["key"] == "4_thread")
+    lines = sec_4["content"].splitlines()
+    assert "[assistant]" not in lines
+    assert any(ln.startswith('[assistant] call:spawn_agent({"name": "read_poem"') for ln in lines)
+    assert any(ln.startswith("[tool] (spawn_agent) итог этого прошлого вызова") for ln in lines)
+    assert sec_4["tokens"] > 0
+    all_items = [it for b in frame["thread"]["buckets"] for it in b.get("items", [])]
+    tc_item = next(it for it in all_items if it["id"] == "tc1")
+    assert tc_item["content"].startswith('call:spawn_agent({"name": "read_poem"})')

@@ -83,9 +83,9 @@ SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SLUG_JUNK = re.compile(r"[^a-z0-9]+")
 SLUG_MAX = 40                       # длина основы без суффикса: читается в адресной строке целиком
 SLUG_FALLBACK = "app"               # имя без букв и цифр («!!!», эмодзи)
-MONITOR_SLUG, RADAR_SLUG, LOGS_SLUG = "monitor", "radar", "logs"  # имена страниц стенда: приложению не выдаются
+MONITOR_SLUG, RADAR_SLUG, LOGS_SLUG, CONTEXT_SLUG = "monitor", "radar", "logs", "context"  # имена страниц стенда: приложению не выдаются
 APPS_SLUG = "apps"                  # страница приложений (SAM-204): встроенное приложение шлюза
-RESERVED_SLUGS = frozenset({APPS_SLUG, MONITOR_SLUG, LOGS_SLUG, RADAR_SLUG})
+RESERVED_SLUGS = frozenset({APPS_SLUG, MONITOR_SLUG, LOGS_SLUG, CONTEXT_SLUG, RADAR_SLUG})
 # Лого приложения (SAM-204): SVG строкой в манифесте, его рисует SAM. Лого - несколько КБ; манифест читается на каждом
 # списке, поэтому длиннее - отказ
 ICON_MAX_CHARS = 20_000

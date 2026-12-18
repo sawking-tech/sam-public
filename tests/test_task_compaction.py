@@ -17,7 +17,7 @@ def test_working_board_enforces_pinned_chars_and_slots_quota() -> None:
     board.put("p2", "B" * 150, pinned=True)
 
     # 3-й pinned превышает max_pinned_slots=2
-    with pytest.raises(BoardBudgetError, match="квота pinned"):
+    with pytest.raises(BoardBudgetError, match="квота PIN_TOP"):
         board.put("p3", "C" * 10, pinned=True)
 
     # Превышение max_pinned_chars=400 с подсказкой самых тяжёлых слотов

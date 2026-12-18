@@ -140,6 +140,8 @@ class RunnerDeps:
     voice_limits_for: Callable[[str], bool] = lambda sid: True
     # L1 WorkingBoard сессии (None = не подключена; передаётся в build_messages и тикает TTL после хода)
     get_board: Callable[[str], Any] | None = None
+    # Коллбэк фиксации снимка/дельты после завершения хода (ContextSnapshotStore)
+    on_context_snapshot: Callable[[str], Any] | None = None
 
 
 # Старые tool-имена → новые agent-имена. Если в session history (Mongo)
@@ -273,6 +275,36 @@ class PromptParts:
     message: str
 
 
+def build_context_input(
+    deps: RunnerDeps,
+    session_id: str,
+    message: str,
+    history: list,
+    rag: str,
+    llm_config: dict | None,
+    archive: str = "",
+    board: Any = None,
+) -> Any:
+    """Собрать `ContextInput` (общий путь для `build_messages` и dry-run Инспектора контекста)."""
+    from memory import ContextInput
+
+    p = prompt_parts(deps, session_id, message, history, rag, llm_config or {}, own_work=True)
+    return ContextInput(
+        identity=p.system_prompt,
+        rules=tuple(p.rules),
+        infra=p.device_line,
+        board=board,
+        summaries=tuple(p.summaries),
+        chat_turns=p.chat_turns,
+        rag=p.rag,
+        archive=archive,
+        time_line=p.time_line,
+        session_break=p.session_break,
+        own_work=p.own_work,
+        message=p.message,
+    )
+
+
 def build_messages(
     deps: RunnerDeps,
     session_id: str,
@@ -288,22 +320,10 @@ def build_messages(
     Выносит `time_line`, `session_break`, `own_work`, `rag`, `archive` и незакреплённые слоты `WorkingBoard`
     в динамический хвост, чтобы KV-кэш префикса и истории диалога не сбрасывался на каждом ходе.
     """
-    from memory import ContextInput, build_context_messages
+    from memory import build_context_messages
 
-    p = prompt_parts(deps, session_id, message, history, rag, llm_config, own_work=True)
-    inp = ContextInput(
-        identity=p.system_prompt,
-        rules=tuple(p.rules),
-        infra=p.device_line,
-        board=board,
-        summaries=tuple(p.summaries),
-        chat_turns=p.chat_turns,
-        rag=p.rag,
-        archive=archive,
-        time_line=p.time_line,
-        session_break=p.session_break,
-        own_work=p.own_work,
-        message=p.message,
+    inp = build_context_input(
+        deps, session_id, message, history, rag, llm_config, archive=archive, board=board
     )
     return build_context_messages(inp)
 
@@ -773,5 +793,10 @@ async def _run_turn(
         if had_ttl or expired:
             board.save()
         if expired:
-            print(f"[Runner] board pin_down TTL expired ({session_id}): {expired}")
+            print(f"[Runner] board PIN_BOTTOM TTL expired ({session_id}): {expired}")
+    if deps.on_context_snapshot is not None and not _system_call:
+        try:
+            deps.on_context_snapshot(session_id)
+        except Exception as e:
+            print(f"[Runner] context snapshot failed ({session_id}): {e}")
     return final

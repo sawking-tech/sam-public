@@ -441,6 +441,33 @@ def build_bucket_matrix(
     )
 
 
+def live_bucket_settings() -> dict[str, int]:
+    """Текущие runtime-настройки контекста и бакетов из SelfConfig (применяются без рестарта)."""
+    from .self_config import get_instance
+
+    cfg = get_instance()
+    return {
+        "context_history_limit": int(cfg.get("context_history_limit", HISTORY_LIMIT)),
+        "context_window_tokens": int(cfg.get("context_window_tokens", 32000)),
+        "context_keep_recent": int(cfg.get("context_keep_recent", 6)),
+        "context_b0_pct": int(cfg.get("context_b0_pct", B0_SHARE_PCT)),
+        "context_b3_max": int(cfg.get("context_b3_max", B3_MAX_MSGS)),
+        "context_evict_pct": int(cfg.get("context_evict_pct", EVICT_PCT)),
+        "context_trail_depth": int(cfg.get("context_trail_depth", 10)),
+    }
+
+
+def live_bucket_matrix() -> tuple[BucketSpec, ...]:
+    """Матрица бакетов B0..B3 по актуальным значениям SelfConfig."""
+    s = live_bucket_settings()
+    return build_bucket_matrix(
+        limit=s["context_history_limit"],
+        b3_max=s["context_b3_max"],
+        b0_pct=s["context_b0_pct"],
+        evict_pct=s["context_evict_pct"],
+    )
+
+
 def bucket_level_of(doc: dict, max_level: int = 3) -> int:
     """Уровень бакета записи: 0 = сырые сообщения, 1..max_level = сводки по compression_level."""
     if doc.get("role") != "summary":

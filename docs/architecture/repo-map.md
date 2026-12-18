@@ -23,6 +23,7 @@
 | `gateway/provider_transform.py` | `sanitize_tools_for_provider` + `normalize_messages_for_provider` (особенности провайдеров) |
 | `gateway/guard.py` | Safety guard: паттерны + LLM sub-agent для high-risk tools |
 | `gateway/compression.py` | `SAM-36`: плавающее окно памяти + summary chain + архив |
+| `gateway/context_api.py` | REST/WS API Инспектора контекста `/sam/context/*` и пульт управления доской/тредом (`ADR-MEM-004`, `#86`) |
 | `gateway/text_utils.py` | `strip_thinking`, разбор речи и каналов |
 | `SAM.md` | Системные инструкции SAM разделами `## ИМЯ` (читается при старте шлюза через `gateway/prompts/instructions.py`) |
 | `gateway/prompts/soul_seed.md` | Заготовка души SAM (`IDENTITY`, `CHARACTER`, `TONE`): засевает пустую коллекцию `_soul` |
@@ -70,6 +71,7 @@
 | Файл | Назначение |
 |------|------------|
 | `memory/context_builder.py` | Сборка промпта под KV-кэш: стабильный `system` префикс -> история -> динамический хвост (`WorkingBoard`, ассоциации) |
+| `memory/context_snapshot.py` | Хранилище снимков контекста в SQLite: база + до 10 дельт с пошаговым diff и склейкой при старте (`ADR-MEM-004`) |
 | `memory/context_journal.py` | `ContextJournal`: Checkpoint + WAL с монотонным `seq`/`watermark_seq`, переживает недоступность БД (`ADR-MEM-001`) |
 | `memory/segments.py` | Зональная семантическая нумерация блоков (`t`/`b`/`a`) без поломки KV-кэша |
 | `memory/associations.py` | Система ассоциаций поверх Qdrant/эмбеддера с `AssociationCircuit` (мягкое самоустранение при отказе) |
@@ -124,6 +126,7 @@ CRUD для SQLite (по умолчанию) и MongoDB (опционально)
 |------|------------|
 | `gateway/static/monitor.html` | Рабочее окно SAM (WebSocket-лента, сессии, задачи, настройки, дом, душа) |
 | `gateway/static/logs.html`, `gateway/token_analytics.py` | Встроенное приложение «Монитор» (`/logs`): боковая панель (`Токены и кэш`, `Супервизор`, `Алерты`, `Логи`), аналитика токенов и алерты (`common/log_alerts.py`) |
+| `gateway/static/context.html`, `gateway/static/context/` | Встроенное приложение «Контекст» (`/context`): CodeMirror 6, карта 10 секций, KV-BREAK, Compare View и панель инспектора (`#86`) |
 | `gateway/radar_switch.py` | Выключатель радара `SAM_RADAR` (по умолчанию выключен) |
 | `radar/` | Радар присутствия отдельным приложением (`SAM-198`): `python -m radar.presence_service` (`:8010`), `gateway/radar_client.py` |
 | `gateway/soul_api.py` | REST души: `/sam/soul`, запись и откат с ключом привилегий или ключом команд |
@@ -140,4 +143,4 @@ CRUD для SQLite (по умолчанию) и MongoDB (опционально)
 
 Pytest + `pytest-asyncio`, SQLite в памяти и `mongomock` для Mongo, `FakeQdrant` + `FakeEmbedder` для RAG, подменённый `sounddevice`. Маркеры `integration`, `quality` и `hardware` исключены по умолчанию в CI.
 
-Покрыты unit-тестами: `agent_loop`, `worker`, `runner`, `rag`, `guard`, `compression`, `provider_transform`, `llm_client`, `session_lock`, `stt_dedup`, `mcp_client`, `tools/*`, `repos/*`, `event_bus`, `supervisor/*`, `memory/*`, `workflow_engine/*`, `cortex/*`. Полный список проверок приведён в конце каждого раздела `docs/features/`.
+Покрыты unit-тестами: `agent_loop`, `worker`, `runner`, `rag`, `guard`, `compression`, `provider_transform`, `llm_client`, `session_lock`, `stt_dedup`, `mcp_client`, `tools/*`, `repos/*`, `event_bus`, `supervisor/*`, `memory/*`, `workflow_engine/*`, `cortex/*`, `context_api`, `context_snapshot`. Полный список проверок приведён в конце каждого раздела `docs/features/`.

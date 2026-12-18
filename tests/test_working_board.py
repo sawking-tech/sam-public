@@ -109,8 +109,8 @@ def test_working_board_cli_supports_multiline_stdin_put_move_pack_and_render(tmp
         )
 
     multiline = 'def hello():\n    return "quoted \'text\' <xml> & $var"'
-    r1 = run_cli("put", "code_ref", "--pin", "--pos", "top", stdin_text=multiline)
-    assert r1.returncode == 0 and "PIN:code_ref" in r1.stdout
+    r1 = run_cli("put", "code_ref", "--pin-top", "--pos", "top", stdin_text=multiline)
+    assert r1.returncode == 0 and "PIN_TOP:code_ref" in r1.stdout
 
     r2 = run_cli("put", "step1", "--content", "проверил логи")
     r3 = run_cli("put", "step2", "--content", "поднял шлюз")
@@ -121,12 +121,12 @@ def test_working_board_cli_supports_multiline_stdin_put_move_pack_and_render(tmp
 
     r5 = run_cli("render")
     assert r5.returncode == 0
-    assert "### [L1:PIN:code_ref]" in r5.stdout
+    assert "### [L1:PIN_TOP:code_ref]" in r5.stdout
     assert 'return "quoted \'text\' <xml> & $var"' in r5.stdout
     assert "### [L1:done_steps]" in r5.stdout
 
 
-def test_working_board_pin_down_budget_fifo_survival_and_ttl_tick() -> None:
+def test_working_board_pin_bottom_budget_fifo_survival_and_ttl_tick() -> None:
     from cortex.core.working_board import BoardSlot, PIN_BOTTOM, PIN_NONE, PIN_TOP
 
     board = WorkingBoard(
@@ -136,35 +136,40 @@ def test_working_board_pin_down_budget_fifo_survival_and_ttl_tick() -> None:
         max_pinned_bottom_chars=160,
         max_pinned_bottom_slots=2,
     )
+    assert "PIN_TOP 0/150 (0/2)" in board.pressure_summary()
+    assert "PIN_BOTTOM 0/160 (0/2)" in board.pressure_summary()
     board.put("top_ref", "T" * 60, pinned=True, position="top")
     board.put("old_blob", "B" * 150, pinned=False)
     board.put("mid_blob", "M" * 150, pinned=False)
 
-    # pin_down защищён от FIFO-вытеснения и не попадает в render_pinned / render_blobs
-    hot = board.pin_down("hot_file", "F" * 120, ttl_turns=2)
+    # PIN_BOTTOM защищён от FIFO-вытеснения и не попадает в render_pinned / render_blobs
+    hot = board.pin_bottom("hot_file", "F" * 120, ttl_turns=2)
     assert hot.pinned is True and hot.pin_zone == PIN_BOTTOM and hot.ttl_turns == 2
     assert [s.id for s in board.slots] == ["top_ref", "mid_blob", "hot_file"]
-    assert "### [PIN:hot_file]" not in board.render_pinned()
+    assert "### [PIN_TOP:hot_file]" not in board.render_pinned()
     assert "### [BLOB:hot_file]" not in board.render_blobs()
     assert "hot_file" not in board.render_pinned()
-    assert "### [PIN_DOWN:hot_file (ttl=2)]" in board.render_pinned_bottom()
-    assert "PIN_DOWN:hot_file(120,ttl=2)" in board.toc()
-    assert "pin_down 120/160 (1/2)" in board.pressure_summary()
+    assert "### [PIN_BOTTOM:hot_file @" in board.render_pinned_bottom()
+    assert "(ttl=2)]" in board.render_pinned_bottom()
+    assert "PIN_BOTTOM:hot_file(120,ttl=2)" in board.toc()
+    assert "PIN_BOTTOM 120/160 (1/2)" in board.pressure_summary()
 
-    # Отдельная квота pin_down: превышение max_pinned_bottom_chars даёт BoardBudgetError без порчи состояния
+    # Отдельная квота PIN_BOTTOM: превышение max_pinned_bottom_chars даёт BoardBudgetError без порчи состояния
     with pytest.raises(BoardBudgetError):
-        board.pin_down("hot_2", "G" * 50)
+        board.pin_bottom("hot_2", "G" * 50)
     assert [s.id for s in board.slots] == ["top_ref", "mid_blob", "hot_file"]
 
-    # clear_blobs сохраняет как PIN_TOP, так и PIN_BOTTOM
-    assert board.clear_blobs() == 1
-    assert [s.id for s in board.slots] == ["top_ref", "hot_file"]
-
-    # tick_turn уменьшает ttl и автоматически размораживает слот на 0 -> PIN_NONE
+    # tick_turn уменьшает ttl и при истечении переносит слот в голову очереди blobs (перед mid_blob!)
     assert board.tick_turn() == []
-    assert board.slots[1].ttl_turns == 1 and board.slots[1].pin_zone == PIN_BOTTOM
+    assert board.slots[2].ttl_turns == 1 and board.slots[2].pin_zone == PIN_BOTTOM
     assert board.tick_turn() == ["hot_file"]
+    assert [s.id for s in board.slots] == ["top_ref", "hot_file", "mid_blob"]
     assert board.slots[1].pinned is False and board.slots[1].pin_zone == PIN_NONE and board.slots[1].ttl_turns is None
+    assert board.evict_next_id() == "hot_file"
+
+    # clear_blobs сохраняет только оставшиеся пины (здесь top_ref)
+    assert board.clear_blobs() == 2
+    assert [s.id for s in board.slots] == ["top_ref"]
 
     # Обратная совместимость старого формата снимка без pin_zone
     legacy = BoardSlot.from_dict({"id": "old", "content": "abc", "pinned": True})
@@ -173,8 +178,43 @@ def test_working_board_pin_down_budget_fifo_survival_and_ttl_tick() -> None:
         board.put("bad", "x", pinned=True, ttl_turns=2)
 
 
-def test_working_board_cli_pin_down_and_tick(tmp_path: Path) -> None:
-    board_file = tmp_path / "pin-down-board.json"
+@pytest.mark.parametrize("source_zone", ["top", "bottom"])
+def test_working_board_unpin_moves_slot_to_head_of_blobs_and_evicts_first(source_zone: str) -> None:
+    board = WorkingBoard(max_chars=260, max_pinned_chars=200, max_pinned_bottom_chars=200)
+    board.pin_top("anchor", "A" * 40)
+    board.put("blob_old", "B" * 80)
+    board.put("blob_new", "C" * 80)
+    if source_zone == "top":
+        board.pin_top("target", "T" * 50)
+    else:
+        board.pin_bottom("target", "T" * 50, ttl_turns=3)
+
+    unpinned = board.unpin("target")
+    assert unpinned.pinned is False and unpinned.ttl_turns is None
+    # target встал в голову blobs (сразу после anchor и ДО blob_old)
+    assert [s.id for s in board.slots] == ["anchor", "target", "blob_old", "blob_new"]
+    assert board.evict_next_id() == "target"
+
+    # При добавлении нового слота именно разпиненный target вытесняется первым, а blob_old/blob_new живут дольше
+    board.put("fresh", "F" * 60)
+    assert "target" not in [s.id for s in board.slots]
+    assert "blob_old" in [s.id for s in board.slots]
+
+
+def test_working_board_clear_modes() -> None:
+    board = WorkingBoard(max_chars=2000)
+    board.pin_top("sys", "S" * 20)
+    board.put("mid", "M" * 20)
+    board.pin_bottom("hot", "H" * 20, ttl_turns=2)
+
+    assert board.clear_except_pin_top() == 2
+    assert [s.id for s in board.slots] == ["sys"]
+    assert board.clear_all() == 1
+    assert board.slots == []
+
+
+def test_working_board_cli_pin_bottom_unpin_and_tick(tmp_path: Path) -> None:
+    board_file = tmp_path / "pin-bottom-board.json"
 
     def run_cli(*args: str) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -187,11 +227,60 @@ def test_working_board_cli_pin_down_and_tick(tmp_path: Path) -> None:
         )
 
     assert run_cli("put", "draft", "--content", "v1").returncode == 0
-    r_down = run_cli("pin-down", "draft", "--ttl", "1")
-    assert r_down.returncode == 0 and "PIN_DOWN:draft(2,ttl=1)" in r_down.stdout
-    r_put_down = run_cli("put", "live_cfg", "--content", "cfg v1", "--pin-down", "--ttl", "2")
-    assert r_put_down.returncode == 0 and "PIN_DOWN:live_cfg(6,ttl=2)" in r_put_down.stdout
+    r_bottom = run_cli("pin-bottom", "draft", "--ttl", "1")
+    assert r_bottom.returncode == 0 and "PIN_BOTTOM:draft(2,ttl=1)" in r_bottom.stdout
+    r_put_bottom = run_cli("put", "live_cfg", "--content", "cfg v1", "--pin-bottom", "--ttl", "2")
+    assert r_put_bottom.returncode == 0 and "PIN_BOTTOM:live_cfg(6,ttl=2)" in r_put_bottom.stdout
+    r_unpin = run_cli("unpin", "live_cfg")
+    assert r_unpin.returncode == 0 and "PIN_BOTTOM:live_cfg" not in r_unpin.stdout
     r_tick = run_cli("tick")
-    assert r_tick.returncode == 0 and "expired=draft" in r_tick.stdout and "PIN_DOWN:live_cfg(6,ttl=1)" in r_tick.stdout
-    r_bad = run_cli("put", "bad", "--content", "x", "--pin", "--pin-down")
+    assert r_tick.returncode == 0 and "expired=draft" in r_tick.stdout
+    r_bad = run_cli("put", "bad", "--content", "x", "--pin", "--pin-bottom")
     assert r_bad.returncode == 2
+
+
+@pytest.mark.parametrize("zone,author", [("top", "human"), ("bottom", "model")])
+def test_working_board_pin_revision_and_timestamp_kv_stability(zone: str, author: str) -> None:
+    import time
+    from cortex.core.working_board import BoardSlot
+
+    t1 = 1_700_000_000.0
+    t2 = t1 + 3600.0
+    hhmm1 = time.strftime("%H:%MZ", time.gmtime(t1))
+    hhmm2 = time.strftime("%H:%MZ", time.gmtime(t2))
+
+    board = WorkingBoard(max_chars=2000)
+    if zone == "top":
+        s1 = board.pin_top("spec", "v1 body", now=t1, updated_by="model")
+        rendered1 = board.render_pinned()
+        assert f"### [PIN_TOP:spec @{hhmm1}]" in rendered1
+    else:
+        s1 = board.pin_bottom("spec", "v1 body", ttl_turns=2, now=t1, updated_by="model")
+        rendered1 = board.render_pinned_bottom()
+        assert f"### [PIN_BOTTOM:spec @{hhmm1} (ttl=2)]" in rendered1
+    assert s1.revision == 1
+    assert "edited:" not in rendered1
+
+    # Повторный put с тем же текстом не сбрасывает ревизию, время и KV-префикс
+    s_same = board.put("spec", "v1 body", now=t2)
+    assert s_same.revision == 1 and s_same.updated_at == t1
+    rendered_same = board.render_pinned() if zone == "top" else board.render_pinned_bottom()
+    assert rendered_same == rendered1
+
+    # Правка контента поднимает ревизию и добавляет edited:<actor>
+    if zone == "top":
+        s2 = board.pin_top("spec", "v2 body", now=t2, updated_by=author)
+        rendered2 = board.render_pinned()
+        assert f"### [PIN_TOP:spec @{hhmm2} v2 edited:{author}]" in rendered2
+    else:
+        s2 = board.pin_bottom("spec", "v2 body", ttl_turns=2, now=t2, updated_by=author)
+        rendered2 = board.render_pinned_bottom()
+        assert f"### [PIN_BOTTOM:spec @{hhmm2} v2 edited:{author} (ttl=2)]" in rendered2
+    assert s2.revision == 2 and s2.updated_by == author
+
+    # Roundtrip to_dict / from_dict и совместимость со старыми JSON без revision/updated_by
+    reloaded = BoardSlot.from_dict(s2.to_dict())
+    assert reloaded.revision == 2 and reloaded.updated_by == author
+    legacy = BoardSlot.from_dict({"id": "old", "content": "x", "pinned": True})
+    assert legacy.revision == 1 and legacy.updated_by == ""
+    assert "### [PIN_TOP:old]" in WorkingBoard(slots=[legacy]).render_pinned()

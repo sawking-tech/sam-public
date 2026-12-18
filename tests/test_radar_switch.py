@@ -85,7 +85,7 @@ def test_switched_off_radar_cannot_be_installed_or_called(tmp_path):
     (tmp_path / "radar" / builtin_apps.REMOVED).write_text("", encoding="utf-8")
     assert builtin_apps.removed(tmp_path) == []
     refused = builtin_apps.install(tmp_path, "radar")
-    assert refused.startswith("встроенного приложения radar нет") and "есть apps, logs, monitor" in refused
+    assert refused.startswith("встроенного приложения radar нет") and "есть apps, context, logs, monitor" in refused
     out = app_tool.app_call_impl({"app": "radar", "tool": "where"}, tmp_path, lambda *a, **k: (200, "{}"))
     assert "нет" in out
 

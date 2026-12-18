@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SAM / Контекст</title>
+<link rel="preload" href="/static/shell/fonts/onest-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/static/shell/shell.css">
+<link rel="stylesheet" href="/static/shell/sam.css">
+<link rel="stylesheet" href="/static/context/styles.css">
+<script src="/shell/config.js"></script>
+<script src="/static/shell/boot.js"></script>
+<script src="/static/shell/shell.js" defer data-page="context" data-panelw="360" data-maxw="4000" data-fill="1"></script>
+<script type="module" src="/static/context/app.js"></script>
+</head>
+<body>
+<main class="ctx-tui">
+  <header class="ctx-bar" aria-label="Управление контекстом">
+    <div class="ctx-bar-left">
+      <div class="ctx-session-box">
+        <label class="ctx-lbl" for="session-select">Сессия</label>
+        <select id="session-select" class="filter-sel mono-inp" title="Выбор сессии (/)"></select>
+        <button id="new-session-btn" class="ctx-btn ctx-btn-ghost" type="button" title="Открыть или создать сессию по ID" aria-label="Открыть или создать сессию по ID"><span class="ctx-btn-ico" aria-hidden="true">➕</span><span class="ctx-btn-lbl">ID</span></button>
+      </div>
+      <span id="ws-badge" class="ctx-pill ctx-pill-ws" data-state="connecting" title="Живая подписка /ws/context">
+        <span class="ctx-dot" aria-hidden="true"></span>
+        <span id="ws-label">WS…</span>
+      </span>
+      <span id="restored-badge" class="ctx-pill ctx-pill-ice" hidden title="Контекст восстановлен из SQLite-снимка прошлого запуска">снимок</span>
+      <span id="kv-status-badge" class="ctx-pill ctx-pill-mono" title="Точное 1-в-1 совпадение с прошлым запросом/снимком">KV: —</span>
+      <div class="ctx-meter" title="Оценка заполнения окна контекста">
+      <span id="tokens-text" class="mono">0 / 32 000 ток</span>
+      <div class="ctx-mini-bar"><div id="tokens-fill" class="ctx-bar-fill"></div></div>
+      </div>
+    </div>
+
+    <div class="ctx-bar-right">
+      <button id="btn-new-slot" class="ctx-btn ctx-btn-ice" type="button" title="Создать слот в WorkingBoard (n)" aria-label="Новый слот"><span class="ctx-btn-ico" aria-hidden="true">➕</span><span class="ctx-btn-lbl">Новый слот</span><kbd class="ctx-btn-kbd">n</kbd></button>
+      <button id="btn-compress" class="ctx-btn" type="button" title="Запустить сжатие треда (c)" aria-label="Сжать тред"><span class="ctx-btn-ico" aria-hidden="true">🗜️</span><span class="ctx-btn-lbl">Сжать</span><kbd class="ctx-btn-kbd">c</kbd></button>
+      <button id="btn-settings" class="ctx-btn" type="button" title="Живые настройки контекста и бакетов (s)" aria-label="Настройки контекста"><span class="ctx-btn-ico" aria-hidden="true">⚙️</span><span class="ctx-btn-lbl">Настройки</span><kbd class="ctx-btn-kbd">s</kbd></button>
+      <div class="ctx-clear-wrap">
+        <button id="btn-clear-menu" class="ctx-btn ctx-btn-alarm" type="button" aria-expanded="false" aria-haspopup="menu" title="Очистить контекст или сбросить доску" aria-label="Очистить контекст"><span class="ctx-btn-ico" aria-hidden="true">🧹</span><span class="ctx-btn-lbl">Очистить</span><span class="ctx-btn-caret" aria-hidden="true">▾</span></button>
+        <div id="clear-menu" class="ctx-menu" role="menu" hidden>
+          <button type="button" role="menuitem" data-clear-mode="thread"><strong>/clear thread</strong><span>Стереть реплики треда (в архив), оставить доску</span></button>
+          <button type="button" role="menuitem" data-clear-mode="blobs"><strong>/clear blobs</strong><span>Очистить незакреплённые слоты доски</span></button>
+          <button type="button" role="menuitem" data-clear-mode="soft"><strong>/clear soft</strong><span>Новый старт: оставить только PIN_TOP якоря</span></button>
+          <button type="button" role="menuitem" data-clear-mode="all" class="danger"><strong>/clear all</strong><span>Полный сброс: тред, доска, база+дельты</span></button>
+        </div>
+      </div>
+      <button id="btn-compare" class="ctx-btn" type="button" aria-pressed="false" title="Сравнение До/После (GitHub diff) (v)" aria-label="Сравнение До и После"><span class="ctx-btn-ico" aria-hidden="true">⇄</span><span class="ctx-btn-lbl">До / После</span><kbd class="ctx-btn-kbd">v</kbd></button>
+      <button id="btn-toggle-drawer" class="ctx-btn" type="button" aria-expanded="false" title="Открыть или скрыть инспектор мотивации, скрытых и дельт (\)" aria-label="Инспектор контекста"><span class="ctx-btn-ico" aria-hidden="true">🔍</span><span class="ctx-btn-lbl">Инспектор</span><kbd class="ctx-btn-kbd">\</kbd></button>
+    </div>
+  </header>
+
+  <div class="ctx-caret-bar" aria-label="Позиция каретки и действия над блоком">
+    <div class="ctx-caret-meta">
+      <span id="guard-badge" class="ctx-pill ctx-pill-mono" title="Редактор только для чтения: изменения требуют подтверждения [y/Enter] или модального окна">🔒 Чтение</span>
+      <span id="caret-loc" class="mono ctx-caret-loc">Стр 1/1</span>
+    </div>
+    <div id="caret-actions" class="ctx-caret-actions"></div>
+  </div>
+
+  <div class="ctx-stage">
+    <section id="ctx-doc-wrap" class="ctx-doc-wrap" aria-label="Единый лист контекста модели">
+      <div id="ctx-doc" class="ctx-doc" aria-label="Текст будущего входа модели"></div>
+    </section>
+
+    <section id="ctx-compare-wrap" class="ctx-compare-wrap" hidden aria-label="Сравнение До и После">
+      <div class="ctx-compare-bar">
+        <div class="ctx-compare-bar-left">
+          <select id="compare-select" class="filter-sel mono-inp" aria-label="Выбор сравнения"></select>
+          <label class="ctx-check"><input type="checkbox" id="compare-collapse" checked> Сворачивать неизменённое</label>
+          <span id="compare-stats" class="ctx-meta mono"></span>
+        </div>
+        <button id="btn-compare-close" class="ctx-btn ctx-btn-xs" type="button" title="Вернуться к редактору контекста (Esc / v)">Закрыть [Esc]</button>
+      </div>
+      <div id="ctx-compare-host" class="ctx-compare-host"></div>
+    </section>
+
+    <div id="ctx-panel-root" class="ctx-panel-root" hidden aria-label="Боковой инспектор контекста">
+      <div class="ctx-panel-head">
+        <span id="board-budget-text" class="ctx-meta mono">доска 0 / 32 000 зн</span>
+        <span id="shield-meta" class="ctx-meta mono">Last N: 6</span>
+      </div>
+      <div id="buckets-bars" class="ctx-buckets-mini"></div>
+      <div class="ctx-tabs" role="tablist">
+        <button type="button" class="ctx-tab active" data-tab="motivation" role="tab" aria-selected="true">1: Мотивация</button>
+        <button type="button" class="ctx-tab" data-tab="dropped" role="tab" aria-selected="false">2: Скрыто <span id="dropped-count" class="ctx-tab-cnt">0</span></button>
+        <button type="button" class="ctx-tab" data-tab="trail" role="tab" aria-selected="false">3: Дельты <span id="trail-count" class="ctx-tab-cnt">0</span></button>
+      </div>
+      <div id="tab-motivation" class="ctx-tab-pane"></div>
+      <div id="tab-dropped" class="ctx-tab-pane" hidden></div>
+      <div id="tab-trail" class="ctx-tab-pane" hidden></div>
+    </div>
+  </div>
+
+  <footer class="ctx-foot" aria-live="polite">
+    <div id="ctx-kbd-hint" class="ctx-kbd-hint">
+      <span><kbd>↑↓</kbd>/<kbd>jk</kbd> каретка</span>
+      <span><kbd>Space</kbd>/<kbd>←→</kbd> свернуть</span>
+      <span><kbd>[ ]</kbd> секции</span>
+      <span><kbd>b</kbd> KV-BREAK</span>
+      <span><kbd>z</kbd> всё</span>
+      <span><kbd>m</kbd> править</span>
+      <span><kbd>t</kbd>/<kbd>p</kbd>/<kbd>u</kbd>/<kbd>i</kbd>/<kbd>d</kbd> действия</span>
+      <span><kbd>r</kbd> чистый текст</span>
+      <span><kbd>v</kbd> До/После</span>
+      <span><kbd>Ctrl+F</kbd> поиск</span>
+      <span><kbd>1</kbd>-<kbd>3</kbd>/<kbd>\</kbd> инспектор</span>
+      <span><kbd>/</kbd> сессия</span>
+    </div>
+    <div id="ctx-confirm-bar" class="ctx-confirm-bar" hidden>
+      <span id="ctx-confirm-text" class="ctx-confirm-text"></span>
+      <div class="ctx-confirm-btns">
+        <button id="btn-confirm-yes" class="ctx-btn ctx-btn-xs ctx-btn-alarm" type="button">[Enter / y] Выполнить</button>
+        <button id="btn-confirm-no" class="ctx-btn ctx-btn-xs" type="button">[Esc / n] Отмена</button>
+      </div>
+    </div>
+  </footer>
+</main>
+
+<div id="ctx-modal-backdrop" class="ctx-modal-backdrop" hidden>
+  <div class="ctx-modal" role="dialog" aria-modal="true" aria-labelledby="ctx-modal-title">
+    <div class="ctx-modal-head">
+      <h3 id="ctx-modal-title">Действие</h3>
+      <button id="ctx-modal-close" class="ctx-btn ctx-btn-xs" type="button" aria-label="Закрыть">✕</button>
+    </div>
+    <div id="ctx-modal-body" class="ctx-modal-body"></div>
+  </div>
+</div>
+
+<div id="ctx-toasts" class="ctx-toasts" aria-live="polite"></div>
+</body>
+</html>

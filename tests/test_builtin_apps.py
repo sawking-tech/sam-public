@@ -73,14 +73,16 @@ def test_radar_tools_come_from_its_openapi_by_the_mark():
 
 
 def test_defaults_take_addresses_from_the_stand_settings():
-    page, monitor, logs_app, radar = shipped()
+    page, monitor, logs_app, context_app, radar = shipped()
     assert (monitor.slug, monitor.url, monitor.health) == ("monitor", "http://localhost:8123/monitor",
                                                           "http://localhost:8123/health")
     assert (logs_app.slug, logs_app.url, logs_app.health) == ("logs", "http://localhost:8123/logs",
                                                               "http://localhost:8123/health")
+    assert (context_app.slug, context_app.url, context_app.health) == ("context", "http://localhost:8123/context",
+                                                                       "http://localhost:8123/health")
     # страница приложений - страница шлюза, его health check; не удаляется (SAM-204)
     assert (page.slug, page.url, page.health) == ("apps", "http://localhost:8123/apps", "http://localhost:8123/health")
-    assert page.control == "" and page.removable is False and logs_app.removable is False
+    assert page.control == "" and page.removable is False and logs_app.removable is False and context_app.removable is False
     assert (radar.slug, radar.url, radar.health) == ("radar", "http://127.0.0.1:8099/", "http://127.0.0.1:8099/health")
     assert monitor.control == ""
     assert {b.slug for b in shipped()} == apps.RESERVED_SLUGS
@@ -103,12 +105,12 @@ def test_ensure_writes_missing_and_drifted_manifests_and_keeps_equal_ones(tmp_pa
 def test_builtins_are_not_container_apps_and_a_broken_one_is_one_line(tmp_path):
     builtin_apps.ensure(tmp_path, shipped())
     assert apps.scan(tmp_path) == ([], [])
-    assert [b.slug for b in builtin_apps.scan(tmp_path)[0]] == ["apps", "logs", "monitor", "radar"]
+    assert [b.slug for b in builtin_apps.scan(tmp_path)[0]] == ["apps", "context", "logs", "monitor", "radar"]
     (tmp_path / "radar" / apps.MANIFEST).write_text("{broken", encoding="utf-8")
     (tmp_path / "monitor" / apps.MANIFEST).write_text(json.dumps({**asdict(builtin("monitor")), "kind": "container"}),
                                                        encoding="utf-8")
     found, errors = builtin_apps.scan(tmp_path)
-    assert [b.slug for b in found] == ["apps", "logs"] and len(errors) == 2 and all("\n" not in e for e in errors)
+    assert [b.slug for b in found] == ["apps", "context", "logs"] and len(errors) == 2 and all("\n" not in e for e in errors)
 
 
 @pytest.mark.parametrize("url, host, expected", [
@@ -171,13 +173,14 @@ def test_app_list_shows_builtins_first_with_radar_tools(tmp_path):
                        FakeDocker())
     lines = tool.app_list_impl({}, tmp_path, health=lambda url: "8099" in url, http=RadarHttp()).splitlines()
     assert lines[0] == "apps Приложения - встроенное, не отвечает, /apps"            # адрес страницы на шлюзе
-    assert lines[1] == "logs Монитор - встроенное, не отвечает, /logs"
-    assert lines[2] == "monitor Рабочее окно - встроенное, не отвечает, /monitor"
-    assert lines[3].startswith("radar Радар - встроенное, работает, /apps/radar/; ручки app_call: where(person) - ")
-    assert "; history(person, at) - " in lines[3] and "; tell(person, place, pose) - " in lines[3]
-    assert lines[4].startswith("grafik ")
+    assert lines[1] == "context Контекст - встроенное, не отвечает, /context"
+    assert lines[2] == "logs Монитор - встроенное, не отвечает, /logs"
+    assert lines[3] == "monitor Рабочее окно - встроенное, не отвечает, /monitor"
+    assert lines[4].startswith("radar Радар - встроенное, работает, /apps/radar/; ручки app_call: where(person) - ")
+    assert "; history(person, at) - " in lines[4] and "; tell(person, place, pose) - " in lines[4]
+    assert lines[5].startswith("grafik ")
     down = tool.app_list_impl({}, tmp_path, health=lambda url: False, http=RadarHttp()).splitlines()
-    assert down[3] == "radar Радар - встроенное, не отвечает, /apps/radar/"          # без ручек и без падения
+    assert down[4] == "radar Радар - встроенное, не отвечает, /apps/radar/"          # без ручек и без падения
 
 
 def test_app_call_goes_to_the_radar_address_with_the_key(tmp_path, monkeypatch):
@@ -227,9 +230,10 @@ def test_panel_lists_builtins_first_and_never_deletes_the_monitor(tmp_path, monk
     client = panel(tmp_path, monkeypatch, run)
     data = client.get("/sam/apps").json()
     cards = data["apps"]
-    assert [(c["slug"], c["builtin"], c["pinned"]) for c in cards] == [("apps", True, True), ("logs", True, True),
-                                                                       ("monitor", True, True), ("radar", True, True)]
-    assert cards[3]["url"] == "/apps/radar/" and cards[3]["functions"][0]["name"] == "where"   # по slug, не по порту
+    assert [(c["slug"], c["builtin"], c["pinned"]) for c in cards] == [("apps", True, True), ("context", True, True),
+                                                                       ("logs", True, True), ("monitor", True, True),
+                                                                       ("radar", True, True)]
+    assert cards[4]["url"] == "/apps/radar/" and cards[4]["functions"][0]["name"] == "where"   # по slug, не по порту
     assert data["removed"] == []
     for body in ({}, {"confirm": "monitor"}):
         assert client.post("/sam/apps/monitor/delete", json=body).status_code == 400

@@ -33,6 +33,14 @@ DEFAULTS: dict[str, Any] = {
     "response_critic_enabled": True,     # LLM-критик ответа оркестратора перед отдачей (внутренний диалог)
     "debug_mode": False,                 # debug: НЕ сохранять chat history в Mongo (только явный remember). Полезно для отладки промптов.
     "voice_gender": "female",            # род речи SAM по голосу: female | male (SAM-78)
+    # Настройки контекста, бакетов сжатия и шлейфа (#86, ADR-MEM-004)
+    "context_history_limit": 30,         # общий потолок записей в матрице B0..B3
+    "context_window_tokens": 32000,      # целевой потолок окна контекста в токенах
+    "context_keep_recent": 6,            # щит Last N свежих реплик B0 (не сжимаются)
+    "context_b0_pct": 20,                # доля B0 в окне сообщений (%)
+    "context_b3_max": 5,                 # потолок архивных сводок B3
+    "context_evict_pct": 60,             # доля сброса переполненного бакета (%)
+    "context_trail_depth": 10,           # число хранимых дельт в шлейфе Base + N
 }
 
 # Ключи с перечнем допустимых значений
@@ -45,8 +53,24 @@ LIMITS: dict[str, tuple[float, float]] = {
     "voice_pitch": (0.5, 1.5),
     "voice_volume": (0.0, 2.5),
     "persona_warmth": (0.0, 2.0),
+    "context_history_limit": (10, 1000),
+    "context_window_tokens": (2000, 200000),
+    "context_keep_recent": (2, 50),
+    "context_b0_pct": (10, 60),
+    "context_b3_max": (1, 20),
+    "context_evict_pct": (20, 90),
+    "context_trail_depth": (1, 30),
 }
 
+INT_KEYS = {
+    "context_history_limit",
+    "context_window_tokens",
+    "context_keep_recent",
+    "context_b0_pct",
+    "context_b3_max",
+    "context_evict_pct",
+    "context_trail_depth",
+}
 BOOLEAN_KEYS = {"tts_enabled", "tts_announce_chat", "plan_critic_enabled", "response_critic_enabled", "debug_mode"}
 
 
@@ -119,7 +143,7 @@ class SelfConfig:
                 return False, (
                     f"'{key}' должно быть в диапазоне [{lo}, {hi}], получено {v}"
                 )
-            value = v
+            value = int(round(v)) if key in INT_KEYS else v
 
         with self._lock:
             self._values[key] = value

@@ -50,6 +50,8 @@ class BoardSlot:
     updated_at: float = 0.0
     pin_zone: str = PIN_NONE
     ttl_turns: int | None = None
+    revision: int = 1
+    updated_by: str = ""
 
     def __post_init__(self) -> None:
         zone = str(self.pin_zone or PIN_NONE).strip().lower()
@@ -60,12 +62,14 @@ class BoardSlot:
         elif zone in (PIN_TOP, PIN_BOTTOM):
             self.pinned = True
         self.pin_zone = zone
+        self.revision = max(1, int(self.revision or 1))
+        self.updated_by = str(self.updated_by or "").strip()
         if self.ttl_turns is not None:
             ttl = int(self.ttl_turns)
             if ttl < 1:
                 raise BoardError(f"ttl_turns должен быть >= 1, получено {self.ttl_turns!r}")
             if self.pin_zone != PIN_BOTTOM:
-                raise BoardError("ttl_turns поддерживается только для pin_down (pin_zone='bottom')")
+                raise BoardError("ttl_turns поддерживается только для PIN_BOTTOM (pin_zone='bottom')")
             self.ttl_turns = ttl
 
     def to_dict(self) -> dict[str, Any]:
@@ -75,7 +79,10 @@ class BoardSlot:
             "pinned": self.pinned,
             "pin_zone": self.pin_zone,
             "updated_at": self.updated_at,
+            "revision": self.revision,
         }
+        if self.updated_by:
+            doc["updated_by"] = self.updated_by
         if self.ttl_turns is not None:
             doc["ttl_turns"] = self.ttl_turns
         return doc
@@ -90,6 +97,8 @@ class BoardSlot:
             updated_at=float(data.get("updated_at") or 0.0),
             pin_zone=str(data.get("pin_zone") or PIN_NONE),
             ttl_turns=int(ttl_raw) if ttl_raw is not None else None,
+            revision=max(1, int(data.get("revision") or 1)),
+            updated_by=str(data.get("updated_by") or ""),
         )
 
 
@@ -225,11 +234,19 @@ class WorkingBoard:
                 f"{zone_chars}/{max_chars} симв.); самые тяжёлые: {hint}"
             )
 
+    def _head_of_blobs_index(self, work: list[BoardSlot]) -> int:
+        """Индекс головы очереди незакреплённых слотов (первый кандидат на FIFO-вытеснение)."""
+        first_blob = next((i for i, s in enumerate(work) if not s.pinned), None)
+        if first_blob is not None:
+            return first_blob
+        first_bottom = next((i for i, s in enumerate(work) if s.pin_zone == PIN_BOTTOM), None)
+        return first_bottom if first_bottom is not None else len(work)
+
     def _enforce_budget(self, candidate: list[BoardSlot]) -> list[BoardSlot]:
-        """Проверить квоты `pinned`/`pin_down` и вытеснить старые `pinned=False` слоты FIFO до `max_chars`."""
-        self._check_zone_quota(candidate, PIN_TOP, self.max_pinned_slots, self.max_pinned_chars, "pinned")
+        """Проверить квоты `PIN_TOP`/`PIN_BOTTOM` и вытеснить старые `pinned=False` слоты FIFO до `max_chars`."""
+        self._check_zone_quota(candidate, PIN_TOP, self.max_pinned_slots, self.max_pinned_chars, "PIN_TOP")
         self._check_zone_quota(
-            candidate, PIN_BOTTOM, self.max_pinned_bottom_slots, self.max_pinned_bottom_chars, "pin_down"
+            candidate, PIN_BOTTOM, self.max_pinned_bottom_slots, self.max_pinned_bottom_chars, "PIN_BOTTOM"
         )
 
         work = list(candidate)
@@ -255,6 +272,7 @@ class WorkingBoard:
         ttl_turns: int | None = None,
         position: str | int | None = None,
         now: float | None = None,
+        updated_by: str | None = None,
     ) -> BoardSlot:
         """Положить или обновить слот в нужной позиции; при нехватке бюджета вытеснить старые unpinned."""
         clean_id = _normalize_slot_id(slot_id)
@@ -266,15 +284,29 @@ class WorkingBoard:
         prev = work.pop(existing_idx) if existing_idx is not None else None
         eff_pinned, eff_zone = _normalize_pin_zone(pinned=pinned, pin_zone=pin_zone, prev=prev)
         if ttl_turns is not None and eff_zone != PIN_BOTTOM:
-            raise BoardError("ttl_turns поддерживается только для pin_down (pin_zone='bottom')")
+            raise BoardError("ttl_turns поддерживается только для PIN_BOTTOM (pin_zone='bottom')")
         eff_ttl = None if eff_zone != PIN_BOTTOM else (prev.ttl_turns if (ttl_turns is None and prev is not None and prev.pin_zone == PIN_BOTTOM) else ttl_turns)
+        if prev is None:
+            eff_rev = 1
+            eff_ts = ts
+            eff_by = (updated_by or "").strip()
+        elif safe_content != prev.content:
+            eff_rev = max(1, prev.revision) + 1
+            eff_ts = ts
+            eff_by = (updated_by if updated_by is not None else prev.updated_by).strip()
+        else:
+            eff_rev = prev.revision
+            eff_ts = prev.updated_at if prev.updated_at > 0 else ts
+            eff_by = updated_by.strip() if updated_by is not None else prev.updated_by
         slot = BoardSlot(
             id=clean_id,
             content=safe_content,
             pinned=eff_pinned,
-            updated_at=ts,
+            updated_at=eff_ts,
             pin_zone=eff_zone,
             ttl_turns=eff_ttl,
+            revision=eff_rev,
+            updated_by=eff_by,
         )
         idx = existing_idx if (prev is not None and position is None) else _resolve_index(position, len(work))
         work.insert(idx, slot)
@@ -299,7 +331,7 @@ class WorkingBoard:
         slot = work.pop(idx)
         eff_pinned, eff_zone = _normalize_pin_zone(pinned=bool(pinned), pin_zone=pin_zone, prev=slot)
         if ttl_turns is not None and eff_zone != PIN_BOTTOM:
-            raise BoardError("ttl_turns поддерживается только для pin_down (pin_zone='bottom')")
+            raise BoardError("ttl_turns поддерживается только для PIN_BOTTOM (pin_zone='bottom')")
         eff_ttl = None if eff_zone != PIN_BOTTOM else (ttl_turns if ttl_turns is not None else slot.ttl_turns)
         updated = BoardSlot(
             id=slot.id,
@@ -308,41 +340,85 @@ class WorkingBoard:
             updated_at=slot.updated_at,
             pin_zone=eff_zone,
             ttl_turns=eff_ttl,
+            revision=slot.revision,
+            updated_by=slot.updated_by,
         )
-        target_idx = idx if position is None else _resolve_index(position, len(work))
+        if position is None:
+            target_idx = self._head_of_blobs_index(work) if not eff_pinned else idx
+        else:
+            target_idx = _resolve_index(position, len(work))
         work.insert(target_idx, updated)
         self.slots = self._enforce_budget(work)
         return updated
 
-    def pin_down(
+    def pin_top(
+        self,
+        slot_id: str,
+        content: str | None = None,
+        *,
+        position: str | int = "top",
+        now: float | None = None,
+        updated_by: str | None = None,
+    ) -> BoardSlot:
+        """Закрепить слот наверху (`PIN_TOP`, часть кэшируемого system-префикса)."""
+        if content is not None:
+            return self.put(
+                slot_id, content, pinned=True, pin_zone=PIN_TOP, position=position, now=now, updated_by=updated_by,
+            )
+        return self.pin(slot_id, True, pin_zone=PIN_TOP, position=position)
+
+    def pin_bottom(
         self,
         slot_id: str,
         content: str | None = None,
         *,
         ttl_turns: int | None = None,
         now: float | None = None,
+        updated_by: str | None = None,
     ) -> BoardSlot:
         """Закрепить слот в горячем фокусе внизу (`PIN_BOTTOM`), не трогая верхний KV-кэш."""
         if content is not None:
             return self.put(
-                slot_id, content, pinned=True, pin_zone=PIN_BOTTOM, ttl_turns=ttl_turns, position="bottom", now=now,
+                slot_id,
+                content,
+                pinned=True,
+                pin_zone=PIN_BOTTOM,
+                ttl_turns=ttl_turns,
+                position="bottom",
+                now=now,
+                updated_by=updated_by,
             )
         return self.pin(slot_id, True, pin_zone=PIN_BOTTOM, ttl_turns=ttl_turns, position="bottom")
 
+    pin_down = pin_bottom
+
+    def unpin(self, slot_id: str) -> BoardSlot:
+        """Снять пин (`PIN_TOP`/`PIN_BOTTOM` -> `PIN_NONE`) и перенести слот в голову очереди `blobs`."""
+        return self.pin(slot_id, False, pin_zone=PIN_NONE)
+
     def tick_turn(self) -> list[str]:
-        """Уменьшить TTL для `pin_down`-слотов на 1 ход и автоматически разморозить истёкшие."""
+        """Уменьшить TTL для `PIN_BOTTOM`-слотов на 1 ход и перенести истёкшие в голову очереди `blobs`."""
         expired: list[str] = []
-        updated: list[BoardSlot] = []
+        expired_slots: list[BoardSlot] = []
+        kept: list[BoardSlot] = []
         for s in self.slots:
             if s.pin_zone == PIN_BOTTOM and s.ttl_turns is not None:
                 next_ttl = s.ttl_turns - 1
                 if next_ttl <= 0:
                     expired.append(s.id)
-                    updated.append(
-                        BoardSlot(id=s.id, content=s.content, pinned=False, updated_at=s.updated_at, pin_zone=PIN_NONE)
+                    expired_slots.append(
+                        BoardSlot(
+                            id=s.id,
+                            content=s.content,
+                            pinned=False,
+                            updated_at=s.updated_at,
+                            pin_zone=PIN_NONE,
+                            revision=s.revision,
+                            updated_by=s.updated_by,
+                        )
                     )
                 else:
-                    updated.append(
+                    kept.append(
                         BoardSlot(
                             id=s.id,
                             content=s.content,
@@ -350,11 +426,17 @@ class WorkingBoard:
                             updated_at=s.updated_at,
                             pin_zone=PIN_BOTTOM,
                             ttl_turns=next_ttl,
+                            revision=s.revision,
+                            updated_by=s.updated_by,
                         )
                     )
             else:
-                updated.append(s)
-        self.slots = updated
+                kept.append(s)
+        if expired_slots:
+            head_idx = self._head_of_blobs_index(kept)
+            for offset, slot in enumerate(expired_slots):
+                kept.insert(head_idx + offset, slot)
+        self.slots = kept
         return expired
 
     def move(self, slot_id: str, position: str | int) -> BoardSlot:
@@ -377,6 +459,7 @@ class WorkingBoard:
         pinned: bool = False,
         position: str | int | None = None,
         now: float | None = None,
+        updated_by: str | None = None,
     ) -> BoardSlot:
         """Упаковать несколько слотов в один компактный слот `new_id` на месте первого из них."""
         clean_new = _normalize_slot_id(new_id)
@@ -406,6 +489,8 @@ class WorkingBoard:
             content=log_tail.scrub_log_text(summary or ""),
             pinned=bool(pinned),
             updated_at=time.time() if now is None else now,
+            revision=1,
+            updated_by=(updated_by or "").strip(),
         )
         insert_at = first_pos if position is None and first_pos is not None else _resolve_index(position, len(remaining))
         remaining.insert(insert_at, slot)
@@ -422,10 +507,22 @@ class WorkingBoard:
         return True
 
     def clear_blobs(self) -> int:
-        """Оперативно очистить все незакреплённые слоты доски, сохранив проверенные `pinned`."""
+        """Оперативно очистить все незакреплённые слоты доски, сохранив проверенные `PIN_TOP` и `PIN_BOTTOM`."""
         before = len(self.slots)
         self.slots = [s for s in self.slots if s.pinned]
         return before - len(self.slots)
+
+    def clear_except_pin_top(self) -> int:
+        """Очистить `blobs` и `PIN_BOTTOM`, оставив только долгосрочные якоря `PIN_TOP` (`/clear soft`)."""
+        before = len(self.slots)
+        self.slots = [s for s in self.slots if s.pin_zone == PIN_TOP]
+        return before - len(self.slots)
+
+    def clear_all(self) -> int:
+        """Полностью очистить все слоты доски (`/clear all`)."""
+        before = len(self.slots)
+        self.slots = []
+        return before
 
     def purge_matching(self, needle: str, *, include_pinned: bool = False) -> list[str]:
         """Вычистить слоты, содержащие `needle` (в id или content), чтобы внешний агент мог убрать бред."""
@@ -466,29 +563,28 @@ class WorkingBoard:
                 return s.id
         return None
 
+    def evict_next_id(self) -> str | None:
+        """Канонический алиас: следующий кандидат FIFO-вытеснения из очереди `blobs`."""
+        return self.oldest_evictable_id()
+
     def pressure_summary(self) -> str:
         """Компактная строка давления на рабочую доску и квоты закрепления."""
         pct = int(round((self.total_chars / self.max_chars) * 100)) if self.max_chars else 0
-        victim = self.oldest_evictable_id()
+        victim = self.evict_next_id()
         victim_part = f", под вытеснением: {victim}" if victim else ""
-        down_part = (
-            f", pin_down {self.pinned_bottom_chars}/{self.max_pinned_bottom_chars} "
-            f"({self.pinned_bottom_count}/{self.max_pinned_bottom_slots})"
-            if self.pinned_bottom_count > 0
-            else ""
-        )
         return (
             f"доска {self.total_chars}/{self.max_chars} ({pct}%{victim_part}), "
-            f"pinned {self.pinned_chars}/{self.max_pinned_chars} ({self.pinned_count}/{self.max_pinned_slots})"
-            f"{down_part}"
+            f"PIN_TOP {self.pinned_chars}/{self.max_pinned_chars} ({self.pinned_count}/{self.max_pinned_slots}), "
+            f"PIN_BOTTOM {self.pinned_bottom_chars}/{self.max_pinned_bottom_chars} "
+            f"({self.pinned_bottom_count}/{self.max_pinned_bottom_slots})"
         )
 
     @staticmethod
     def _slot_prefix(slot: BoardSlot) -> str:
         if slot.pin_zone == PIN_TOP:
-            return "PIN:"
+            return "PIN_TOP:"
         if slot.pin_zone == PIN_BOTTOM:
-            return "PIN_DOWN:"
+            return "PIN_BOTTOM:"
         return ""
 
     def toc(self) -> str:
@@ -500,26 +596,45 @@ class WorkingBoard:
         body = ", ".join(items) if items else "пусто"
         return f"L1 WorkingBoard ({self.total_chars}/{self.max_chars} chars): [{body}]"
 
+    @staticmethod
+    def _format_pin_meta(slot: BoardSlot) -> str:
+        """Статический маркер ревизии и UTC-времени (не сбрасывает KV-кэш без правки)."""
+        parts: list[str] = []
+        if slot.updated_at and slot.updated_at > 0:
+            parts.append("@" + time.strftime("%H:%MZ", time.gmtime(slot.updated_at)))
+        if slot.revision > 1:
+            parts.append(f"v{slot.revision}")
+            if slot.updated_by:
+                parts.append(f"edited:{slot.updated_by}")
+        return " ".join(parts)
+
     def render_pinned(self) -> str:
-        """Рендер только закреплённых наверху слотов (блок [2], для кэшируемого system-префикса без toc)."""
+        """Рендер только закреплённых наверху слотов (блок [2] PIN_TOP, для кэшируемого system-префикса без toc)."""
         pinned = [s for s in self.slots if s.pin_zone == PIN_TOP]
         if not pinned:
             return ""
-        return "\n\n".join(f"### [PIN:{s.id}]\n{s.content}" for s in pinned)
+        parts = []
+        for s in pinned:
+            meta = self._format_pin_meta(s)
+            hdr = f"{s.id} {meta}" if meta else s.id
+            parts.append(f"### [PIN_TOP:{hdr}]\n{s.content}")
+        return "\n\n".join(parts)
 
     def render_pinned_bottom(self) -> str:
-        """Рендер слотов горячего фокуса внизу (блок [6b], перед хвостом хода, без сдвига верхнего KV-кэша)."""
+        """Рендер слотов горячего фокуса внизу (блок [6b] PIN_BOTTOM, перед хвостом хода, без сдвига верхнего KV-кэша)."""
         bottom = [s for s in self.slots if s.pin_zone == PIN_BOTTOM]
         if not bottom:
             return ""
         parts = []
         for s in bottom:
-            ttl_tag = f" (ttl={s.ttl_turns})" if s.ttl_turns is not None else ""
-            parts.append(f"### [PIN_DOWN:{s.id}{ttl_tag}]\n{s.content}")
+            meta = self._format_pin_meta(s)
+            ttl_tag = f"(ttl={s.ttl_turns})" if s.ttl_turns is not None else ""
+            tail = " ".join(p for p in (s.id, meta, ttl_tag) if p)
+            parts.append(f"### [PIN_BOTTOM:{tail}]\n{s.content}")
         return "\n\n".join(parts)
 
     def render_blobs(self) -> str:
-        """Рендер только незакреплённых слотов + оглавление (блок [5], без дублирования pinned/pin_down)."""
+        """Рендер только незакреплённых слотов + оглавление (блок [5], без дублирования PIN_TOP/PIN_BOTTOM)."""
         blobs = [s for s in self.slots if not s.pinned]
         if not blobs and not self.slots:
             return ""
@@ -563,27 +678,38 @@ def cli_main(argv: list[str] | None = None) -> int:
         default=None,
         help="Путь к JSON-сниму сегментов текущего хода (для --from)",
     )
-    p_put.add_argument("--pin", action="store_true", default=None)
-    p_put.add_argument("--pin-down", action="store_true", help="Закрепить внизу перед ходом (не сбрасывает KV-кэш)")
+    p_put.add_argument("--pin", "--pin-top", dest="pin", action="store_true", default=None)
+    p_put.add_argument("--pin-bottom", "--pin-down", dest="pin_bottom", action="store_true", help="Закрепить внизу перед ходом (PIN_BOTTOM)")
     p_put.add_argument("--unpin", action="store_true")
-    p_put.add_argument("--ttl", type=int, default=None, help="Число ходов до авто-разморозки pin_down")
+    p_put.add_argument("--ttl", type=int, default=None, help="Число ходов до авто-разморозки PIN_BOTTOM")
     p_put.add_argument("--pos", default=None, help="top | bottom | индекс")
 
     p_pin = sub.add_parser("pin", help="Заморозить или разморозить слот")
     p_pin.add_argument("id")
     p_pin.add_argument("--unpin", action="store_true")
-    p_pin.add_argument("--down", action="store_true", help="Перевести слот в горячий низ (pin_down)")
-    p_pin.add_argument("--ttl", type=int, default=None, help="Число ходов до авто-разморозки pin_down")
+    p_pin.add_argument("--top", action="store_true", help="Закрепить наверху (PIN_TOP)")
+    p_pin.add_argument("--bottom", "--down", dest="down", action="store_true", help="Перевести слот в горячий низ (PIN_BOTTOM)")
+    p_pin.add_argument("--ttl", type=int, default=None, help="Число ходов до авто-разморозки PIN_BOTTOM")
     p_pin.add_argument("--pos", default=None)
 
-    p_pin_down = sub.add_parser("pin-down", help="Закрепить слот в горячем фокусе внизу (pin_down)")
+    p_pin_top = sub.add_parser("pin-top", help="Закрепить слот наверху (PIN_TOP)")
+    p_pin_top.add_argument("id")
+    p_pin_top.add_argument("--content", default=None)
+    p_pin_top.add_argument("--from", dest="from_spec", default=None)
+    p_pin_top.add_argument("--snapshot", type=Path, default=None)
+    p_pin_top.add_argument("--pos", default="top")
+
+    p_pin_down = sub.add_parser("pin-bottom", aliases=["pin-down"], help="Закрепить слот в горячем фокусе внизу (PIN_BOTTOM)")
     p_pin_down.add_argument("id")
     p_pin_down.add_argument("--content", default=None)
     p_pin_down.add_argument("--from", dest="from_spec", default=None)
     p_pin_down.add_argument("--snapshot", type=Path, default=None)
     p_pin_down.add_argument("--ttl", type=int, default=None, help="Число ходов до авто-разморозки")
 
-    sub.add_parser("tick", help="Уменьшить TTL pin_down на 1 ход и разморозить истёкшие")
+    p_unpin = sub.add_parser("unpin", help="Снять пин и перенести слот в голову очереди blobs")
+    p_unpin.add_argument("id")
+
+    sub.add_parser("tick", help="Уменьшить TTL PIN_BOTTOM на 1 ход и перенести истёкшие в голову blobs")
 
     p_move = sub.add_parser("move", help="Переставить слот")
     p_move.add_argument("id")
@@ -625,11 +751,11 @@ def cli_main(argv: list[str] | None = None) -> int:
         board = WorkingBoard.load(args.file, max_chars=args.max_chars)
         try:
             if args.cmd == "put":
-                flags_set = sum(bool(x) for x in (args.pin, args.pin_down, args.unpin))
+                flags_set = sum(bool(x) for x in (args.pin, args.pin_bottom, args.unpin))
                 if flags_set > 1:
-                    raise BoardError("флаги --pin, --pin-down и --unpin взаимно исключают друг друга")
+                    raise BoardError("флаги --pin/--pin-top, --pin-bottom/--pin-down и --unpin взаимно исключают друг друга")
                 text = _resolve_input_text(args)
-                if args.pin_down:
+                if args.pin_bottom:
                     slot = board.put(
                         args.id, text, pinned=True, pin_zone=PIN_BOTTOM,
                         ttl_turns=args.ttl, position=args.pos or "bottom",
@@ -640,19 +766,21 @@ def cli_main(argv: list[str] | None = None) -> int:
                 board.save()
                 cli_base.emit_output(ctx, compact=board.toc(), data={"slot": slot.to_dict(), "toc": board.toc()})
             elif args.cmd == "pin":
-                if args.unpin and (args.down or args.ttl is not None):
-                    raise BoardError("флаг --unpin нельзя совмещать с --down или --ttl")
-                zone = PIN_BOTTOM if args.down else (PIN_NONE if args.unpin else None)
+                if args.unpin and (args.down or args.top or args.ttl is not None):
+                    raise BoardError("флаг --unpin нельзя совмещать с --top, --bottom/--down или --ttl")
+                if args.top and args.down:
+                    raise BoardError("флаги --top и --bottom/--down взаимно исключают друг друга")
+                zone = PIN_BOTTOM if args.down else (PIN_NONE if args.unpin else (PIN_TOP if args.top else None))
                 slot = board.pin(
                     args.id,
                     pinned=not args.unpin,
                     pin_zone=zone,
                     ttl_turns=args.ttl,
-                    position=args.pos or ("bottom" if args.down else None),
+                    position=args.pos or ("bottom" if args.down else ("top" if args.top else None)),
                 )
                 board.save()
                 cli_base.emit_output(ctx, compact=board.toc(), data={"slot": slot.to_dict(), "toc": board.toc()})
-            elif args.cmd == "pin-down":
+            elif args.cmd in ("pin-top", "pin-bottom", "pin-down"):
                 new_content: str | None = None
                 if args.from_spec or args.content is not None:
                     new_content = _resolve_input_text(args)
@@ -660,7 +788,14 @@ def cli_main(argv: list[str] | None = None) -> int:
                     piped = sys.stdin.read()
                     if piped:
                         new_content = piped
-                slot = board.pin_down(args.id, new_content, ttl_turns=args.ttl)
+                if args.cmd == "pin-top":
+                    slot = board.pin_top(args.id, new_content, position=args.pos or "top")
+                else:
+                    slot = board.pin_bottom(args.id, new_content, ttl_turns=args.ttl)
+                board.save()
+                cli_base.emit_output(ctx, compact=board.toc(), data={"slot": slot.to_dict(), "toc": board.toc()})
+            elif args.cmd == "unpin":
+                slot = board.unpin(args.id)
                 board.save()
                 cli_base.emit_output(ctx, compact=board.toc(), data={"slot": slot.to_dict(), "toc": board.toc()})
             elif args.cmd == "tick":

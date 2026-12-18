@@ -34,7 +34,14 @@ from . import apps, radar_client, radar_switch, restart
 from .core_paths import REPO
 
 KIND = "builtin"                    # вид в манифесте: процесс снаружи контейнерного рантайма
-MONITOR_PATH, APPS_PATH, LOGS_PATH, HEALTH_PATH, RADAR_PAGE = "/monitor", "/apps", "/logs", "/health", "/"
+MONITOR_PATH, APPS_PATH, LOGS_PATH, CONTEXT_PATH, HEALTH_PATH, RADAR_PAGE = (
+    "/monitor",
+    "/apps",
+    "/logs",
+    "/context",
+    "/health",
+    "/",
+)
 LOOPBACK = frozenset({"127.0.0.1", "localhost", "0.0.0.0", "::1"})
 # Остановка радара: по умолчанию на Windows - start_radar.ps1 -Stop; на другой ОС - из переменной
 STOP_ENV_PREFIX = "SAM_APPS_STOP_CMD_"
@@ -43,8 +50,8 @@ ACTION_LOG = REPO / "logs" / "builtin-apps.log"
 START, STOP = "start", "stop"
 SURFACE_COMPONENT = "mcp"           # агрегатор MCP: функции встроенных приложений живут в его серверах
 REMOVED = "removed"                 # метка в папке встроенного приложения: человек его удалил, не ставить снова
-# Без монитора SAM не видно, без страницы приложений и логов их не открыть: не удаляются ни кнопкой, ни API
-PERMANENT = frozenset({apps.APPS_SLUG, apps.MONITOR_SLUG, apps.LOGS_SLUG})
+# Без монитора SAM не видно, без страницы приложений, логов и контекста их не открыть: не удаляются ни кнопкой, ни API
+PERMANENT = frozenset({apps.APPS_SLUG, apps.MONITOR_SLUG, apps.LOGS_SLUG, apps.CONTEXT_SLUG})
 
 Health = Callable[[str], bool]
 Run = Callable[[str, Path], Awaitable[tuple[int | None, str]]]
@@ -90,6 +97,9 @@ def defaults(environ: Mapping[str, str] = os.environ) -> list[Builtin]:
         Builtin(slug=apps.LOGS_SLUG, name="Монитор",
                 description="Логи сервисов, токены и KV-кэш, состояние Супервизора; страница шлюза",
                 url=gateway + LOGS_PATH, health=gateway + HEALTH_PATH, removable=False),
+        Builtin(slug=apps.CONTEXT_SLUG, name="Контекст",
+                description="Инспектор будущего кадра контекста, пинов WorkingBoard, бакетов и шлейфа изменений",
+                url=gateway + CONTEXT_PATH, health=gateway + HEALTH_PATH, removable=False),
         Builtin(slug=apps.RADAR_SLUG, name="Радар",
                 description="Где кто дома: комнаты, места, история, устройства; отдельный сервис",
                 url=radar + RADAR_PAGE, health=radar + HEALTH_PATH, control=restart.RADAR),

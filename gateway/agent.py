@@ -63,7 +63,8 @@ _core_agent_loop.register_plan_critic(_self_config.get_instance, _plan_critic)
 # ─── Хранилище (SQLite по умолчанию, MongoDB опционально — ADR-029, #15) ────
 from .repos import SessionRepo, ArchiveRepo, SessionMetaRepo, MemoryRepo, TokenUsageRepo, DialogueNotesRepo
 from .repos.sqlite import runtime_stores as _sqlite_runtime, tasks_store as _sqlite_tasks
-from .sqlite_store import SqliteStore as _SqliteStore
+from .sqlite_store import SqliteStore as _SqliteStore, default_db_path as _sqlite_default_db_path
+from memory import context_snapshot as _context_snapshot
 from . import storage as _storage_mod
 from .env import env_bool, env_float, env_int
 from . import phrase_class as _phrase_class
@@ -509,6 +510,9 @@ def schedule_background_compression(session_id: str, urgent: bool = False) -> bo
         is_trivial_summary=_is_trivial_summary,
         event_emit=event_bus.emit, gate=_idle_gate.gate, urgent=urgent,
         status=compression_watch, on_forget=_memory_autowriter(),
+        compress=lambda sid, llm, **kw: _compression_module.compress_session_exclusive(
+            sid, llm, buckets=_compression_module.live_bucket_matrix(), **kw
+        ),
     )
 
 
@@ -520,6 +524,7 @@ compression_watch = _compression_watch.CompressionWatch(
     load_messages=session_repo.get_all_for_compression,
     last_compressed_at=archive_repo.last_compressed_at,
     schedule=schedule_background_compression,
+    buckets_getter=_compression_module.live_bucket_matrix,
 )
 if _mongo_ok:
     event_bus.set_history_listener(compression_watch.on_history_write)
@@ -566,6 +571,7 @@ async def compress_session_history(session_id: str, llm_config: dict, force: boo
         planner=_plan_buffer_split, local_planner=_plan_bucket_local_compact,
         is_trivial_summary=_is_trivial_summary,
         event_emit=event_bus.emit, force=force,
+        buckets=_compression_module.live_bucket_matrix(),
     )
 
 # ─── Guard ────────────────────────────────────────────────────────────────────
@@ -1162,6 +1168,9 @@ from . import self_config as _self_config_module
 from .tools import self_tune as _self_tune_tool
 
 _self_cfg = _self_config_module.init(_db)
+context_snapshot_store = _context_snapshot.ContextSnapshotStore(
+    _db.path if isinstance(_db, _SqliteStore) else _sqlite_default_db_path()
+)
 
 
 def _impl_tune_self(params: dict) -> str:
@@ -3406,6 +3415,8 @@ def _on_session_change(session_id: str, llm_config: dict) -> None:
     _current_llm = llm_config
 
 
+from . import context_api as _context_api  # noqa: E402
+
 BOARDS_DIR = Path(os.getenv("SAM_BOARDS_DIR", str(Path(__file__).resolve().parent.parent / "data" / "boards")))
 
 
@@ -3413,11 +3424,91 @@ def _load_session_board(session_id: str):
     """Лениво загружает L1 WorkingBoard сессии, только если её JSON-файл уже создан."""
     from cortex.core.working_board import WorkingBoard
 
-    safe_sid = re.sub(r"[^a-zA-Z0-9._-]", "_", (session_id or "default").strip() or "default")
-    path = BOARDS_DIR / f"{safe_sid}.json"
+    path = _context_api.board_path_for(BOARDS_DIR, session_id)
     if not path.is_file():
         return None
     return WorkingBoard.load(path)
+
+
+def _save_session_board(session_id: str, board) -> bool:
+    """Сохраняет L1 WorkingBoard сессии в JSON-файл рабочей доски."""
+    return bool(board.save(_context_api.board_path_for(BOARDS_DIR, session_id)))
+
+
+def _build_context_input_for_inspector(session_id: str, board, thread_docs: list[dict]):
+    """Dry-run сборка `ContextInput` для инспектора без вызова LLM и без мутации состояния."""
+    return _runner_module.build_context_input(
+        _get_runner_deps(session_id),
+        session_id,
+        "",
+        thread_docs,
+        "",
+        _current_llm or {},
+        archive="",
+        board=board,
+    )
+
+
+async def _trigger_context_compress(session_id: str, force: bool = False) -> str:
+    """Запуск сжатия треда из Инспектора контекста (ADR-MEM-004)."""
+    llm_config = await get_service_llm() or await get_best_llm()
+    if not llm_config:
+        raise RuntimeError("нет доступного поставщика LLM для сжатия")
+    return await compress_session_history(session_id, llm_config, force=force)
+
+
+context_api_deps = _context_api.ContextApiDeps(
+    get_session_repo=lambda: session_repo if _mongo_ok else None,
+    get_archive_repo=lambda: archive_repo if _mongo_ok else None,
+    get_board=_load_session_board,
+    save_board=_save_session_board,
+    boards_dir=BOARDS_DIR,
+    snapshot_store=context_snapshot_store,
+    self_config=_self_cfg,
+    event_bus=event_bus,
+    build_context_input=_build_context_input_for_inspector,
+    trigger_compress=_trigger_context_compress,
+    live_buckets=_compression_module.live_bucket_matrix,
+)
+
+
+def record_context_snapshot(
+    session_id: str,
+    *,
+    actor: str = "model",
+    action: str = "turn",
+    summary: str = "",
+) -> dict | None:
+    """Записать базовый снимок или очередную дельту контекста сессии и уведомить `/ws/context`."""
+    try:
+        res = _context_api.record_session_snapshot(
+            context_api_deps, session_id, actor=actor, action=action, summary=summary,
+        )
+        if res is not None:
+            event_bus.emit("context_updated", {"session": _context_api.safe_session_id(session_id), "action": action})
+        return res
+    except Exception as e:
+        print(f"[ContextSnapshot] ERROR session={session_id}: {e}")
+        return None
+
+
+def _on_context_bus_event(event_type: str, data: dict) -> None:
+    if event_type == "context_compressed" and isinstance(data, dict) and data.get("session"):
+        record_context_snapshot(
+            str(data["session"]),
+            actor="compressor",
+            action="compress",
+            summary=str(data.get("summary") or f"compressed total={data.get('total_msgs', '?')}"),
+        )
+
+
+event_bus.add_listener(_on_context_bus_event)
+try:
+    _restored_boards = _context_api.restore_all_boards_from_snapshots(context_api_deps)
+    if _restored_boards:
+        print(f"[ContextSnapshot] Восстановлены доски из SQLite-снимков: {', '.join(_restored_boards)}")
+except Exception as _restore_err:
+    print(f"[ContextSnapshot] Ошибка восстановления снимков на старте: {_restore_err}")
 
 
 def _get_runner_deps(session_id: str = "default") -> _runner_module.RunnerDeps:
@@ -3438,6 +3529,7 @@ def _get_runner_deps(session_id: str = "default") -> _runner_module.RunnerDeps:
         native_tool_history=_native_tool_history,
         voice_limits_for=_is_voice_session,
         get_board=_load_session_board,
+        on_context_snapshot=lambda sid: record_context_snapshot(sid, actor="model", action="turn"),
     )
 
 

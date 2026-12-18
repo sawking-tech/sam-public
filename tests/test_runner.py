@@ -456,12 +456,12 @@ def test_lingering_counts_talk_summaries_and_dedups_same_skill(tail, expected_al
     assert runner.lingering(history, turns=runner.LINGER_TURNS) == expected_alive_indices
 
 
-async def test_run_turn_injects_pin_down_and_ticks_ttl_only_on_user_turns(tmp_path):
+async def test_run_turn_injects_pin_bottom_and_ticks_ttl_only_on_user_turns(tmp_path):
     from cortex.core.working_board import PIN_BOTTOM, PIN_NONE, WorkingBoard
 
     board_path = tmp_path / "workpc.json"
     board = WorkingBoard(path=board_path, max_chars=8_000)
-    board.pin_down("editing_file", "line1()\nline2()", ttl_turns=2)
+    board.pin_bottom("editing_file", "line1()\nline2()", ttl_turns=2)
     board.save()
 
     seen_messages = []
@@ -489,7 +489,7 @@ async def test_run_turn_injects_pin_down_and_ticks_ttl_only_on_user_turns(tmp_pa
         get_board=lambda sid: WorkingBoard.load(board_path),
     )
 
-    # Системный вызов видит pin_down в хвосте, но НЕ тикает TTL
+    # Системный вызов видит PIN_BOTTOM в хвосте, но НЕ тикает TTL
     await runner.run_turn(deps, "[TASK_DONE:t1] ок", device_id="workpc", _system_call=True)
     reloaded = WorkingBoard.load(board_path)
     assert reloaded.slots[0].ttl_turns == 2 and reloaded.slots[0].pin_zone == PIN_BOTTOM
