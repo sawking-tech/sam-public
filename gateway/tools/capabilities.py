@@ -70,6 +70,8 @@ CAPABILITY_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
     ("приложения: открыть, спросить у приложения", frozenset({"app_list", "app_call"})),
     ("логи и алерты: искать и анализировать логи (KQL/SQL), ставить алерты", frozenset({
         "query_logs", "log_alert"})),
+    ("файлы проекта (только чтение): список, поиск, прочитать файл", frozenset({
+        "repo_list", "repo_search", "repo_read"})),
     ("агенты: поиск в интернете, действия на компьютерах, код, музыка", frozenset({
         "spawn_agent", "list_agents", "cancel_agent", "send_to_agent", "grant_steps", "sandbox_exec"})),
     ("тихий режим", frozenset({"quiet"})),

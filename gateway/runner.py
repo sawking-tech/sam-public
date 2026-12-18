@@ -825,13 +825,18 @@ async def _run_turn(
         **({IGNORE: ignore} if ignore else {}),
         "system": (_system_call and not final) or not persist_reply,
     })
-    if board is not None and not _system_call:
-        had_ttl = any(getattr(s, "pin_zone", "") == "bottom" and getattr(s, "ttl_turns", None) is not None for s in board.slots)
-        expired = board.tick_turn()
-        if had_ttl or expired:
-            board.save()
-        if expired:
-            print(f"[Runner] board PIN_BOTTOM TTL expired ({session_id}): {expired}")
+    if not _system_call:
+        latest_board = deps.get_board(session_id) if deps.get_board is not None else board
+        if latest_board is not None:
+            had_ttl = any(
+                getattr(s, "pin_zone", "") == "bottom" and getattr(s, "ttl_turns", None) is not None
+                for s in latest_board.slots
+            )
+            expired = latest_board.tick_turn()
+            if had_ttl or expired:
+                latest_board.save()
+            if expired:
+                print(f"[Runner] board PIN_BOTTOM TTL expired ({session_id}): {expired}")
     if deps.on_context_snapshot is not None and not _system_call:
         try:
             deps.on_context_snapshot(session_id)

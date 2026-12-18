@@ -2393,6 +2393,79 @@ class ListEnvTool(BaseTool):
         return _impl_list_env(p)
 
 
+def _call_readonly_repo(name: str, params: dict):
+    from .tools.repo_readonly import async_call_readonly_repo_tool
+
+    session = _token_usage.current_scope()[0] or _current_session_id
+    return async_call_readonly_repo_tool(
+        name,
+        params,
+        repo_root=_core_paths.REPO,
+        policy=_tool_policy,
+        ensure_board=lambda: _ensure_session_board(session),
+        save_board=lambda board: _save_session_board(session, board),
+    )
+
+
+def _call_readonly_repo_sync(name: str, params: dict) -> str:
+    from .tools.repo_readonly import call_readonly_repo_tool
+
+    session = _token_usage.current_scope()[0] or _current_session_id
+    return call_readonly_repo_tool(
+        name,
+        params,
+        repo_root=_core_paths.REPO,
+        policy=_tool_policy,
+        ensure_board=lambda: _ensure_session_board(session),
+        save_board=lambda board: _save_session_board(session, board),
+    )
+
+
+@register_tool("repo_list")
+class RepoListTool(BaseTool):
+    description = "Список файлов и папок внутри репозитория SAM (без .git, venv и секретов)."
+    parameters = [
+        {"name": "path", "type": "string", "description": "Относительная подпапка от корня репо (пусто - корень)", "required": False},
+        {"name": "pattern", "type": "string", "description": "Glob-маска имени или пути (по умолчанию *)", "required": False},
+        {"name": "max_entries", "type": "integer", "description": "Максимум записей (по умолчанию 200, до 500)", "required": False},
+    ]
+    def call(self, params, **kwargs):
+        p = params if isinstance(params, dict) else json.loads(params)
+        return _call_readonly_repo_sync("repo_list", p)
+
+
+@register_tool("repo_search")
+class RepoSearchTool(BaseTool):
+    description = "Поиск текста или regex по файлам внутри репозитория SAM (без секретов и бинарников)."
+    parameters = [
+        {"name": "query", "type": "string", "description": "Подстрока или regex для поиска", "required": True},
+        {"name": "path", "type": "string", "description": "Относительная подпапка или файл (пусто - весь репо)", "required": False},
+        {"name": "glob", "type": "string", "description": "Маска имени/пути файла (например *.py)", "required": False},
+        {"name": "regex", "type": "boolean", "description": "true - трактовать query как регулярное выражение", "required": False},
+        {"name": "case_sensitive", "type": "boolean", "description": "true - учитывать регистр (по умолчанию true)", "required": False},
+        {"name": "max_matches", "type": "integer", "description": "Максимум совпадений (по умолчанию 80, до 200)", "required": False},
+    ]
+    def call(self, params, **kwargs):
+        p = params if isinstance(params, dict) else json.loads(params)
+        return _call_readonly_repo_sync("repo_search", p)
+
+
+@register_tool("repo_read")
+class RepoReadTool(BaseTool):
+    description = (
+        "Прочитать файл внутри репозитория SAM с номерами строк без запуска воркера "
+        "(секреты и .env запрещены; крупный текст автоматически сохраняется в WorkingBoard)."
+    )
+    parameters = [
+        {"name": "path", "type": "string", "description": "Относительный путь к файлу от корня репо", "required": True},
+        {"name": "start_line", "type": "integer", "description": "Начальная строка с 1 (по умолчанию 1)", "required": False},
+        {"name": "end_line", "type": "integer", "description": "Конечная строка включительно (диапазон до 400 строк)", "required": False},
+    ]
+    def call(self, params, **kwargs):
+        p = params if isinstance(params, dict) else json.loads(params)
+        return _call_readonly_repo_sync("repo_read", p)
+
+
 # ─── OpenAI Tools Schema (из зарегистрированных BaseTool) ────────────────────
 
 MAIN_TOOL_NAMES = [
@@ -2431,6 +2504,8 @@ MAIN_TOOL_NAMES = [
     "sandbox_exec",
     # Свои приложения и их ручки: записать и прочитать данные приложения сама, без воркера (радар - тоже приложение)
     "app_list", "app_call",
+    # Безопасное read-only чтение и поиск по репозиторию SAM без спавна воркера (#91)
+    "repo_list", "repo_search", "repo_read",
 ]
 # search_web и claude_delegate убраны из главного агента —
 # воркер сам вызывает их внутри create_task
@@ -2543,6 +2618,9 @@ TOOL_IMPL: dict[str, callable] = {
     "quiet":            lambda p: _async_wrap(_impl_quiet, p),
     "get_env":          lambda p: _async_wrap(_impl_get_env, p),
     "list_env":         lambda p: _async_wrap(_impl_list_env, p),
+    "repo_list":        lambda p: _call_readonly_repo("repo_list", p),
+    "repo_search":      lambda p: _call_readonly_repo("repo_search", p),
+    "repo_read":        lambda p: _call_readonly_repo("repo_read", p),
 }
 
 
@@ -3447,6 +3525,16 @@ def _load_session_board(session_id: str):
 def _save_session_board(session_id: str, board) -> bool:
     """Сохраняет L1 WorkingBoard сессии в JSON-файл рабочей доски."""
     return bool(board.save(_context_api.board_path_for(BOARDS_DIR, session_id)))
+
+
+def _ensure_session_board(session_id: str):
+    """Загружает существующую L1 WorkingBoard сессии или создаёт пустую с путём доски."""
+    from cortex.core.working_board import WorkingBoard
+
+    existing = _load_session_board(session_id)
+    if existing is not None:
+        return existing
+    return WorkingBoard(path=_context_api.board_path_for(BOARDS_DIR, session_id))
 
 
 def _live_static_prefix_for_session(session_id: str) -> dict[str, Any]:
