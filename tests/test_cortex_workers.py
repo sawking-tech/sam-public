@@ -298,3 +298,79 @@ _CREATORS = {"aa11": "task:bb22", "bb22": "task:cc33", "cc33": "main_model", "dd
 ])
 def test_live_creator_walks_up_to_the_nearest_running(creator, running, expected):
     assert agents_tool.live_creator(creator, running.__contains__, lambda s: _CREATORS.get(s, "")) == expected
+
+
+async def test_cortex_worker_emits_and_persists_task_session_turn_events(tmp_path):
+    """CortexWorkers.run пересылает user_message/assistant_delta/tool_call/tool_result/assistant_reply в task:<id>,
+    а ThreadPersistSubscriber сохраняет ход в SqliteSessionRepo."""
+    from gateway.acp.prompt import MESSAGE_CHUNK, THOUGHT_CHUNK, piece_of
+    from gateway.event_bus import EventBus, ThreadPersistSubscriber
+    from gateway.repos.sqlite.session_repo import SqliteSessionRepo
+    from gateway.sqlite_store import SqliteStore
+
+    class _FakeBlock:
+        def __init__(self, text):
+            self.text = text
+
+    class _FakeUpdate:
+        def __init__(self, kind, **kw):
+            self.session_update = kind
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+    class _FakeAgent:
+        async def turn(self, text, *, meta=None, on_session=None):
+            if on_session:
+                on_session("acp-s1")
+            yield piece_of(_FakeUpdate(THOUGHT_CHUNK, content=_FakeBlock("проверю файлы")))
+            yield piece_of(_FakeUpdate(
+                "tool_call", tool_call_id="c1", title="repo_list", status="in_progress", raw_input={"path": "."},
+            ))
+            yield piece_of(_FakeUpdate(
+                "tool_call_update", tool_call_id="c1", title="repo_list", status="completed",
+                content=[_FakeBlock("gateway/\ncortex/")],
+            ))
+            yield piece_of(_FakeUpdate(MESSAGE_CHUNK, content=_FakeBlock("Готово")))
+
+    store = SqliteStore(tmp_path / "sam.db")
+    bus = EventBus()
+    bus.add_listener(ThreadPersistSubscriber(store))
+    emitted = []
+    bus.add_listener(lambda ev, data: emitted.append((ev, dict(data))))
+    done_calls = []
+
+    deps = cw.WorkerDeps(
+        agent=_FakeAgent(),
+        ask=lambda *a: "ok",
+        status=lambda *a: "ok",
+        done=lambda sid, res, parent, ok: done_calls.append((sid, res, parent, ok)),
+        pop_inbox=lambda _k: None,
+        requeue=lambda *_a: None,
+        emit=bus.emit,
+    )
+    workers = cw.CortexWorkers(deps)
+    out = await workers.run("deadbeef", "покажи репо", {}, "workpc", "k1")
+
+    assert out == "Готово"
+    assert done_calls == [("deadbeef", "Готово", "workpc", True)]
+    ev_types = [ev for ev, _ in emitted]
+    assert ev_types == [
+        "user_message",
+        "assistant_delta",
+        "tool_call",
+        "tool_result",
+        "assistant_delta",
+        "assistant_stream_end",
+        "assistant_reply",
+        "task_done",
+    ]
+    assert emitted[0][1]["session"] == "task:deadbeef"
+    assert emitted[0][1]["content"] == "покажи репо"
+    assert emitted[2][1]["name"] == "repo_list" and emitted[2][1]["args"] == {"path": "."}
+    assert emitted[3][1]["result"] == "gateway/\ncortex/"
+
+    rows = SqliteSessionRepo(store).recent_for_monitor(10, 0, session="task:deadbeef")
+    assert [r["role"] for r in rows] == ["assistant", "tool_call", "user"]
+    assert rows[0]["content"] == "Готово"
+    assert rows[1]["tool_name"] == "repo_list"
+    assert rows[2]["content"] == "покажи репо"

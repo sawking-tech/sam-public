@@ -144,7 +144,7 @@ def test_summaries_are_not_counted_in_the_raw_window():
     ("", True), ("   ", True), ("\n\n", True),
     ("ВАЖНО: Ирина не пьёт кофе после 18. Сегодня говорили о работе.", False),
     ("Антон попросил включить музыку.", False),
-    ("НОВОЕ: договорились созвониться в пятницу.", False),
+    ("Договорились созвониться в пятницу.", False),
     ("Нельзя делать SKIP по этой задаче, нужно допроверить стенд.", False),
 ])
 def test_trivial_summary_marker(text, trivial):
@@ -622,8 +622,8 @@ async def test_summary_model_is_the_service_model_whatever_leads(monkeypatch, le
 
 
 async def test_summary_prompt_keeps_stable_facts_apart_from_episodes(monkeypatch, fake_llm_response):
-    """compression 20: промпт сводки, который уходит модели, отделяет устойчивые факты (блок «ВАЖНО:» / «НОВОЕ:»,
-    только сказанное человеком) от эпизодов (их можно забыть)."""
+    """compression 20: промпт сводки, который уходит модели, отделяет устойчивые факты (только сказанное
+    человеком) от эпизодов (их можно забыть); diff-промпт не требует служебных меток."""
     from gateway import agent
     sent = []
 
@@ -636,7 +636,8 @@ async def test_summary_prompt_keeps_stable_facts_apart_from_episodes(monkeypatch
     base, diff = sent
     assert "Блок «ВАЖНО:» только если во фрагменте реально есть устойчивые факты" in base
     assert "ЧТО МОЖНО ЗАБЫТЬ:\n- Эпизодика без долгосрочного значения" in base
-    assert "Блок «НОВОЕ:» или «ИЗМЕНЕНИЕ:»" in diff and "ЧТО НЕ ВКЛЮЧАТЬ:" in diff and "- Эпизодика" in diff
+    assert "«НОВОЕ:»" not in diff and "«ИЗМЕНЕНИЕ:»" not in diff
+    assert "ЧТО НЕ ВКЛЮЧАТЬ:" in diff and "- Эпизодика" in diff
 
 
 @pytest.mark.parametrize("reply", ["", "<think>долго думала</think>", "   "], ids=["empty", "only-thinking", "blank"])

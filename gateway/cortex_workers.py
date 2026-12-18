@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
-from .acp.prompt import TEXT
+from .acp.prompt import TEXT, THOUGHT, TOOL
 from .env import env_float, env_int
 from .tools.agents import AGENT_MARKS, TASK_SESSION_PREFIX, is_ancestor, peer_mark
 
@@ -68,6 +68,7 @@ class WorkerDeps:
     peer_note: Callable[[str], str] = lambda short_id: ""   # кто агент и чем занят: строка для его собеседников
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep   # пауза опроса входящих
     clock: Callable[[], float] = time.monotonic               # срок ожидания сообщения между ходами
+    emit: Callable[[str, dict], None] = lambda event_type, data: None   # лента и история ходов задачи (task:<id>)
 
 
 def rights_meta(creator: str, tools: list[str] | None, level: str, peers: list[str] | None = None,
@@ -200,6 +201,10 @@ class CortexWorkers:
             self._spawned.pop(short_id, None)
             self._drop_inbox(short_id, inbox_key)
             self._deps.done(short_id, result, parent_session, ok)
+            if ok:
+                self._deps.emit("task_done", {"task_id": short_id, "session": parent_session})
+            else:
+                self._deps.emit("task_failed", {"task_id": short_id, "reason": result[:300], "session": parent_session})
         return result
 
     def _drop_inbox(self, short_id: str, inbox_key: str) -> None:
@@ -212,6 +217,10 @@ class CortexWorkers:
         """Один ход в новой сессии Cortex: (текст ответа, удался ли)."""
         parts: list[str] = []
         sid: list[str] = []
+        sess = f"{TASK_SESSION_PREFIX}{short_id}"
+        started_calls: set[str] = set()
+        call_names: dict[str, str] = {}
+        streamed = False
 
         def bind(session_id: str) -> None:
             sid.append(session_id)
@@ -219,19 +228,58 @@ class CortexWorkers:
             late.append(asyncio.create_task(self._regrant(session_id, short_id, meta)))
         late: list[asyncio.Task] = []
         forward = asyncio.create_task(self._forward_inbox(short_id, sid, inbox_key))
+        self._deps.emit("user_message", {"content": text, "session": sess, "source": "cortex"})
+        reply_text = ""
+        ok = False
         try:
             async for piece in self._deps.agent.turn(text, meta=meta, on_session=bind):
-                if piece.kind == TEXT:
+                if piece.kind == TEXT and piece.text:
                     parts.append(piece.text)
-            return "".join(parts).strip(), True
+                    streamed = True
+                    self._deps.emit("assistant_delta", {"text": piece.text, "session": sess})
+                elif piece.kind == THOUGHT and piece.text:
+                    streamed = True
+                    self._deps.emit("assistant_delta", {"text": f"<think>{piece.text}</think>", "session": sess})
+                elif piece.kind == TOOL:
+                    cid = piece.call_id or f"{piece.tool_name}_{len(started_calls)}"
+                    if piece.tool_event == "tool_call" or cid not in started_calls:
+                        started_calls.add(cid)
+                        call_names[cid] = piece.tool_name or cid
+                        self._deps.emit("tool_call", {
+                            "name": call_names[cid],
+                            "args": piece.tool_args if isinstance(piece.tool_args, dict) else {},
+                            "session": sess,
+                            "call_id": cid,
+                        })
+                    if piece.tool_status in ("completed", "failed") or (
+                        piece.tool_event == "tool_call_update" and piece.tool_result
+                    ):
+                        name = call_names.get(cid, piece.tool_name or cid)
+                        res = piece.tool_result or (
+                            f"Ошибка {name}: {piece.tool_status}" if piece.tool_status == "failed" else "ok"
+                        )
+                        self._deps.emit("tool_result", {
+                            "name": name,
+                            "result": res,
+                            "result_len": len(res),
+                            "session": sess,
+                            "call_id": cid,
+                        })
+            reply_text = "".join(parts).strip()
+            ok = True
+            return reply_text, True
         except Exception as e:
-            return f"агент Cortex не закончил: {e}", False
+            reply_text = f"агент Cortex не закончил: {e}"
+            return reply_text, False
         finally:
             forward.cancel()
             for t in late:
                 t.cancel()
             for s in sid:
                 self._by_session.pop(s, None)
+            if streamed:
+                self._deps.emit("assistant_stream_end", {"session": sess})
+            self._deps.emit("assistant_reply", {"content": reply_text, "voice": "", "session": sess, "source": "cortex"})
 
     async def _next_message(self, short_id: str, inbox_key: str) -> str | None:
         """Сообщение для следующего хода, пока агенту есть чего ждать: идут его дети или висит его вопрос. Ждать

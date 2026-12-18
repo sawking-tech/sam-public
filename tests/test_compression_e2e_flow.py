@@ -169,8 +169,8 @@ class IdealLLMResponder:
         frag_marker = "НОВЫЙ ФРАГМЕНТ:" if kind == "diff" else "ФРАГМЕНТ ДЛЯ РЕЗЮМИРОВАНИЯ:"
         fragment = prompt.split(frag_marker, 1)[-1].strip()
         kept_note = " | сохранена суть с плейсхолдером" if "опущено как неважное" in fragment else ""
-        important = "ВАЖНО:" if kind == "base" else "НОВОЕ:"
-        return f"{important} зафиксирована тема фрагмента{kept_note}."
+        prefix = "ВАЖНО: " if kind == "base" else ""
+        return f"{prefix}зафиксирована тема фрагмента{kept_note}."
 
     async def __call__(self, llm_config: dict, **kwargs):
         prompt = kwargs["messages"][0]["content"]

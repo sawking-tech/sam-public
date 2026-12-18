@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 ROLE_LABELS = {"system": "System", "user": "User", "assistant": "Assistant", "tool": "Tool result"}
@@ -28,6 +28,12 @@ class Piece:
     """Кусок хода агента: текст ответа, рассуждение, ход инструмента или прочее обновление."""
     kind: str
     text: str = ""
+    tool_event: str = ""
+    call_id: str = ""
+    tool_name: str = ""
+    tool_args: dict[str, Any] = field(default_factory=dict)
+    tool_status: str = ""
+    tool_result: str = ""
 
 
 def content_text(content: Any) -> str:
@@ -80,6 +86,44 @@ def prompt_text(messages: list[dict]) -> str:
     return "\n\n".join(blocks)
 
 
+def _tool_args(update: Any) -> dict[str, Any]:
+    raw = getattr(update, "raw_input", None)
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    return {}
+
+
+def _tool_result_text(update: Any) -> str:
+    items = getattr(update, "content", None)
+    chunks: list[str] = []
+    if isinstance(items, (list, tuple)):
+        for item in items:
+            if isinstance(item, str):
+                if item:
+                    chunks.append(item)
+                continue
+            direct = getattr(item, "text", None)
+            nested = getattr(getattr(item, "content", None), "text", None)
+            txt = direct if isinstance(direct, str) and direct else nested
+            if isinstance(txt, str) and txt:
+                chunks.append(txt)
+    elif isinstance(items, str) and items:
+        chunks.append(items)
+    if chunks:
+        return "\n".join(chunks)
+    raw_out = getattr(update, "raw_output", None)
+    if raw_out is None:
+        return ""
+    return raw_out if isinstance(raw_out, str) else json.dumps(raw_out, ensure_ascii=False, default=str)
+
+
 def piece_of(update: Any) -> Piece:
     """Обновление сессии ACP - кусок хода."""
     kind = getattr(update, "session_update", None)
@@ -87,9 +131,19 @@ def piece_of(update: Any) -> Piece:
         text = getattr(getattr(update, "content", None), "text", "") or ""
         return Piece(TEXT if kind == MESSAGE_CHUNK else THOUGHT, text)
     if kind in TOOL_UPDATES:
-        title = getattr(update, "title", None) or getattr(update, "tool_call_id", "") or ""
-        status = getattr(update, "status", None) or ""
-        return Piece(TOOL, f"{title} {status}".strip())
+        call_id = str(getattr(update, "tool_call_id", "") or "")
+        title = str(getattr(update, "title", None) or call_id or "")
+        status = str(getattr(update, "status", None) or "")
+        return Piece(
+            TOOL,
+            f"{title} {status}".strip(),
+            tool_event=str(kind),
+            call_id=call_id,
+            tool_name=title,
+            tool_args=_tool_args(update),
+            tool_status=status,
+            tool_result=_tool_result_text(update),
+        )
     return Piece(OTHER, str(kind or ""))
 
 

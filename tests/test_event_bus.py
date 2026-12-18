@@ -289,3 +289,51 @@ def test_assistant_delta_delivers_events_without_stdout_spam(capsys):
     out_regular = capsys.readouterr().out
     assert "[Bus] user_message subs=1" in out_regular
     assert listened == [("assistant_delta", "s1"), ("user_message", "s1")]
+
+
+def test_monitor_history_sqlite_before_id_and_iso_utc(app_client, monkeypatch, tmp_path):
+    """На SQLite /sam/monitor/history принимает 32-hex UUID before_id, отвергает мусор 400 и не лепит +00:00Z."""
+    from datetime import datetime, timedelta, timezone
+
+    from gateway import main
+    from gateway.repos.sqlite.session_repo import SqliteSessionRepo
+    from gateway.sqlite_store import SqliteStore
+
+    client, _ = app_client
+    store = SqliteStore(tmp_path / "hist.db")
+    repo = SqliteSessionRepo(store)
+    t0 = datetime(2026, 12, 18, 1, 0, tzinfo=timezone.utc)
+    for i in range(4):
+        repo.insert_raw({
+            "session_id": "task:1e6a29e6",
+            "role": "user",
+            "content": f"step-{i}",
+            "msg_id": f"m{i}",
+            "timestamp": t0 + timedelta(seconds=i),
+        })
+
+    monkeypatch.setattr(main, "_db", store)
+    monkeypatch.setattr(main, "_mongo_ok", True)
+    monkeypatch.setattr(main, "session_repo", repo)
+
+    p1 = client.get("/sam/monitor/history", params={"before": "2099-01-01T00:00:00Z", "limit": 2, "session": "task:1e6a29e6"})
+    assert p1.status_code == 200
+    d1 = p1.json()
+    assert [e["content"] for e in d1["events"]] == ["step-2", "step-3"]
+    assert d1["oldest"].endswith("Z") and "+00:00Z" not in d1["oldest"]
+    assert len(d1["oldest_id"]) == 32
+
+    p2 = client.get("/sam/monitor/history", params={
+        "before": d1["oldest"],
+        "before_id": d1["oldest_id"],
+        "limit": 2,
+        "session": "task:1e6a29e6",
+    })
+    assert p2.status_code == 200
+    assert [e["content"] for e in p2.json()["events"]] == ["step-0", "step-1"]
+
+    bad = client.get("/sam/monitor/history", params={
+        "before": d1["oldest"],
+        "before_id": "not-an-id",
+    })
+    assert bad.status_code == 400
