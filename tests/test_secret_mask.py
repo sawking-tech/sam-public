@@ -78,3 +78,48 @@ def test_secret_never_reaches_history_or_monitor(mongo_db, write):
     stored = list(mongo_db.sessions.find({}))
     assert stored and MASK in str(stored)
     assert "904317" not in str(stored) + str(seen_by_monitor)
+
+
+@pytest.mark.parametrize("heard, expected_text, expected_names", [
+    ("0904317", MASK, NO_KEY),
+    ("19043175", MASK, NO_KEY),
+    ("12904317", MASK, NO_KEY),
+    ("000001904317000002", "000001904317000002", NO_KEY),
+    ("1234567890431700", "1234567890431700", NO_KEY),
+    ("9" * 50 + SECRET + "8" * 50, "9" * 50 + SECRET + "8" * 50, NO_KEY),
+], ids=["extra-1-prefix", "extra-2-around", "extra-2-prefix", "oracle-zeros", "oracle-sequence", "oracle-100-digits"])
+def test_mask_blocks_long_substring_oracle_while_keeping_short_whisper_glue(heard, expected_text, expected_names):
+    got = mask(heard, SECRET)
+    assert (got.text, got.names) == (expected_text, expected_names)
+
+
+def test_secret_limiter_blocks_expires_and_respects_active_lock():
+    from common.secret_mask import SecretLimiter
+
+    now = [0.0]
+    logs = []
+    limiter = SecretLimiter(max_failures=5, window_s=600, block_s=600, clock=lambda: now[0], log=logs.append)
+    for i in range(4):
+        now[0] = i * 10.0
+        limiter.fail()
+        assert not limiter.blocked()
+    # На 4 неудачах успешный вызов сбрасывает счётчик
+    limiter.reset_failures()
+    now[0] = 100.0
+    for i in range(4):
+        now[0] = 100.0 + i * 10.0
+        limiter.fail()
+        assert not limiter.blocked()
+    # Устаревшие за пределами окна не суммируются
+    now[0] = 800.0
+    limiter.fail()
+    assert not limiter.blocked()
+    # 5 подряд в новом окне -> блок на block_s; reset_failures() активную блокировку не снимает
+    for i in range(4):
+        now[0] = 810.0 + i * 10.0
+        limiter.fail()
+    assert limiter.blocked() and len(logs) == 1
+    limiter.reset_failures()
+    assert limiter.blocked()
+    now[0] += 600.0
+    assert not limiter.blocked()

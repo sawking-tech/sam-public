@@ -131,3 +131,35 @@ async def test_without_a_core_check_the_coding_agent_always_needs_the_key():
     ok = await guard.guard_privileged("claude_delegate", {"workdir": "router"}, False, MAIN,
                                       llm_call_fn=judge.make_llm_call, strip_thinking_fn=lambda t: t)
     assert ok is False
+
+
+async def test_guard_privileged_limiter_blocks_after_failures_and_resets():
+    from common.secret_mask import SecretLimiter
+
+    now = [0.0]
+    limiter = SecretLimiter(max_failures=5, window_s=600, block_s=600, clock=lambda: now[0], log=lambda _: None)
+    judge = FakeLLMClient([])
+    # 4 отказа -> ещё не заблокирован; затем успешный вызов с ключом сбрасывает счётчик
+    for _ in range(4):
+        assert await guard.guard_privileged("set_env", {"name": "X"}, False, MAIN,
+                                            llm_call_fn=judge.make_llm_call, strip_thinking_fn=lambda t: t,
+                                            limiter=limiter) is False
+    assert await guard.guard_privileged("set_env", {"name": "X"}, True, MAIN,
+                                        llm_call_fn=judge.make_llm_call, strip_thinking_fn=lambda t: t,
+                                        limiter=limiter) is True
+    # 5 отказов -> 6-й вызов блокируется даже с secret_in_turn=True до конца block_s
+    for _ in range(5):
+        assert await guard.guard_privileged("set_env", {"name": "X"}, False, MAIN,
+                                            llm_call_fn=judge.make_llm_call, strip_thinking_fn=lambda t: t,
+                                            limiter=limiter) is False
+    assert await guard.guard_privileged("set_env", {"name": "X"}, True, MAIN,
+                                        llm_call_fn=judge.make_llm_call, strip_thinking_fn=lambda t: t,
+                                        limiter=limiter) is False
+    # Обычный инструмент при блокировке продолжает работать
+    assert await guard.guard_privileged("search_web", {"q": "погода"}, False, MAIN,
+                                        llm_call_fn=judge.make_llm_call, strip_thinking_fn=lambda t: t,
+                                        limiter=limiter) is True
+    now[0] += 600.0
+    assert await guard.guard_privileged("set_env", {"name": "X"}, True, MAIN,
+                                        llm_call_fn=judge.make_llm_call, strip_thinking_fn=lambda t: t,
+                                        limiter=limiter) is True

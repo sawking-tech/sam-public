@@ -20,6 +20,7 @@ import json
 from typing import Awaitable, Callable
 
 from .command_auth import CORE_SCOPED_TOOLS, JUDGED_TOOLS, PRIVILEGED_TOOLS
+from .secret_mask import SecretLimiter
 from .prompts import (
     DANGEROUS_PATTERNS,
     GUARD_MSG_PROMPT,
@@ -153,22 +154,34 @@ async def guard_privileged(
     touches_core: Callable[[str, dict], bool] | None = None,
     scope: Callable[[str, dict], bool | None] | None = None,
     workspaces: str = NO_WORKSPACES,
+    limiter: SecretLimiter | None = None,
 ) -> bool:
     """SAM-88: можно ли выполнить вызов. Привилегированный - только в ходе с секретом.
 
     Список PRIVILEGED_TOOLS решает без модели; mcp_call (JUDGED_TOOLS) судит основная модель, не модель хода.
     Сбой суда - вызов считается привилегированным: без секрета он не пройдёт. Инструмент из CORE_SCOPED_TOOLS
     требует ключ, только если touches_core говорит, что вызов трогает ядро (SAM-194); без touches_core - всегда."""
-    if secret_in_turn or (tool_name not in PRIVILEGED_TOOLS and tool_name not in JUDGED_TOOLS):
+    if tool_name not in PRIVILEGED_TOOLS and tool_name not in JUDGED_TOOLS:
+        return True
+    if secret_in_turn:
+        if limiter is not None and limiter.blocked():
+            print(f"[Guard/secret] {tool_name} -> блокировка после серии неверных ключей -> BLOCK")
+            return False
+        if limiter is not None:
+            limiter.reset_failures()
         return True
     if scope is not None and (decided := scope(tool_name, args)) is not None:   # путь решает код, не судья (SAM-236)
         label = "рабочее место, ключ не нужен" if decided else "секретный путь, нужен ключ"
         print(f"[Guard/secret] {tool_name} -> {label}")
+        if not decided and limiter is not None:
+            limiter.fail()
         return decided
     if tool_name in CORE_SCOPED_TOOLS and touches_core is not None and not touches_core(tool_name, args):
         print(f"[Guard/secret] {tool_name} -> периферия, ключ не нужен")
         return True
     if tool_name in PRIVILEGED_TOOLS:
+        if limiter is not None:
+            limiter.fail()
         print(f"[Guard/secret] {tool_name} -> нет ключа в ходе -> BLOCK")
         return False
     try:
@@ -188,6 +201,8 @@ async def guard_privileged(
     except Exception as e:
         print(f"[Guard/secret] error: {e} - считаю привилегированным")
         privileged = True
+    if privileged and limiter is not None:
+        limiter.fail()
     print(f"[Guard/secret] {tool_name} -> {'привилегированный, нет ключа -> BLOCK' if privileged else 'обычный'}")
     return not privileged
 

@@ -651,6 +651,7 @@ async def _privilege_check(tool_name: str, args: dict) -> bool:
             touches_core=_delegate_touches_core,
             scope=_workspace_scope,
             workspaces=_workspaces_text(),
+            limiter=_command_auth.command_limiter,
         )
 
 

@@ -285,6 +285,35 @@ def save_wav(path: Path, audio: np.ndarray) -> None:
         wf.writeframes(audio.tobytes())
 
 
+def _zero_wav_frames(path: Path, start_frame: int, end_frame: int) -> None:
+    """Обнулить диапазон PCM-кадров [start_frame, end_frame) в существующем WAV-файле без пересборки заголовка."""
+    if end_frame <= start_frame or not path.exists():
+        return
+    with wave.open(str(path), "rb") as wf:
+        frame_bytes = wf.getnchannels() * wf.getsampwidth()
+        nframes = wf.getnframes()
+    s = max(0, min(start_frame, nframes))
+    e = max(s, min(end_frame, nframes))
+    if e <= s or frame_bytes <= 0:
+        return
+    with path.open("r+b") as f:
+        header = f.read(12)
+        if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+            return
+        while True:
+            chunk = f.read(8)
+            if len(chunk) < 8:
+                return
+            chunk_id = chunk[:4]
+            chunk_size = int.from_bytes(chunk[4:8], "little")
+            if chunk_id == b"data":
+                data_pos = f.tell()
+                break
+            f.seek(chunk_size + (chunk_size & 1), 1)
+        f.seek(data_pos + s * frame_bytes)
+        f.write(b"\x00" * ((e - s) * frame_bytes))
+
+
 def mic_path(d: Path, now: datetime) -> Path:
     """Файл звука за запуск: mic.wav, на перезапуске mic-ЧЧММСС.wav; занятое имя (перезапуск в ту же секунду)
     получает номер - прежняя запись не затирается."""
@@ -313,6 +342,8 @@ class Listener:
         self.preroll = deque(maxlen=int(PREROLL_SECS * SAMPLE_RATE / BLOCK))
         self.ring = deque(maxlen=int(RING_SECS * SAMPLE_RATE / BLOCK))
         self.mic = None
+        self._mic_path: Path | None = None
+        self._mic_frames: int = 0
         self.reset()
         # окно для перебивания проверяется в отдельном потоке, чтобы не копить блоки
         self.barge_jobs: queue.Queue[np.ndarray] = queue.Queue(maxsize=1)
@@ -336,6 +367,7 @@ class Listener:
         self.loud_check = None               # (опознание голоса, rms): громко - а человек ли это
         self.cut = 0                         # индекс блока, до которого фраза уже отправлена
         self.parts: list[Future] = []        # распознавание кусков по порядку
+        self._phrase_mic_start: int | None = None
 
     def _barge_worker(self) -> None:
         while True:
@@ -348,7 +380,7 @@ class Listener:
             return
         said = recent_said(self.d, 60)
         if has_stop_word(heard, said) and coverage(heard, said) < ECHO_COVERAGE:
-            print(f"[слух] стоп-слово: {heard!r}", flush=True)
+            print(f"[слух] стоп-слово: {mask(heard, self.secret).text!r}", flush=True)
             self.barge_flag.write_text("stop", encoding="utf-8")
             self.barged.set()
 
@@ -363,6 +395,7 @@ class Listener:
             start = list(self.ring)[-n:]
         else:
             start = list(self.preroll)
+        self._phrase_mic_start = max(0, self._mic_frames - sum(len(b) for b in start))
         self.phrase, self.levels, self.quiet = start, [rms], 0.0
         self.hearing.touch()
 
@@ -399,11 +432,32 @@ class Listener:
                                          "score": round(score, 2), **({"secret": sorted(heard.names)} if heard.names else {})})
         # кусок по ходу речи в лог не идёт: его повторяет готовая фраза, он есть в voice-in.jsonl
 
+    def _open_mic(self, path: Path) -> None:
+        wf = wave.open(str(path), "wb")
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        self.mic = wf
+        self._mic_path = path
+        self._mic_frames = 0
+
+    def _redact_secret_audio(self, start_frame: int | None, end_frame: int) -> None:
+        """Стереть буферы и занулить секретный кусок в активной записи микрофона, чтобы аудио ключа не осталось на диске."""
+        self.ring.clear()
+        self.preroll.clear()
+        if self.mic is not None and self._mic_path is not None and start_frame is not None:
+            path = self._mic_path
+            self.mic.close()
+            self.mic = None
+            _zero_wav_frames(path, start_frame, end_frame)
+            self._open_mic(mic_path(self.d, datetime.now()))
+
     def _finish(self) -> None:
         secs = len(self.phrase) * BLOCK / SAMPLE_RATE
         audio = np.concatenate(self.phrase)
         peak = float(np.percentile(self.levels, 90)) if self.levels else 0.0
         quiet = self.quiet
+        phrase_mic_start, phrase_mic_end = self._phrase_mic_start, self._mic_frames
         t0 = time.time()
         if secs - quiet >= MIN_PHRASE_SECS:
             self._send_part()
@@ -412,16 +466,23 @@ class Listener:
         self.hearing.unlink(missing_ok=True)
         if secs - quiet < MIN_PHRASE_SECS:
             return
-        save_wav(self.d / "last-phrase.wav", audio)
-        wav = self.d / "phrases" / f"{datetime.now():%H%M%S}.wav"
-        wav.parent.mkdir(exist_ok=True)
-        save_wav(wav, audio)
         who_job = self.who_pool.submit(speakers.identify, audio) if self.who_pool else None
-        heard = mask(" ".join(t for t in (f.result() for f in parts) if t).strip(), self.secret)
+        raw_text = " ".join(t for t in (f.result() for f in parts) if t).strip()
+        heard = mask(raw_text, self.secret)
         text = heard.text   # SAM-88: дальше слуха - только фраза с маской вместо секрета
+        has_secret = bool(heard.names) or text != raw_text
+        if has_secret:
+            self._redact_secret_audio(phrase_mic_start, phrase_mic_end)
         stt_secs = time.time() - t0
         if not text:
             return
+        wav_field: dict[str, str] = {}
+        if not has_secret:
+            save_wav(self.d / "last-phrase.wav", audio)
+            wav = self.d / "phrases" / f"{datetime.now():%H%M%S}.wav"
+            wav.parent.mkdir(exist_ok=True)
+            save_wav(wav, audio)
+            wav_field = {"wav": f"phrases/{wav.name}"}
         who, score = who_job.result() if who_job else (None, 0.0)
         said = recent_said(self.d)
         own = strip_echo(text, said)
@@ -437,7 +498,7 @@ class Listener:
                                          "rms": int(peak), "echo": echo,
                                          "who": who, "score": round(score, 2),
                                          "wait": round(quiet, 1), "stt": round(stt_secs, 2),
-                                         "wav": f"phrases/{wav.name}",
+                                         **wav_field,
                                          **({"secret": sorted(heard.names)} if heard.names else {}),
                                          **({"raw": text} if own and own != text else {})})
         print(f"[слух] {'эхо' if echo else who or 'неизвестный'} {score:.0%}: {text}", flush=True)
@@ -464,6 +525,7 @@ class Listener:
         self.ring.append(block)
         if self.mic:
             self.mic.writeframes(block.tobytes())
+            self._mic_frames += len(block)
 
     def _mic_silent(self) -> None:
         """Блоков нет дольше STALL_SECS (микрофон замолчал): недослушанную фразу
@@ -568,13 +630,9 @@ class Listener:
         def callback(indata, frames, t, status):
             self.blocks.put(indata[:, 0].copy())
 
-        path = mic_path(self.d, datetime.now())
-        self.mic = wave.open(str(path), "wb")
+        self._open_mic(mic_path(self.d, datetime.now()))
         # SAM-106: записи слуха не копятся вечно; файл, в который пишу сейчас, уборка не трогает
-        retention.RetentionLoop(self.d, active=lambda: path.name).start()
-        self.mic.setnchannels(1)
-        self.mic.setsampwidth(2)
-        self.mic.setframerate(SAMPLE_RATE)
+        retention.RetentionLoop(self.d, active=lambda: self._mic_path.name if self._mic_path else "").start()
         if self.core:
             # микрофон из ядра звука: уже очищен от моей речи эхоподавлением, 16 кГц по 100 мс
             if self.core.input_name:  # нет микрофона - ядро уже сказало одной строкой

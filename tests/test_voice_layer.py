@@ -183,6 +183,80 @@ def test_key_is_masked_inside_hearing_before_voice_in(listener, tmp_path, monkey
     assert KEY_DIGITS not in (tmp_path / VOICE_IN).read_text(encoding="utf-8")
     assert final["text"] == f"ключ {MASK} перезапусти шлюз" and final["secret"] == ["command"]
     assert partial["partial"] and partial["text"] == f"ключ {MASK}" and partial["secret"] == ["command"]
+    assert not (tmp_path / "last-phrase.wav").exists()
+    assert not list((tmp_path / "phrases").glob("*.wav")) if (tmp_path / "phrases").exists() else True
+    assert "wav" not in final
+
+
+@pytest.mark.parametrize("raw, has_secret, expect_wav", [
+    (f"ключ {KEY_DIGITS} перезапусти шлюз", True, False),
+    (f"число 1{KEY_DIGITS}5", True, False),
+    ("открой браузер", False, True),
+], ids=["exact-secret", "glued-secret", "ordinary-phrase"])
+def test_secret_phrase_skips_wav_and_clears_buffers(listener, tmp_path, monkeypatch, raw, has_secret, expect_wav):
+    """Фраза с точным или приклеенным секретом не пишет last-phrase/phrases WAV, очищает ring/preroll и не кладёт wav."""
+    monkeypatch.setenv("SAM_COMMAND_SECRET", "904 317")
+    lst = listener(_FakeSTT(raw))
+    _feed(lst, LOUD, 1.0)
+    _feed(lst, 0, hearing.SILENCE_SHORT + 0.2)
+    rec = _records(tmp_path)[0]
+    assert (tmp_path / "last-phrase.wav").exists() is expect_wav
+    phrases = list((tmp_path / "phrases").glob("*.wav")) if (tmp_path / "phrases").exists() else []
+    assert bool(phrases) is expect_wav
+    assert ("wav" in rec) is expect_wav
+    if has_secret:
+        assert all(np.all(b == 0) for b in lst.ring)
+        assert all(np.all(b == 0) for b in lst.preroll)
+    else:
+        assert any(np.any(b == LOUD) for b in lst.ring)
+
+
+def test_secret_phrase_zeroes_frames_in_active_mic_wav_and_rotates(listener, tmp_path, monkeypatch):
+    """При активной записи mic.wav фраза с секретом затирается нулями в файле, а запись переходит в новый mic-*.wav."""
+    monkeypatch.setenv("SAM_COMMAND_SECRET", "904 317")
+    lst = listener(_FakeSTT(f"ключ {KEY_DIGITS}"))
+    first_mic = tmp_path / hearing.MIC_WAV
+    lst._open_mic(first_mic)
+    pre_blocks = 8
+    for _ in range(pre_blocks):
+        lst.step(np.full(hearing.BLOCK, 120, dtype=np.int16))
+    preroll_blocks = (lst.preroll.maxlen or 1) - 1
+    _feed(lst, LOUD, 1.0)
+    _feed(lst, 0, hearing.SILENCE_SHORT + 0.2)
+    rotated_mic = lst._mic_path
+    if lst.mic is not None:
+        lst.mic.close()
+        lst.mic = None
+    assert rotated_mic is not None and rotated_mic != first_mic and rotated_mic.exists()
+    samples = hearing.read_wav(str(first_mic))
+    phrase_start = (pre_blocks - preroll_blocks) * hearing.BLOCK
+    assert np.all(samples[:phrase_start] == 120)
+    assert np.all(samples[phrase_start:] == 0)
+
+
+def test_check_barge_masks_secret_in_stdout(listener, tmp_path, monkeypatch, capsys):
+    """Стоп-слово поверх озвучки не печатает цифры секрета в stdout."""
+    monkeypatch.setenv("SAM_COMMAND_SECRET", "904 317")
+    lst = listener(_FakeSTT(quick=f"стоп {KEY_DIGITS}"))
+    (tmp_path / SPEAKING_FLAG).touch()
+    lst.check_barge(np.full(int(hearing.BARGE_WINDOW * hearing.SAMPLE_RATE), 2000, np.int16))
+    out = capsys.readouterr().out
+    assert KEY_DIGITS not in out and "[секрет]" in out
+
+
+@pytest.mark.parametrize("start, end, nonzero_indices", [
+    (2, 5, [0, 1, 5, 6, 7]),
+    (-5, 3, [3, 4, 5, 6, 7]),
+    (5, 20, [0, 1, 2, 3, 4]),
+    (4, 4, [0, 1, 2, 3, 4, 5, 6, 7]),
+], ids=["middle", "clamp-left", "clamp-right", "empty-range"])
+def test_zero_wav_frames_boundaries(tmp_path, start, end, nonzero_indices):
+    wav = tmp_path / "sample.wav"
+    hearing.save_wav(wav, np.arange(1, 9, dtype=np.int16))
+    hearing._zero_wav_frames(wav, start, end)
+    got = hearing.read_wav(str(wav))
+    assert len(got) == 8
+    assert [i for i, v in enumerate(got) if v != 0] == nonzero_indices
 
 
 @pytest.mark.parametrize("heard, said, barged", [

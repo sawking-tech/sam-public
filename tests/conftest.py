@@ -133,3 +133,12 @@ def _fresh_lmstudio_cache():
     llm_router._lmstudio_cache.clear()
     yield
     llm_router._lmstudio_cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_command_limiter():
+    """Счётчик отказов привилегированных команд не протекает между тестами."""
+    from gateway import command_auth
+    command_auth.command_limiter.reset()
+    yield
+    command_auth.command_limiter.reset()

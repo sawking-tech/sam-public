@@ -20,18 +20,21 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 
 from . import privilege_key
-from .secret_mask import COMMAND_PURPOSE, load_secrets, mask
+from .secret_mask import (
+    COMMAND_PURPOSE,
+    MAX_SECRET_FAILURES,
+    SECRET_BLOCK_S,
+    SECRET_WINDOW_S,
+    SecretLimiter,
+    load_secrets,
+    mask,
+)
 
 PREFIX = "/sam/soul"
 LEAD_AUTHOR = "lead"     # запись с ключом привилегий: ведущий, MCP sam
 OWNER_AUTHOR = "owner"   # запись с ключом команд: человек в мониторе
 NEED_KEY = ("нужен ключ: заголовок X-SAM-Privilege (ведущий, MCP sam) или ключ команд в поле secret "
             "(монитор спросит его при сохранении)")
-# Пять неверных ключей за десять минут - пауза десять минут: человек, ошибившийся пару раз, не замечает её, а перебор
-# шестизначного ключа (миллион вариантов) по 5 попыток в 20 минут растягивается на годы
-MAX_SECRET_FAILURES = 5
-SECRET_WINDOW_S = 600
-SECRET_BLOCK_S = 600
 TOO_MANY = "слишком много неверных ключей: запись души закрыта на {minutes} мин"
 LOG_TAG = "[Soul]"
 FORBIDDEN, NOT_FOUND, CONFLICT, TOO_MANY_REQUESTS, UNAVAILABLE = 403, 404, 409, 429, 503
@@ -52,29 +55,6 @@ def authorize(presented: str | None, key: str, secret: str | None, secrets: Mapp
     return OWNER_AUTHOR if owner_secret_ok(secret, secrets) else None
 
 
-class SecretLimiter:
-    """Счёт неверных ключей команд: max_failures за window_s - закрыто на block_s."""
-
-    def __init__(self, max_failures: int = MAX_SECRET_FAILURES, window_s: float = SECRET_WINDOW_S,
-                 block_s: float = SECRET_BLOCK_S, clock: Callable[[], float] = time.monotonic,
-                 log: Callable[[str], None] = print, subject: str = "запись души", tag: str = LOG_TAG):
-        self._max, self._window, self._block, self._clock, self._log = max_failures, window_s, block_s, clock, log
-        self.subject, self._tag = subject, tag
-        self._failures: list[float] = []
-        self._until = 0.0
-
-    def blocked(self) -> bool:
-        return self._clock() < self._until
-
-    def fail(self) -> None:
-        now = self._clock()
-        self._failures = [t for t in self._failures if now - t < self._window] + [now]
-        if len(self._failures) >= self._max:
-            self._until, self._failures = now + self._block, []
-            self._log(f"{self._tag} {self._max} неверных ключей за {self._window / 60:.0f} мин: "
-                      f"{self.subject} закрыта на {self._block / 60:.0f} мин")
-
-
 class SoulWrite(BaseModel):
     text: str
     expected_version: int   # версия, которую видел автор: раздел изменился с тех пор - 409
@@ -92,7 +72,7 @@ def make_router(service: Callable, key: Callable[[], str] = privilege_key.key,
                 limiter: SecretLimiter | None = None) -> APIRouter:
     """service() - сервис души шлюза; берётся в момент запроса, ключ и секреты - тоже."""
     router = APIRouter(prefix=PREFIX)
-    limiter = limiter or SecretLimiter()
+    limiter = limiter or SecretLimiter(subject="запись души", tag=LOG_TAG)
 
     def ready():
         svc = service()

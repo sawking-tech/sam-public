@@ -14,7 +14,7 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from typing import Iterator
 
-from .secret_mask import COMMAND_PURPOSE
+from .secret_mask import COMMAND_PURPOSE, SecretLimiter
 
 # Без секрета хода не выполняются никогда: меняют окружение, настройки, память, душу или запускают код
 PRIVILEGED_TOOLS = frozenset(
@@ -31,6 +31,7 @@ AGENT_REFUSED = ("[GUARD] Правка ядра агенту без права �
                  "право применить даётся после проверки плана, или правку сделает SAM в ходе человека.")
 
 _secrets_in_turn: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar("secrets_in_turn", default=frozenset())
+command_limiter = SecretLimiter(subject="привилегированные команды", tag="[Guard/secret]")
 
 
 def _purposes(named: bool | Iterable[str] | None) -> frozenset[str]:
