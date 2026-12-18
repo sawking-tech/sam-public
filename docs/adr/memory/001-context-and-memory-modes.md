@@ -10,9 +10,11 @@
 
 1. Логика контекста вынесена в автономный пакет `memory/` (ноль импортов `gateway/` и органов).
 2. Оперативный и долговременный слои разделены:
-   - кратковременная рабочая доска (`WorkingBoard`, `pin_down`) и блочное индексирование (`memory/segments.py`: блоки `t`/`b`/`a`) держат рабочие артефакты в хвосте промпта без сброса стабильного префикса `system` (`memory/context_builder.py`);
+   - кратковременная рабочая доска (`WorkingBoard`, `PIN_TOP` / `PIN_BOTTOM`) и блочное индексирование (`memory/segments.py`: блоки `t`/`b`/`a`) держат рабочие артефакты в хвосте промпта без сброса стабильного префикса `system` (`memory/context_builder.py`);
    - устойчивое состояние хода пишется в `ContextJournal` (`memory/context_journal.py`: Checkpoint + WAL с монотонным `seq` / `watermark_seq`), переживая временную недоступность БД;
    - долгая память (`DialogueNotes`, архив, факты и ассоциации в `memory/associations.py` с `AssociationCircuit`) работает через чистые репозитории `memory/repos/`.
+
+Развитие формата секций, разделение треда и `tool_activity`, восстановление (база + 10 дельт) и dry-run инспектор зафиксированы в [ADR-MEM-004](004-context-v2-kv-cache-and-inspector.md).
 
 ## Рассмотренные варианты
 

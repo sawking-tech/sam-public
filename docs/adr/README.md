@@ -36,6 +36,7 @@ ADR фиксирует архитектурное правило или конт
 | [ADR-MEM-001](memory/001-context-and-memory-modes.md) | Оперативная (`WorkingBoard`) и долгая память по режимам, автономный `memory/`, `ContextJournal` (Checkpoint + WAL) | принято |
 | [ADR-MEM-002](memory/002-history-compression-and-pauses.md) | Скользящее окно сжатия истории в токенах в паузах разговора с архивацией и извлечением фактов | принято |
 | [ADR-MEM-003](memory/003-memory-truth-and-vector-index.md) | Основная БД (SQLite по умолчанию или MongoDB) хранит истину фактов, Qdrant держит перестраиваемый векторный индекс | принято |
+| [ADR-MEM-004](memory/004-context-v2-kv-cache-and-inspector.md) | Разделение треда и tool_activity, канон пинов PIN_TOP/PIN_BOTTOM, база+10 дельт, /clear и dry-run инспектор контекста | принято |
 
 ### gateway/
 
