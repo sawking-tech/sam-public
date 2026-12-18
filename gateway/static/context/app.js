@@ -2,13 +2,11 @@
  * Pure canonical 1:1 model prompt in CM6 EditorState (readOnly with live caret, no editable:false).
  */
 import {
-  Compartment,
   Decoration,
   EditorState,
   EditorView,
   GutterMarker,
   MergeView,
-  RangeSetBuilder,
   StateEffect,
   StateField,
   WidgetType,
@@ -16,7 +14,6 @@ import {
   codeFolding,
   defaultKeymap,
   drawSelection,
-  foldAll,
   foldEffect,
   foldGutter,
   foldService,
@@ -31,12 +28,18 @@ import {
   openSearchPanel,
   search,
   searchKeymap,
-  unfoldAll,
   unfoldEffect,
   unifiedMergeView,
 } from "/static/vendor/cm6.bundle.js";
 
 const AUTO_COLLAPSE_KEYS = new Set(["1a_identity", "1b_rules", "1c_household", "1d_infra", "1e_tools"]);
+const MANUAL_ONLY_SECTIONS = new Set(["4_thread"]);
+const BUCKET_LABELS = {
+  3: "Архив сводок",
+  2: "Сжатые сводки",
+  1: "Первичные сводки",
+  0: "Живой тред",
+};
 
 const SETTING_META = [
   { key: "context_window_tokens", label: "Окно контекста (токены)", min: 2048, max: 2000000, step: 1024 },
@@ -76,6 +79,12 @@ const state = {
   compareSeq: null, // null => live vs baseline
   compareData: null,
   compareInstance: null,
+  hiddenSeq: null,
+  hiddenPage: 1,
+  hiddenPageSize: 10,
+  hiddenResponse: null,
+  hiddenLoading: false,
+  hiddenError: null,
   pendingConfirm: null,
   ws: null,
   reconnectTimer: null,
@@ -83,6 +92,9 @@ const state = {
 
 let editorView = null;
 let lastFocusEl = null;
+let inspectorPanelNode = null;
+let inspectorHomeParent = null;
+let isOpeningNativePanel = false;
 
 function $(id) {
   return document.getElementById(id);
@@ -118,6 +130,21 @@ function mkBtn(opts, ico, label, kbd) {
     },
     ...kids
   );
+}
+
+function mkFoldTriangleSvg(open, size = 12) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 12 12");
+  svg.setAttribute("fill", "currentColor");
+  svg.setAttribute("aria-hidden", "true");
+  svg.style.display = "block";
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", open ? "M2 4 L6 9 L10 4 Z" : "M4 2 L9 6 L4 10 Z");
+  svg.appendChild(path);
+  return svg;
 }
 
 function pill(text, cls) {
@@ -223,32 +250,7 @@ function baselineLabel(kv) {
 }
 
 /* ── Parsing canonical 1:1 document metadata without mutating text ── */
-function buildFrameMeta(payload) {
-  const frame = (payload && payload.frame) || {};
-  const rawSections = frame.sections || [];
-  const nonEmptySections = rawSections.filter((s) => Boolean(s && s.content));
-  const docText = nonEmptySections.map((s) => s.content).join("\n");
-
-  const board = frame.board || {};
-  const slotMap = new Map((board.all_slots || []).map((s) => [s.id, s]));
-  const evictNextId = board.evict_next_id || null;
-
-  const buckets = (frame.thread && frame.thread.buckets) || [];
-  const b0Items = [];
-  const summaryItems = [];
-  for (const b of buckets) {
-    for (const it of b.items || []) {
-      if (b.level === 0 && !it.is_summary) b0Items.push({ item: it, level: 0 });
-      else summaryItems.push({ item: it, level: b.level });
-    }
-  }
-  const allThreadItems = [];
-  for (const b of buckets) {
-    for (const it of b.items || []) {
-      allThreadItems.push({ item: it, level: b.level });
-    }
-  }
-
+function parseSectionSpansAndLines(nonEmptySections, docText, serverSpans) {
   const lines = docText ? docText.split("\n") : [];
   const lineOffsets = [];
   let off = 0;
@@ -260,7 +262,7 @@ function buildFrameMeta(payload) {
   }
 
   // Compute exact char/line spans matching build_canonical_prompt
-  const serverSpanMap = new Map((frame.section_spans || []).map((sp) => [sp.key, sp]));
+  const serverSpanMap = new Map((serverSpans || []).map((sp) => [sp.key, sp]));
   const sections = [];
   let cursorChar = 0;
   let cursorLine0 = 0;
@@ -283,6 +285,11 @@ function buildFrameMeta(payload) {
     const endLine1 = endLine0 + 1;
     const firstLn = lineOffsets[startLine0];
     const lastLn = lineOffsets[endLine0];
+    const firstLineTrimmed = (firstLn ? firstLn.text : "").trim();
+    const hasXmlHeader = /^<[a-zA-Z][a-zA-Z0-9_:-]*(?:\s+[^>]*)?\/?>$/.test(firstLineTrimmed);
+    const secFoldFrom = hasXmlHeader ? (firstLn ? firstLn.to : startChar) : firstLn ? firstLn.from : startChar;
+    const secFoldTo = lastLn ? lastLn.to : endChar;
+    const secFoldable = hasXmlHeader ? endLine1 > startLine1 : secFoldTo > secFoldFrom;
     sections.push({
       key: sec.key,
       label: sec.label || sec.key,
@@ -294,20 +301,86 @@ function buildFrameMeta(payload) {
       endChar,
       startLine1,
       endLine1,
+      hasXmlHeader,
       blockId: `sec:${sec.key}`,
-      foldFrom: firstLn ? firstLn.to : startChar,
-      foldTo: lastLn ? lastLn.to : endChar,
-      foldable: endLine1 > startLine1,
+      parentId: null,
+      foldFrom: secFoldFrom,
+      foldTo: secFoldTo,
+      foldable: secFoldable,
     });
   }
 
-  // Parse sub-blocks (WorkingBoard slots, thread messages, summaries)
+  return { lineOffsets, sections };
+}
+
+function parseThreadSubBlocksFromSpans(sec, turnSpans, lineOffsets, itemById, summaryItems, usedSummaryIndices, subBlocks, lineToSubBlock) {
+  for (const sp of turnSpans) {
+    const startLine1 = sec.startLine1 + Number(sp.start_line);
+    const rawEndLine1 = sec.startLine1 + Number(sp.end_line);
+    const firstLn = lineOffsets[startLine1 - 1];
+    if (!firstLn) continue;
+    const endLine1 = Math.min(sec.endLine1, Math.max(startLine1, rawEndLine1));
+    const matchedEntry = sp.item_id !== null && sp.item_id !== undefined ? itemById.get(String(sp.item_id)) : null;
+    const bucketLevel = Number(sp.compression_level ?? (matchedEntry && matchedEntry.level) ?? 0);
+    const isSummary = Boolean(sp.is_summary || (matchedEntry && matchedEntry.item && matchedEntry.item.is_summary));
+    const threadItem = matchedEntry
+      ? {
+          ...matchedEntry.item,
+          is_summary: isSummary,
+          protected_tail: Boolean(sp.protected_tail ?? matchedEntry.item.protected_tail),
+        }
+      : {
+          id: sp.item_id || `line-${startLine1}`,
+          role: sp.role || (isSummary ? "summary" : "user"),
+          compression_level: bucketLevel,
+          is_summary: isSummary,
+          protected_tail: Boolean(sp.protected_tail),
+          chars: Number(sp.chars || 0),
+        };
+    if (isSummary && threadItem.id) {
+      const sumIdx = summaryItems.findIndex((entry, idx) => !usedSummaryIndices.has(idx) && String(entry.item.id) === String(threadItem.id));
+      if (sumIdx !== -1) usedSummaryIndices.add(sumIdx);
+    }
+    const sub = {
+      kind: isSummary ? "summary" : "msg",
+      blockId: `msg:${threadItem.id}`,
+      sectionKey: sec.key,
+      startLine1,
+      endLine1,
+      from: firstLn.from,
+      slot: null,
+      isNextEvict: false,
+      threadItem,
+      bucketLevel,
+    };
+    finishSubBlock(sub, endLine1, lineOffsets, subBlocks, lineToSubBlock);
+  }
+}
+
+function parseSubBlocks(sections, lineOffsets, slotMap, evictNextId, buckets, threadMeta = {}) {
+  const b0Items = [];
+  const summaryItems = [];
+  const allThreadItems = [];
+  const itemById = new Map();
+  for (const b of buckets || []) {
+    for (const it of b.items || []) {
+      const entry = { item: it, level: b.level };
+      allThreadItems.push(entry);
+      if (it.id !== null && it.id !== undefined) {
+        itemById.set(String(it.id), entry);
+      }
+      if (b.level === 0 && !it.is_summary) b0Items.push({ item: it, level: 0 });
+      else summaryItems.push(entry);
+    }
+  }
+
   const subBlocks = [];
   const lineToSection = new Map();
   const lineToSubBlock = new Map();
   let b0Cursor = 0;
   let sumCursor = 0;
   const usedSummaryIndices = new Set();
+  const turnSpans = Array.isArray(threadMeta.turn_spans) ? threadMeta.turn_spans : [];
 
   for (const sec of sections) {
     for (let ln1 = sec.startLine1; ln1 <= sec.endLine1; ln1++) {
@@ -356,72 +429,102 @@ function buildFrameMeta(payload) {
       }
       if (curSub) finishSubBlock(curSub, sec.endLine1, lineOffsets, subBlocks, lineToSubBlock);
     } else if (isThreadSec) {
-      let curSub = null;
-      const nonSumFallback = allThreadItems.filter((x) => !x.item.is_summary);
-      for (let ln1 = sec.startLine1; ln1 <= sec.endLine1; ln1++) {
-        const ln = lineOffsets[ln1 - 1];
-        if (!ln) continue;
-        const tm = /^\[(user|assistant|system|summary|tool)\]\s/.exec(ln.text);
-        if (tm) {
-          if (curSub) finishSubBlock(curSub, ln1 - 1, lineOffsets, subBlocks, lineToSubBlock);
-          const sm = /^\[(?:user|assistant|system|summary|tool)\]\s*\[Сводка B(\d+)\b/.exec(ln.text);
-          if (sm) {
-            const lvl = Number(sm[1]);
-            let sumIdx = summaryItems.findIndex((entry, idx) => !usedSummaryIndices.has(idx) && Number(entry.level) === lvl);
-            if (sumIdx === -1) {
-              sumIdx = summaryItems.findIndex((_, idx) => !usedSummaryIndices.has(idx));
-            }
-            let sumItem;
-            if (sumIdx !== -1) {
-              usedSummaryIndices.add(sumIdx);
-              sumItem = { ...summaryItems[sumIdx].item, is_summary: true, protected_tail: false };
+      if (turnSpans.length) {
+        parseThreadSubBlocksFromSpans(sec, turnSpans, lineOffsets, itemById, summaryItems, usedSummaryIndices, subBlocks, lineToSubBlock);
+      } else {
+        let curSub = null;
+        const hasSummarySec = sections.some((other) => other.key === "3_summaries");
+        const nonSumFallback = allThreadItems.filter((x) => !x.item.is_summary);
+        let totalRoleLines = 0;
+        for (let ln1 = sec.startLine1; ln1 <= sec.endLine1; ln1++) {
+          const ln = lineOffsets[ln1 - 1];
+          if (ln && /^\[(user|assistant|system|summary|tool)\]\s/.test(ln.text)) totalRoleLines += 1;
+        }
+        let seenRoleLines = 0;
+
+        for (let ln1 = sec.startLine1; ln1 <= sec.endLine1; ln1++) {
+          const ln = lineOffsets[ln1 - 1];
+          if (!ln) continue;
+          const tm = /^\[(user|assistant|system|summary|tool)\]\s/.exec(ln.text);
+          if (tm) {
+            if (curSub) finishSubBlock(curSub, ln1 - 1, lineOffsets, subBlocks, lineToSubBlock);
+            const remainingRoleLines = totalRoleLines - seenRoleLines;
+            seenRoleLines += 1;
+            const sm = /^\[(?:user|assistant|system|summary|tool)\]\s*\[Сводка B(\d+)\b/.exec(ln.text);
+            const remainingB0 = Math.max(0, b0Items.length - b0Cursor);
+            const hasUnusedSummary = summaryItems.some((_, idx) => !usedSummaryIndices.has(idx));
+            const expectSummaryByCount = !hasSummarySec && hasUnusedSummary && remainingRoleLines > remainingB0;
+
+            if (sm || tm[1] === "summary" || expectSummaryByCount) {
+              const targetLvl = sm ? Number(sm[1]) : null;
+              let sumIdx =
+                targetLvl !== null
+                  ? summaryItems.findIndex((entry, idx) => !usedSummaryIndices.has(idx) && Number(entry.level) === targetLvl)
+                  : -1;
+              if (sumIdx === -1) {
+                sumIdx = summaryItems.findIndex((_, idx) => !usedSummaryIndices.has(idx));
+              }
+              let sumItem;
+              let lvl = targetLvl !== null ? targetLvl : 1;
+              if (sumIdx !== -1) {
+                usedSummaryIndices.add(sumIdx);
+                lvl = targetLvl !== null ? targetLvl : Number(summaryItems[sumIdx].level ?? summaryItems[sumIdx].item.compression_level ?? 1);
+                sumItem = { ...summaryItems[sumIdx].item, is_summary: true, protected_tail: false };
+              } else {
+                sumItem = { id: `sum-line-${ln1}`, role: tm[1], compression_level: lvl, is_summary: true, protected_tail: false };
+              }
+              curSub = {
+                kind: "summary",
+                blockId: `msg:${sumItem.id}`,
+                sectionKey: sec.key,
+                startLine1: ln1,
+                endLine1: ln1,
+                from: ln.from,
+                slot: null,
+                isNextEvict: false,
+                threadItem: sumItem,
+                bucketLevel: lvl,
+              };
             } else {
-              sumItem = { id: `sum-line-${ln1}`, role: tm[1], compression_level: lvl, is_summary: true, protected_tail: false };
+              const pool = b0Items.length ? b0Items : nonSumFallback.length ? nonSumFallback : allThreadItems;
+              const matched = pool[b0Cursor] || {
+                item: { id: `line-${ln1}`, role: tm[1], compression_level: 0, is_summary: false, protected_tail: false },
+                level: 0,
+              };
+              b0Cursor += 1;
+              const lvl = Number(matched.level ?? matched.item.compression_level ?? 0);
+              curSub = {
+                kind: matched.item.is_summary ? "summary" : "msg",
+                blockId: `msg:${matched.item.id}`,
+                sectionKey: sec.key,
+                startLine1: ln1,
+                endLine1: ln1,
+                from: ln.from,
+                slot: null,
+                isNextEvict: false,
+                threadItem: matched.item,
+                bucketLevel: lvl,
+              };
             }
-            curSub = {
-              kind: "summary",
-              blockId: `msg:${sumItem.id}`,
-              sectionKey: sec.key,
-              startLine1: ln1,
-              endLine1: ln1,
-              from: ln.from,
-              slot: null,
-              isNextEvict: false,
-              threadItem: sumItem,
-              bucketLevel: lvl,
-            };
-          } else {
-            const pool = b0Items.length ? b0Items : nonSumFallback.length ? nonSumFallback : allThreadItems;
-            const matched = pool[b0Cursor] || {
-              item: { id: `line-${ln1}`, role: tm[1], compression_level: 0, is_summary: tm[1] === "summary", protected_tail: false },
-              level: 0,
-            };
-            b0Cursor += 1;
-            const lvl = Number(matched.level ?? matched.item.compression_level ?? 0);
-            curSub = {
-              kind: "msg",
-              blockId: `msg:${matched.item.id}`,
-              sectionKey: sec.key,
-              startLine1: ln1,
-              endLine1: ln1,
-              from: ln.from,
-              slot: null,
-              isNextEvict: false,
-              threadItem: matched.item,
-              bucketLevel: lvl,
-            };
           }
         }
+        if (curSub) finishSubBlock(curSub, sec.endLine1, lineOffsets, subBlocks, lineToSubBlock);
       }
-      if (curSub) finishSubBlock(curSub, sec.endLine1, lineOffsets, subBlocks, lineToSubBlock);
     } else if (isSummarySec) {
       let curSub = null;
       for (let ln1 = sec.startLine1; ln1 <= sec.endLine1; ln1++) {
         const ln = lineOffsets[ln1 - 1];
         if (!ln) continue;
-        const sm = /^\[Сводка B(\d+)\]/.exec(ln.text);
-        if (sm) {
-          if (curSub) finishSubBlock(curSub, ln1 - 1, lineOffsets, subBlocks, lineToSubBlock);
+        const trimmed = ln.text.trim();
+        const isBoundary = !trimmed || /^<\/?summaries\b[^>]*>$/.test(trimmed) || /^---\s*$/.test(trimmed);
+        if (isBoundary) {
+          if (curSub && (/^---\s*$/.test(trimmed) || /^<\/summaries\b/.test(trimmed))) {
+            finishSubBlock(curSub, ln1 - 1, lineOffsets, subBlocks, lineToSubBlock);
+            curSub = null;
+          }
+          continue;
+        }
+        if (!curSub) {
           while (usedSummaryIndices.has(sumCursor) && sumCursor < summaryItems.length) sumCursor += 1;
           const matched = summaryItems[sumCursor] || null;
           if (matched) usedSummaryIndices.add(sumCursor);
@@ -437,27 +540,25 @@ function buildFrameMeta(payload) {
               slot: null,
               isNextEvict: false,
               threadItem: { ...matched.item, is_summary: true, protected_tail: false },
-              bucketLevel: Number(sm[1] ?? matched.level ?? 0),
+              bucketLevel: Number(matched.level ?? matched.item.compression_level ?? 0),
             };
           }
-        } else if (curSub && /^---\s*$/.test(ln.text)) {
-          finishSubBlock(curSub, ln1 - 1, lineOffsets, subBlocks, lineToSubBlock);
-          curSub = null;
         }
       }
       if (curSub) finishSubBlock(curSub, sec.endLine1, lineOffsets, subBlocks, lineToSubBlock);
     }
   }
 
-  // KV states per line (1-based)
-  const kv = frame.kv_diff || { mode: "no_baseline" };
+  return { subBlocks, lineToSection, lineToSubBlock };
+}
+
+function resolveKvBreakPos(kv, docText, lineOffsets) {
   let breakLine1 = null;
   let breakChar = null;
   let breakCol = null;
   if (kv.mode === "break" && kv.break_char !== null && kv.break_char !== undefined) {
     breakChar = Math.max(0, Math.min(docText.length, Number(kv.break_char)));
     breakCol = Number(kv.break_col ?? 0);
-    // Find 1-based line at breakChar
     for (let i = lineOffsets.length - 1; i >= 0; i--) {
       if (lineOffsets[i].from <= breakChar) {
         breakLine1 = lineOffsets[i].number;
@@ -466,41 +567,184 @@ function buildFrameMeta(payload) {
     }
     if (breakLine1 === null && lineOffsets.length) breakLine1 = 1;
   }
+  return { breakChar, breakLine1, breakCol };
+}
 
-  const foldBlocks = [];
-  const foldBlockById = new Map();
-  const foldByStartLine = new Map();
-  for (const sec of sections) {
-    if (sec.foldable) {
-      const entry = { blockId: sec.blockId, foldFrom: sec.foldFrom, foldTo: sec.foldTo, startLine1: sec.startLine1, isSection: true };
-      foldBlocks.push(entry);
-      foldBlockById.set(entry.blockId, entry);
-      foldByStartLine.set(sec.startLine1, entry);
+function buildBucketGroups(subBlocks, buckets, lineOffsets) {
+  const bucketMetaByLevel = new Map();
+  for (const b of buckets || []) {
+    bucketMetaByLevel.set(Number(b.level), b);
+  }
+  const bucketGroups = [];
+  const lineToBucket = new Map();
+  const threadSubs = subBlocks.filter((sub) => sub.sectionKey === "4_thread");
+  const levelRunCounts = new Map();
+  const rawGroups = [];
+  for (const sub of threadSubs) {
+    const lvl = Math.min(3, Math.max(0, Number(sub.bucketLevel ?? 0)));
+    const prev = rawGroups.length ? rawGroups[rawGroups.length - 1] : null;
+    if (prev && prev.level === lvl) {
+      prev.subs.push(sub);
+    } else {
+      const runIdx = levelRunCounts.get(lvl) || 0;
+      levelRunCounts.set(lvl, runIdx + 1);
+      rawGroups.push({ level: lvl, runIdx, subs: [sub] });
+    }
+  }
+  for (const grp of rawGroups) {
+    const firstSub = grp.subs[0];
+    const lastSub = grp.subs[grp.subs.length - 1];
+    const firstLn = lineOffsets[firstSub.startLine1 - 1];
+    const lastLn = lineOffsets[lastSub.endLine1 - 1];
+    const blockId = grp.runIdx === 0 ? `bkt:4_thread:B${grp.level}` : `bkt:4_thread:B${grp.level}:${grp.runIdx}`;
+    const bMeta = bucketMetaByLevel.get(grp.level) || null;
+    const totalChars = grp.subs.reduce((acc, s) => acc + Number((s.threadItem && s.threadItem.chars) || Math.max(0, s.to - s.from)), 0);
+    const singleRun = (levelRunCounts.get(grp.level) || 1) === 1;
+    const totalTokens =
+      singleRun && bMeta && bMeta.tokens !== undefined
+        ? Number(bMeta.tokens)
+        : Math.max(1, Math.round(totalChars / 4));
+    const foldFrom = firstLn ? firstLn.from : firstSub.from;
+    const foldTo = lastLn ? lastLn.to : lastSub.to;
+    const bucketObj = {
+      blockId,
+      parentId: "sec:4_thread",
+      sectionKey: "4_thread",
+      level: grp.level,
+      label: (bMeta && bMeta.label) || BUCKET_LABELS[grp.level] || `Бакет B${grp.level}`,
+      overflow: Boolean(bMeta && bMeta.overflow),
+      msgCount: grp.subs.length,
+      tokens: totalTokens,
+      chars: totalChars,
+      startLine1: firstSub.startLine1,
+      endLine1: lastSub.endLine1,
+      lineCount: lastSub.endLine1 - firstSub.startLine1 + 1,
+      foldFrom,
+      foldTo,
+      foldable: foldTo > foldFrom,
+    };
+    bucketGroups.push(bucketObj);
+    for (let ln1 = bucketObj.startLine1; ln1 <= bucketObj.endLine1; ln1++) {
+      lineToBucket.set(ln1, bucketObj);
+    }
+    for (const s of grp.subs) {
+      s.parentId = blockId;
     }
   }
   for (const sub of subBlocks) {
-    if (sub.foldable) {
-      const entry = { blockId: sub.blockId, foldFrom: sub.foldFrom, foldTo: sub.foldTo, startLine1: sub.startLine1, isSection: false };
-      foldBlocks.push(entry);
-      foldBlockById.set(entry.blockId, entry);
-      if (!foldByStartLine.has(sub.startLine1)) {
-        foldByStartLine.set(sub.startLine1, entry);
-      }
+    if (!sub.parentId) {
+      sub.parentId = `sec:${sub.sectionKey}`;
+    }
+  }
+  return { bucketGroups, lineToBucket };
+}
+
+function buildFoldIndex(sections, bucketGroups, subBlocks) {
+  const foldBlocks = [];
+  const foldBlockById = new Map();
+  const foldByStartLine = new Map();
+  const hiddenFoldRanges = new Set();
+
+  for (const sec of sections) {
+    if (!sec.foldable) continue;
+    const entry = {
+      blockId: sec.blockId,
+      parentId: null,
+      foldFrom: sec.foldFrom,
+      foldTo: sec.foldTo,
+      startLine1: sec.startLine1,
+      kind: "section",
+      isSection: true,
+    };
+    foldBlocks.push(entry);
+    foldBlockById.set(entry.blockId, entry);
+    if (sec.hasXmlHeader) {
+      foldByStartLine.set(sec.startLine1, entry);
+    }
+    hiddenFoldRanges.add(`${entry.foldFrom}:${entry.foldTo}`);
+  }
+  for (const bkt of bucketGroups) {
+    if (!bkt.foldable) continue;
+    const entry = {
+      blockId: bkt.blockId,
+      parentId: bkt.parentId,
+      foldFrom: bkt.foldFrom,
+      foldTo: bkt.foldTo,
+      startLine1: bkt.startLine1,
+      kind: "bucket",
+      isSection: false,
+    };
+    foldBlocks.push(entry);
+    foldBlockById.set(entry.blockId, entry);
+    hiddenFoldRanges.add(`${entry.foldFrom}:${entry.foldTo}`);
+  }
+  for (const sub of subBlocks) {
+    if (!sub.foldable) continue;
+    const entry = {
+      blockId: sub.blockId,
+      parentId: sub.parentId,
+      foldFrom: sub.foldFrom,
+      foldTo: sub.foldTo,
+      startLine1: sub.startLine1,
+      kind: "sub",
+      isSection: false,
+    };
+    foldBlocks.push(entry);
+    foldBlockById.set(entry.blockId, entry);
+    if (!foldByStartLine.has(sub.startLine1)) {
+      foldByStartLine.set(sub.startLine1, entry);
+    }
+  }
+  // Fallback foldGutter target: bucket if its first sub-block is not foldable, then non-XML section
+  for (const bkt of bucketGroups) {
+    if (bkt.foldable && !foldByStartLine.has(bkt.startLine1)) {
+      const entry = foldBlockById.get(bkt.blockId);
+      if (entry) foldByStartLine.set(bkt.startLine1, entry);
+    }
+  }
+  for (const sec of sections) {
+    if (sec.foldable && !foldByStartLine.has(sec.startLine1)) {
+      const entry = foldBlockById.get(sec.blockId);
+      if (entry) foldByStartLine.set(sec.startLine1, entry);
     }
   }
 
+  return { foldBlocks, foldBlockById, foldByStartLine, hiddenFoldRanges };
+}
+
+function buildFrameMeta(payload) {
+  const frame = (payload && payload.frame) || {};
+  const nonEmptySections = (frame.sections || []).filter((s) => Boolean(s && s.content));
+  const docText = nonEmptySections.map((s) => s.content).join("\n");
+
+  const board = frame.board || {};
+  const slotMap = new Map((board.all_slots || []).map((s) => [s.id, s]));
+  const evictNextId = board.evict_next_id || null;
+  const threadMeta = frame.thread || {};
+  const buckets = threadMeta.buckets || [];
+
+  const { lineOffsets, sections } = parseSectionSpansAndLines(nonEmptySections, docText, frame.section_spans);
+  const { subBlocks, lineToSection, lineToSubBlock } = parseSubBlocks(sections, lineOffsets, slotMap, evictNextId, buckets, threadMeta);
+  const { bucketGroups, lineToBucket } = buildBucketGroups(subBlocks, buckets, lineOffsets);
+  const { foldBlocks, foldBlockById, foldByStartLine, hiddenFoldRanges } = buildFoldIndex(sections, bucketGroups, subBlocks);
+
+  const kv = frame.kv_diff || { mode: "no_baseline" };
+  const { breakChar, breakLine1, breakCol } = resolveKvBreakPos(kv, docText, lineOffsets);
   const dupLineNums = analyzeDuplicates(subBlocks, lineOffsets, lineToSubBlock, lineToSection);
 
   return {
     docText,
-    lineCount: lines.length,
+    lineCount: lineOffsets.length,
     sections,
+    bucketGroups,
     subBlocks,
     lineToSection,
+    lineToBucket,
     lineToSubBlock,
     foldBlocks,
     foldBlockById,
     foldByStartLine,
+    hiddenFoldRanges,
     kv,
     dropped: frame.dropped || {},
     ghostBlocks: Array.isArray(frame.ghost_blocks) ? frame.ghost_blocks : [],
@@ -598,9 +842,15 @@ function finishSubBlock(sub, rawEndLine1, lineOffsets, subBlocks, lineToSubBlock
   const lastLn = lineOffsets[endLn1 - 1];
   sub.endLine1 = endLn1;
   sub.to = lastLn ? lastLn.to : sub.from;
-  sub.foldFrom = firstLn ? firstLn.to : sub.from;
+  let foldFrom = firstLn ? firstLn.to : sub.from;
+  if (firstLn && firstLn.text.length > 140) {
+    const lastSpace = firstLn.text.lastIndexOf(" ", 120);
+    const cutOffset = lastSpace > 0 ? lastSpace : 120;
+    foldFrom = firstLn.from + cutOffset;
+  }
+  sub.foldFrom = foldFrom;
   sub.foldTo = lastLn ? lastLn.to : sub.to;
-  sub.foldable = endLn1 > sub.startLine1;
+  sub.foldable = sub.foldTo > sub.foldFrom;
   subBlocks.push(sub);
   for (let ln1 = sub.startLine1; ln1 <= sub.endLine1; ln1++) {
     lineToSubBlock.set(ln1, sub);
@@ -618,36 +868,38 @@ function kvTier(kv) {
 }
 
 class SectionInlayWidget extends WidgetType {
-  constructor(sec, kv, folded, dropped) {
+  constructor(sec, kv, folded, ghostBlocks, asBlock = false) {
     super();
     this.sec = sec;
     this.kv = kv;
     this.folded = folded;
-    this.dropped = dropped || {};
+    this.ghostBlocks = Array.isArray(ghostBlocks) ? ghostBlocks : [];
+    this.asBlock = Boolean(asBlock);
   }
 
   eq(other) {
-    const ignA = (this.dropped.ignored || []).length;
-    const ignB = ((other.dropped && other.dropped.ignored) || []).length;
-    const archA = (this.dropped.archived_recent || []).length;
-    const archB = ((other.dropped && other.dropped.archived_recent) || []).length;
+    const ghA = this.ghostBlocks.length;
+    const ghB = (other && other.ghostBlocks ? other.ghostBlocks : []).length;
     const kvA = this.kv || {};
     const kvB = (other && other.kv) || {};
     return (
       other instanceof SectionInlayWidget &&
       other.sec.key === this.sec.key &&
+      other.sec.label === this.sec.label &&
+      other.sec.hasXmlHeader === this.sec.hasXmlHeader &&
       other.sec.tokens === this.sec.tokens &&
       other.sec.chars === this.sec.chars &&
       other.sec.lineCount === this.sec.lineCount &&
       other.sec.startChar === this.sec.startChar &&
       other.sec.endChar === this.sec.endChar &&
       other.folded === this.folded &&
+      other.asBlock === this.asBlock &&
       kvB.mode === kvA.mode &&
       kvB.hit_pct === kvA.hit_pct &&
       kvB.matched_chars === kvA.matched_chars &&
       kvB.break_section === kvA.break_section &&
       kvB.break_line === kvA.break_line &&
-      (this.sec.key !== "4_thread" || (ignA === ignB && archA === archB))
+      (this.sec.key !== "4_thread" || ghA === ghB)
     );
   }
 
@@ -655,36 +907,34 @@ class SectionInlayWidget extends WidgetType {
     const s = this.sec;
     const kv = this.kv || { mode: "no_baseline" };
     const isBreakSec = kv.mode === "break" && kv.break_section === s.key;
-    const root = el("span", {
-      class: `cm-inlay cm-inlay-sec${isBreakSec ? ` has-break kv-tier-${kvTier(kv)}` : ""}`,
-      "data-sec": s.key,
-    });
+    const hoverTitle = s.foldable
+      ? `${s.label} · ${this.folded ? "Развернуть секцию (Space)" : "Свернуть секцию (Space)"}`
+      : s.label;
+    const bindFoldHandlers = (attrs) => {
+      if (!s.foldable) return attrs;
+      attrs.onMousedown = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      };
+      attrs.onClick = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        toggleFoldById(s.blockId);
+      };
+      return attrs;
+    };
 
-    if (s.foldable) {
-      root.append(
-        el(
-          "button",
-          {
-            type: "button",
-            class: "cm-inlay-fold",
-            tabindex: "-1",
-            title: this.folded ? "Развернуть секцию (Space)" : "Свернуть секцию (Space)",
-            onMousedown: (ev) => {
-              ev.preventDefault();
-              ev.stopPropagation();
-            },
-            onClick: (ev) => {
-              ev.preventDefault();
-              ev.stopPropagation();
-              toggleFoldById(s.blockId);
-            },
-          },
-          this.folded ? "▸" : "▾"
-        )
-      );
+    const badgeAttrs = bindFoldHandlers({
+      class: `cm-inlay cm-inlay-sec${s.hasXmlHeader ? " is-xml-inline" : " is-block-inner"}${this.folded ? " is-folded" : ""}${s.foldable ? " is-clickable" : ""}${isBreakSec ? ` has-break kv-tier-${kvTier(kv)}` : ""}`,
+      "data-sec": s.key,
+      title: hoverTitle,
+    });
+    const root = el("span", badgeAttrs);
+
+    if (s.foldable && this.asBlock) {
+      root.append(el("span", { class: "cm-inlay-chev", "aria-hidden": "true" }, mkFoldTriangleSvg(!this.folded, 10)));
     }
     root.append(
-      el("span", { class: "cm-inlay-title" }, s.label),
       el(
         "span",
         { class: "cm-inlay-stats" },
@@ -710,41 +960,134 @@ class SectionInlayWidget extends WidgetType {
       }
     }
 
-    if (s.key === "4_thread") {
-      const ignored = this.dropped.ignored || [];
-      const archived = this.dropped.archived_recent || [];
-      if (ignored.length || archived.length) {
-        const badgeParts = [];
-        if (ignored.length) badgeParts.push(`скрыто: ${ignored.length}`);
-        if (archived.length) badgeParts.push(`архив: ${archived.length}`);
-        const tipLines = [
-          ...ignored.slice(0, 6).map((it) => `ignored ${it.role || "?"}:${String(it.id || "").slice(0, 10)} (${it.reason || "ignore"})`),
-          ...archived.slice(0, 6).map((a) => `archived ${a.role || "?"}:${String(a.id || "").slice(0, 10)} (${a.reason || "archived"})`),
-        ];
-        root.append(
-          el(
-            "button",
-            {
-              type: "button",
-              class: "cm-badge-ignored",
-              tabindex: "-1",
-              title: `${tipLines.join("\n")}\n\nКлик: открыть вкладку Скрытые [2]`,
-              onMousedown: (ev) => {
-                ev.preventDefault();
-                ev.stopPropagation();
-              },
-              onClick: (ev) => {
-                ev.preventDefault();
-                ev.stopPropagation();
-                activateTab("dropped", true);
-              },
+    if (s.key === "4_thread" && this.ghostBlocks.length > 0) {
+      const tipLines = this.ghostBlocks
+        .slice(0, 6)
+        .map((it) => `${it.status || "hidden"} ${it.role || "?"}:${String(it.id || "").slice(0, 10)} (${it.reason || "скрыто"})`);
+      root.append(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "cm-badge-ignored",
+            tabindex: "-1",
+            title: `${tipLines.join("\n")}\n\nКлик: открыть вкладку Скрыто [2]`,
+            onMousedown: (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
             },
-            `⊘ ${badgeParts.join(" · ")}`
-          )
-        );
-      }
+            onClick: (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              activateTab("dropped", true);
+            },
+          },
+          `⊘ скрыто: ${this.ghostBlocks.length}`
+        )
+      );
     }
-    return root;
+
+    if (s.hasXmlHeader) {
+      return root;
+    }
+
+    const xmlTagName = s.key === "4_thread" ? "thread" : s.key.replace(/^\d+[a-z]?_/, "");
+    const tagZoneCls = s.key === "4_thread" ? "tok-zone-thread" : "tok-zone-sys";
+    const tagEl = el(
+      "span",
+      bindFoldHandlers({
+        class: `cm-inlay-tag tok-zone-tag ${tagZoneCls}${s.foldable ? " is-clickable" : ""}`,
+        title: hoverTitle,
+      }),
+      `<${xmlTagName}>`
+    );
+
+    if (this.asBlock) {
+      return el("div", { class: `cm-sec-block-head reg-${s.key}` }, tagEl, root);
+    }
+    return el("span", { class: `cm-inlay-inline-head reg-${s.key}${this.folded ? " is-folded" : ""}` }, tagEl, root);
+  }
+
+  ignoreEvent() {
+    return true;
+  }
+}
+
+class BucketInlayWidget extends WidgetType {
+  constructor(bkt, folded, asBlock = false) {
+    super();
+    this.bkt = bkt;
+    this.folded = folded;
+    this.asBlock = Boolean(asBlock);
+  }
+
+  eq(other) {
+    return (
+      other instanceof BucketInlayWidget &&
+      other.bkt.blockId === this.bkt.blockId &&
+      other.bkt.level === this.bkt.level &&
+      other.bkt.msgCount === this.bkt.msgCount &&
+      other.bkt.tokens === this.bkt.tokens &&
+      other.bkt.lineCount === this.bkt.lineCount &&
+      other.bkt.overflow === this.bkt.overflow &&
+      other.folded === this.folded &&
+      other.asBlock === this.asBlock
+    );
+  }
+
+  toDOM() {
+    const b = this.bkt;
+    const hoverTitle = b.foldable
+      ? `${b.label || `B${b.level}`} · ${this.folded ? `Развернуть бакет B${b.level}` : `Свернуть бакет B${b.level}`}`
+      : b.label || `B${b.level}`;
+    const bindFoldHandlers = (attrs) => {
+      if (!b.foldable) return attrs;
+      attrs.onMousedown = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      };
+      attrs.onClick = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        toggleFoldById(b.blockId);
+      };
+      return attrs;
+    };
+
+    const tagEl = el(
+      "span",
+      bindFoldHandlers({
+        class: `cm-inlay-tag tok-zone-tag tok-bkt-tag bkt-b${b.level}${b.foldable ? " is-clickable" : ""}`,
+        title: hoverTitle,
+      }),
+      `<B${b.level}>`
+    );
+
+    const root = el(
+      "span",
+      bindFoldHandlers({
+        class: `cm-inlay cm-inlay-bkt bkt-b${b.level}${this.asBlock ? " is-block-inner" : ""}${this.folded ? " is-folded" : ""}${b.foldable ? " is-clickable" : ""}${b.overflow ? " is-overflow" : ""}`,
+        "data-bkt": b.blockId,
+        title: hoverTitle,
+      })
+    );
+    if (b.foldable && this.asBlock) {
+      root.append(el("span", { class: "cm-inlay-chev", "aria-hidden": "true" }, mkFoldTriangleSvg(!this.folded, 10)));
+    }
+    root.append(
+      el(
+        "span",
+        { class: "cm-inlay-stats" },
+        `${b.msgCount} сообщ · ${fmtNum(b.tokens)} ток · ${b.lineCount} стр${this.folded ? " · свёрнуто" : ""}`
+      )
+    );
+    if (b.overflow) {
+      root.append(el("span", { class: "cm-inlay-chip alarm" }, "overflow"));
+    }
+    if (this.asBlock) {
+      return el("div", { class: `cm-bkt-block-head reg-4_thread bkt-b${b.level}` }, tagEl, root);
+    }
+    return el("span", { class: `cm-inlay-inline-head bkt-b${b.level}${this.folded ? " is-folded" : ""}` }, tagEl, root);
   }
 
   ignoreEvent() {
@@ -790,29 +1133,6 @@ class SubBlockInlayWidget extends WidgetType {
   toDOM() {
     const sub = this.sub;
     const box = el("span", { class: `cm-inlay cm-inlay-sub${sub.dupInfo ? " is-dup" : ""}` });
-    if (sub.foldable) {
-      box.append(
-        el(
-          "button",
-          {
-            type: "button",
-            class: "cm-inlay-fold-inline",
-            tabindex: "-1",
-            title: this.folded ? "Развернуть блок" : "Свернуть блок",
-            onMousedown: (ev) => {
-              ev.preventDefault();
-              ev.stopPropagation();
-            },
-            onClick: (ev) => {
-              ev.preventDefault();
-              ev.stopPropagation();
-              toggleFoldById(sub.blockId);
-            },
-          },
-          this.folded ? "▸" : "▾"
-        )
-      );
-    }
 
     if (sub.slot) {
       const sl = sub.slot;
@@ -837,7 +1157,7 @@ class SubBlockInlayWidget extends WidgetType {
     } else if (sub.threadItem) {
       const it = sub.threadItem;
       const roleKey = it.is_summary ? "summary" : it.role || "msg";
-      if (sub.bucketLevel !== null && sub.bucketLevel !== undefined) {
+      if (sub.sectionKey !== "4_thread" && sub.bucketLevel !== null && sub.bucketLevel !== undefined) {
         const bktLvl = Math.min(3, Math.max(0, Number(sub.bucketLevel)));
         box.append(el("span", { class: `cm-inlay-pin role-${roleKey} bkt-b${bktLvl}` }, `B${bktLvl}`));
       }
@@ -932,7 +1252,7 @@ class GhostBlockWidget extends WidgetType {
       head,
       el("div", { class: "cm-ghost-preview", title: prev }, prev || "(пустой вызов / без текста)")
     );
-    return box;
+    return el("div", { class: "cm-ghost-wrap" }, box);
   }
 
   ignoreEvent() {
@@ -1000,7 +1320,7 @@ function isPosFolded(editorState, pos) {
   const folds = foldedRanges(editorState);
   let found = null;
   folds.between(pos, pos, (from, to) => {
-    if (pos > from && pos <= to) {
+    if (pos >= from && pos <= to) {
       found = { from, to };
       return false;
     }
@@ -1008,43 +1328,76 @@ function isPosFolded(editorState, pos) {
   return found;
 }
 
-function buildStructuralDecorations(editorState, meta) {
-  if (!meta) return Decoration.none;
-  const decos = [];
-  const doc = editorState.doc;
-  const folds = foldedRanges(editorState);
+function collectFoldedHierarchy(meta, isRangeFolded) {
+  const foldedSectionKeys = new Set();
+  const foldedBucketIds = new Set();
+  const bktStartMap = new Map();
 
-  function isRangeFolded(foldFrom, foldTo) {
-    let yes = false;
-    folds.between(foldFrom, foldFrom, (from, to) => {
-      if (from === foldFrom && to === foldTo) {
-        yes = true;
-        return false;
-      }
-    });
-    return yes;
+  // Disambiguate when 4_thread has a single bucket covering the exact same range
+  for (const sec of meta.sections) {
+    if (!sec.foldable || !isRangeFolded(sec.foldFrom, sec.foldTo)) continue;
+    const ownedByChildBucket = (meta.bucketGroups || []).some(
+      (b) => b.sectionKey === sec.key && b.foldFrom === sec.foldFrom && b.foldTo === sec.foldTo && state.foldedBlocks.has(b.blockId)
+    );
+    if (state.foldedBlocks.has(sec.blockId) || !ownedByChildBucket) {
+      foldedSectionKeys.add(sec.key);
+    }
+  }
+  for (const bkt of meta.bucketGroups || []) {
+    if (foldedSectionKeys.has(bkt.sectionKey)) continue;
+    const bktFolded = bkt.foldable && isRangeFolded(bkt.foldFrom, bkt.foldTo);
+    if (bktFolded) foldedBucketIds.add(bkt.blockId);
+    bktStartMap.set(bkt.startLine1, { bkt, bktFolded });
   }
 
-  // Section line tints + top/bottom borders + section inlay header
+  return { foldedSectionKeys, foldedBucketIds, bktStartMap };
+}
+
+function pushSectionAndBlockDecorations(decos, editorState, doc, meta, foldState, isRangeFolded) {
+  const { foldedSectionKeys, foldedBucketIds, bktStartMap } = foldState;
+
+  // Section inlay header + line tints + top/bottom borders
   for (const sec of meta.sections) {
     if (sec.startLine1 < 1 || sec.startLine1 > doc.lines) continue;
     const firstLn = doc.line(sec.startLine1);
-    const secFolded = sec.foldable && isRangeFolded(sec.foldFrom, sec.foldTo);
+    const secFolded = foldedSectionKeys.has(sec.key);
+    const useSecBlockHead = !sec.hasXmlHeader && !secFolded;
+    const widgetPos = sec.hasXmlHeader ? firstLn.to : firstLn.from;
     decos.push(
       Decoration.widget({
-        widget: new SectionInlayWidget(sec, meta.kv, secFolded, meta.dropped),
-        side: -1,
-      }).range(firstLn.from)
+        widget: new SectionInlayWidget(sec, meta.kv, secFolded, meta.ghostBlocks, useSecBlockHead),
+        side: useSecBlockHead ? -10 : -1,
+        block: useSecBlockHead,
+      }).range(widgetPos)
     );
 
     const endLn1 = Math.min(doc.lines, sec.endLine1);
-    let prevThreadBucket = null;
     for (let ln1 = sec.startLine1; ln1 <= endLn1; ln1++) {
       const ln = doc.line(ln1);
       const clsParts = ["cm-sec-line", `reg-${sec.key}`];
-      if (ln1 === sec.startLine1) clsParts.push("cm-sec-first");
+      if (ln1 === sec.startLine1) {
+        if (useSecBlockHead) {
+          clsParts.push("cm-sec-after-block-head");
+        } else {
+          clsParts.push("cm-sec-first");
+          if (sec.hasXmlHeader) clsParts.push("cm-sec-xml");
+          if (secFolded) clsParts.push("cm-sec-folded");
+        }
+      }
       if (ln1 === endLn1) clsParts.push("cm-sec-last");
       if (ln.text.trim() === "") clsParts.push("cm-blank-line");
+      const bktStart = !secFolded ? bktStartMap.get(ln1) : null;
+      const bktOfLine = !secFolded && meta.lineToBucket ? meta.lineToBucket.get(ln1) : null;
+      if (bktStart) {
+        clsParts.push(`bkt-b${bktStart.bkt.level}`);
+        if (bktStart.bktFolded) {
+          clsParts.push("cm-bkt-first", "cm-bkt-folded");
+        }
+      }
+      if (sec.key === "4_thread" && bktOfLine) {
+        clsParts.push("cm-bkt-line");
+        if (!bktStart) clsParts.push(`bkt-b${bktOfLine.level}`);
+      }
       const sub = meta.lineToSubBlock.get(ln1);
       if (sub) {
         clsParts.push("cm-sub-line");
@@ -1056,13 +1409,7 @@ function buildStructuralDecorations(editorState, meta) {
           if (sub.threadItem.protected_tail && !sub.threadItem.is_summary) clsParts.push("is-tail");
           if (sec.key === "4_thread" && sub.bucketLevel !== null && sub.bucketLevel !== undefined) {
             const bktLvl = Math.min(3, Math.max(0, Number(sub.bucketLevel)));
-            clsParts.push(`bkt-b${bktLvl}`);
-            if (ln1 === sub.startLine1) {
-              if (prevThreadBucket !== null && bktLvl !== prevThreadBucket) {
-                clsParts.push("cm-bucket-first");
-              }
-              prevThreadBucket = bktLvl;
-            }
+            if (!bktStart) clsParts.push(`bkt-b${bktLvl}`);
           }
         }
         if (ln1 === sub.startLine1) clsParts.push("cm-sub-first");
@@ -1074,10 +1421,29 @@ function buildStructuralDecorations(editorState, meta) {
     }
   }
 
-  // Sub-block inline inlays at the start of header lines
+  // Bucket inlays inside 4_thread (block header when expanded, 1-line inline when folded; hidden if 4_thread is folded)
+  for (const bkt of meta.bucketGroups || []) {
+    if (foldedSectionKeys.has(bkt.sectionKey)) continue;
+    if (bkt.startLine1 < 1 || bkt.startLine1 > doc.lines) continue;
+    const ln = doc.line(bkt.startLine1);
+    const bktFolded = foldedBucketIds.has(bkt.blockId);
+    const useBktBlockHead = !bktFolded;
+    decos.push(
+      Decoration.widget({
+        widget: new BucketInlayWidget(bkt, bktFolded, useBktBlockHead),
+        side: useBktBlockHead ? -4 : -1,
+        block: useBktBlockHead,
+      }).range(ln.from)
+    );
+  }
+
+  // Sub-block inline inlays at the start of header lines (hidden if parent section or bucket is folded)
   for (const sub of meta.subBlocks) {
+    if (foldedSectionKeys.has(sub.sectionKey)) continue;
+    if (sub.parentId && foldedBucketIds.has(sub.parentId)) continue;
     if (sub.startLine1 < 1 || sub.startLine1 > doc.lines) continue;
     const ln = doc.line(sub.startLine1);
+    if (isPosFolded(editorState, ln.from)) continue;
     const subFolded = sub.foldable && isRangeFolded(sub.foldFrom, sub.foldTo);
     decos.push(
       Decoration.widget({
@@ -1086,8 +1452,9 @@ function buildStructuralDecorations(editorState, meta) {
       }).range(ln.from)
     );
   }
+}
 
-  // Dynamic 1:1 KV cache boundary line, tier badge and character diff marks (no block widgets)
+function pushKvBreakDecorations(decos, editorState, doc, meta) {
   const kv = meta.kv || { mode: "no_baseline" };
   const tier = kvTier(kv);
   if (kv.mode === "break" && doc.length > 0) {
@@ -1115,51 +1482,61 @@ function buildStructuralDecorations(editorState, meta) {
           side: -1,
         }).range(targetLine.from)
       );
-    } else {
-      const bPos = Math.max(0, Math.min(doc.length, meta.breakChar));
-      const bLine = doc.lineAt(bPos);
-      const foldedCover = isPosFolded(editorState, bPos);
-      if (foldedCover) {
-        const coverLine = doc.lineAt(foldedCover.from);
-        decos.push(Decoration.line({ class: `cm-kv-break-line kv-tier-${tier}` }).range(coverLine.from));
+      return;
+    }
+
+    const bPos = Math.max(0, Math.min(doc.length, meta.breakChar));
+    const bLine = doc.lineAt(bPos);
+    const foldedCover = isPosFolded(editorState, bPos);
+    if (foldedCover) {
+      const coverLine = doc.lineAt(foldedCover.from);
+      decos.push(Decoration.line({ class: `cm-kv-break-line kv-tier-${tier}` }).range(coverLine.from));
+      decos.push(
+        Decoration.widget({
+          widget: new KvRulerWidget(`${prefix} · внутри [b]`, tier, `${baseTitle} · внутри свёрнутого блока`, true),
+          side: -1,
+        }).range(coverLine.from)
+      );
+      return;
+    }
+
+    decos.push(Decoration.line({ class: `cm-kv-break-line kv-tier-${tier}` }).range(bLine.from));
+    const bLineSec = meta.lineToSection ? meta.lineToSection.get(bLine.number) : null;
+    const isXmlHeaderLine = Boolean(bLineSec && bLineSec.hasXmlHeader && bLine.number === bLineSec.startLine1);
+    const skipCharDiff = bPos === 0 || isXmlHeaderLine;
+    if (!skipCharDiff) {
+      if (bPos > bLine.from) {
+        decos.push(Decoration.mark({ class: "tok-kv-match" }).range(bLine.from, bPos));
+      }
+      if (bPos < bLine.to) {
         decos.push(
-          Decoration.widget({
-            widget: new KvRulerWidget(`${prefix} · внутри [b]`, tier, `${baseTitle} · внутри свёрнутого блока`, true),
-            side: -1,
-          }).range(coverLine.from)
+          Decoration.mark({
+            class: "tok-kv-diff",
+            attributes: { title: `Расхождение 1-в-1 в позиции ${col1}` },
+          }).range(bPos, bPos + 1)
         );
+        if (bPos + 1 < bLine.to) {
+          decos.push(Decoration.mark({ class: "tok-kv-after" }).range(bPos + 1, bLine.to));
+        }
       } else {
-        decos.push(Decoration.line({ class: `cm-kv-break-line kv-tier-${tier}` }).range(bLine.from));
-        if (bPos > bLine.from) {
-          decos.push(Decoration.mark({ class: "tok-kv-match" }).range(bLine.from, bPos));
-        }
-        if (bPos < bLine.to) {
-          decos.push(
-            Decoration.mark({
-              class: "tok-kv-diff",
-              attributes: { title: `Расхождение 1-в-1 в позиции ${col1}` },
-            }).range(bPos, bPos + 1)
-          );
-          if (bPos + 1 < bLine.to) {
-            decos.push(Decoration.mark({ class: "tok-kv-after" }).range(bPos + 1, bLine.to));
-          }
-        } else {
-          decos.push(
-            Decoration.widget({
-              widget: new KvBreakInlineCharWidget("Расхождение в переносе/хвосте строки"),
-              side: 1,
-            }).range(bLine.to)
-          );
-        }
         decos.push(
           Decoration.widget({
-            widget: new KvRulerWidget(`${prefix} · ${tokStats} · C${col1}`, tier, baseTitle, false),
-            side: -1,
-          }).range(bLine.from)
+            widget: new KvBreakInlineCharWidget("Расхождение в переносе/хвосте строки"),
+            side: 1,
+          }).range(bLine.to)
         );
       }
     }
-  } else if (kv.mode === "full_hit" && doc.length > 0) {
+    decos.push(
+      Decoration.widget({
+        widget: new KvRulerWidget(`${prefix} · ${tokStats} · C${col1}`, tier, baseTitle, false),
+        side: -1,
+      }).range(bLine.from)
+    );
+    return;
+  }
+
+  if (kv.mode === "full_hit" && doc.length > 0) {
     const endFolded = isPosFolded(editorState, doc.length);
     const targetLine = endFolded ? doc.lineAt(endFolded.from) : doc.line(doc.lines);
     const tokStats = `${fmtNum(kv.matched_tokens)}/${fmtNum(kv.total_tokens || kv.matched_tokens)} ток`;
@@ -1176,46 +1553,146 @@ function buildStructuralDecorations(editorState, meta) {
       }).range(targetLine.from)
     );
   }
+}
 
-  // Ghost blocks for hidden/deleted items from previous turn or manual actions
+function pushGhostDecorations(decos, editorState, doc, meta, foldedSectionKeys, foldedBucketIds) {
   const ghosts = meta.ghostBlocks || [];
-  if (ghosts.length && doc.lines > 0) {
-    const subByThreadId = new Map();
-    for (const sub of meta.subBlocks || []) {
-      if (sub.threadItem && sub.threadItem.id) {
-        subByThreadId.set(String(sub.threadItem.id), sub);
-      }
-    }
-    const sec4 = (meta.sections || []).find((s) => s.key === "4_thread");
-    for (const g of ghosts) {
-      const beforeSub = g.anchor_before_id ? subByThreadId.get(String(g.anchor_before_id)) : null;
-      const afterSub = g.anchor_after_id ? subByThreadId.get(String(g.anchor_after_id)) : null;
-      let pos = null;
-      let side = 2;
-      if (beforeSub && beforeSub.startLine1 >= 1 && beforeSub.startLine1 <= doc.lines) {
-        pos = doc.line(beforeSub.startLine1).from;
-        side = -2;
-      } else if (afterSub && afterSub.endLine1 >= 1 && afterSub.endLine1 <= doc.lines) {
-        pos = doc.line(afterSub.endLine1).to;
-        side = 2;
-      } else if (sec4 && sec4.endLine1 >= 1 && sec4.endLine1 <= doc.lines) {
-        pos = doc.line(sec4.endLine1).to;
-        side = 2;
-      } else {
-        pos = doc.line(doc.lines).to;
-        side = 2;
-      }
-      if (pos === null || isPosFolded(editorState, pos)) continue;
-      decos.push(Decoration.widget({ widget: new GhostBlockWidget(g), side, block: true }).range(pos));
+  const sec4 = (meta.sections || []).find((s) => s.key === "4_thread");
+  if (!ghosts.length || doc.lines <= 0 || !sec4 || foldedSectionKeys.has("4_thread")) return;
+
+  const subByThreadId = new Map();
+  for (const sub of meta.subBlocks || []) {
+    if (sub.sectionKey === "4_thread" && sub.threadItem && sub.threadItem.id) {
+      subByThreadId.set(String(sub.threadItem.id), sub);
     }
   }
+  for (const g of ghosts) {
+    const beforeSub = g.anchor_before_id ? subByThreadId.get(String(g.anchor_before_id)) : null;
+    const afterSub = g.anchor_after_id ? subByThreadId.get(String(g.anchor_after_id)) : null;
+    let anchorLine1 = null;
+    let pos = null;
+    let side = 2;
+    if (beforeSub && beforeSub.startLine1 >= sec4.startLine1 && beforeSub.startLine1 <= sec4.endLine1 && beforeSub.startLine1 <= doc.lines) {
+      anchorLine1 = beforeSub.startLine1;
+      pos = doc.line(anchorLine1).from;
+      side = -2;
+    } else if (afterSub && afterSub.endLine1 >= sec4.startLine1 && afterSub.endLine1 <= sec4.endLine1 && afterSub.endLine1 <= doc.lines) {
+      anchorLine1 = afterSub.endLine1;
+      pos = doc.line(anchorLine1).to;
+      side = 2;
+    } else if (sec4.endLine1 >= 1 && sec4.endLine1 <= doc.lines) {
+      anchorLine1 = sec4.endLine1;
+      pos = doc.line(anchorLine1).to;
+      side = 2;
+    } else {
+      continue;
+    }
+    const anchorBkt = anchorLine1 !== null && meta.lineToBucket ? meta.lineToBucket.get(anchorLine1) : null;
+    const gLvl = Math.min(3, Math.max(0, Number(g.compression_level ?? 0)));
+    const sameLevelAsAnchor = anchorBkt ? anchorBkt.level === gLvl : true;
+    // Place deleted/hidden ghosts from a higher bucket level before the bucket header (side -6)
+    // while staying strictly below the <thread> block header (side -10).
+    if (beforeSub && anchorBkt && anchorLine1 === anchorBkt.startLine1 && !sameLevelAsAnchor) {
+      side = -6;
+    }
+    const targetBkt = sameLevelAsAnchor ? anchorBkt : (meta.bucketGroups || []).find((b) => b.level === gLvl) || null;
+    if (targetBkt && foldedBucketIds.has(targetBkt.blockId)) continue;
+    if (pos === null) continue;
+    const foldedAtPos = side !== -6 ? isPosFolded(editorState, pos) : null;
+    const isEndOfVisibleSubFold = Boolean(
+      foldedAtPos &&
+        side === 2 &&
+        foldedAtPos.to === pos &&
+        !(meta.hiddenFoldRanges && meta.hiddenFoldRanges.has(`${foldedAtPos.from}:${foldedAtPos.to}`))
+    );
+    if (foldedAtPos && !isEndOfVisibleSubFold) continue;
+    decos.push(Decoration.widget({ widget: new GhostBlockWidget(g), side, block: true }).range(pos));
+  }
+}
+
+function computeExpandedBucketMidLines(editorState, meta) {
+  const midMap = new Map();
+  if (!meta || !editorState.doc.lines) return midMap;
+  const doc = editorState.doc;
+  const folds = foldedRanges(editorState);
+
+  function isRangeFolded(foldFrom, foldTo) {
+    let yes = false;
+    folds.between(foldFrom, foldFrom, (from, to) => {
+      if (from === foldFrom && to === foldTo) {
+        yes = true;
+        return false;
+      }
+    });
+    return yes;
+  }
+
+  const { foldedSectionKeys, foldedBucketIds } = collectFoldedHierarchy(meta, isRangeFolded);
+  for (const bkt of meta.bucketGroups || []) {
+    if (foldedSectionKeys.has(bkt.sectionKey) || foldedBucketIds.has(bkt.blockId)) continue;
+    if (bkt.endLine1 <= bkt.startLine1) continue;
+    const maxLn = Math.min(doc.lines, bkt.endLine1);
+    const minLn = Math.max(1, bkt.startLine1);
+    if (maxLn <= minLn) continue;
+    const idealMid = Math.floor((minLn + maxLn) / 2);
+
+    const candidates = [idealMid];
+    const maxDelta = Math.max(idealMid - minLn, maxLn - idealMid);
+    for (let d = 1; d <= maxDelta; d++) {
+      if (idealMid + d <= maxLn) candidates.push(idealMid + d);
+      if (idealMid - d >= minLn) candidates.push(idealMid - d);
+    }
+
+    let chosen = null;
+    for (const ln1 of candidates) {
+      if (ln1 <= minLn) continue;
+      if (isPosFolded(editorState, doc.line(ln1).from)) continue;
+      if (!meta.foldByStartLine || !meta.foldByStartLine.has(ln1)) {
+        chosen = { level: bkt.level, hasFoldArrow: false };
+        midMap.set(ln1, chosen);
+        break;
+      }
+    }
+    if (!chosen) {
+      for (const ln1 of candidates) {
+        if (isPosFolded(editorState, doc.line(ln1).from)) continue;
+        chosen = { level: bkt.level, hasFoldArrow: Boolean(meta.foldByStartLine && meta.foldByStartLine.has(ln1)) };
+        midMap.set(ln1, chosen);
+        break;
+      }
+    }
+  }
+  return midMap;
+}
+
+function buildStructuralDecorations(editorState, meta) {
+  if (!meta) return Decoration.none;
+  const decos = [];
+  const doc = editorState.doc;
+  const folds = foldedRanges(editorState);
+
+  function isRangeFolded(foldFrom, foldTo) {
+    let yes = false;
+    folds.between(foldFrom, foldFrom, (from, to) => {
+      if (from === foldFrom && to === foldTo) {
+        yes = true;
+        return false;
+      }
+    });
+    return yes;
+  }
+
+  const foldState = collectFoldedHierarchy(meta, isRangeFolded);
+  pushSectionAndBlockDecorations(decos, editorState, doc, meta, foldState, isRangeFolded);
+  pushKvBreakDecorations(decos, editorState, doc, meta);
+  pushGhostDecorations(decos, editorState, doc, meta, foldState.foldedSectionKeys, foldState.foldedBucketIds);
 
   return Decoration.set(decos, true);
 }
 
 const frameMetaField = StateField.define({
   create() {
-    return { meta: null, decos: Decoration.none };
+    return { meta: null, decos: Decoration.none, bktMidLevels: new Map() };
   },
   update(val, tr) {
     let nextMeta = val.meta;
@@ -1232,9 +1709,43 @@ const frameMetaField = StateField.define({
     return {
       meta: nextMeta,
       decos: buildStructuralDecorations(tr.state, nextMeta),
+      bktMidLevels: computeExpandedBucketMidLines(tr.state, nextMeta),
     };
   },
   provide: (f) => EditorView.decorations.from(f, (v) => v.decos),
+});
+
+function buildActiveSubDecorations(editorState) {
+  const fVal = editorState.field(frameMetaField, false);
+  const meta = fVal && fVal.meta;
+  if (!meta || !editorState.doc.lines) return Decoration.none;
+  const head = Math.max(0, Math.min(editorState.doc.length, editorState.selection.main.head));
+  const curLine1 = editorState.doc.lineAt(head).number;
+  const sub = meta.lineToSubBlock && meta.lineToSubBlock.get(curLine1);
+  if (!sub) return Decoration.none;
+  const startLn = Math.max(1, sub.startLine1);
+  const endLn = Math.min(editorState.doc.lines, sub.endLine1);
+  if (startLn > endLn) return Decoration.none;
+  const decos = [];
+  for (let ln1 = startLn; ln1 <= endLn; ln1++) {
+    const ln = editorState.doc.line(ln1);
+    decos.push(Decoration.line({ class: "cm-sub-active" }).range(ln.from));
+  }
+  return Decoration.set(decos, true);
+}
+
+const activeSubBlockField = StateField.define({
+  create() {
+    return Decoration.none;
+  },
+  update(val, tr) {
+    const metaChanged = tr.effects.some(
+      (ef) => ef.is(setFrameMetaEffect) || ef.is(foldEffect) || ef.is(unfoldEffect)
+    );
+    if (!tr.selection && !tr.docChanged && !metaChanged) return val;
+    return buildActiveSubDecorations(tr.state);
+  },
+  provide: (f) => EditorView.decorations.from(f),
 });
 
 /* ── Fast Viewport Syntax Highlighting Plugin (12.5px) ── */
@@ -1458,8 +1969,65 @@ const kvGutterExtension = gutter({
     const st = getLineKvState(meta, lineNum1);
     return KV_MARKERS[st] || KV_MARKERS.none;
   },
+  lineMarkerChange(update) {
+    return update.transactions.some((tr) =>
+      tr.effects.some((ef) => ef.is(setFrameMetaEffect) || ef.is(foldEffect) || ef.is(unfoldEffect))
+    );
+  },
   initialSpacer() {
     return KV_MARKERS.none;
+  },
+});
+
+class BktGutterMarker extends GutterMarker {
+  constructor(level, hasFoldArrow) {
+    super();
+    this.level = level;
+    this.hasFoldArrow = Boolean(hasFoldArrow);
+  }
+
+  eq(other) {
+    return other instanceof BktGutterMarker && other.level === this.level && other.hasFoldArrow === this.hasFoldArrow;
+  }
+
+  toDOM() {
+    return el(
+      "span",
+      {
+        class: `cm-bkt-gutter-tag bkt-b${this.level}${this.hasFoldArrow ? " has-fold-arrow" : ""}`,
+        "aria-hidden": "true",
+      },
+      `B${this.level}`
+    );
+  }
+}
+
+const BKT_GUTTER_MARKERS = {
+  "0:0": new BktGutterMarker(0, false),
+  "1:0": new BktGutterMarker(1, false),
+  "2:0": new BktGutterMarker(2, false),
+  "3:0": new BktGutterMarker(3, false),
+  "0:1": new BktGutterMarker(0, true),
+  "1:1": new BktGutterMarker(1, true),
+  "2:1": new BktGutterMarker(2, true),
+  "3:1": new BktGutterMarker(3, true),
+};
+
+const bktGutterExtension = gutter({
+  class: "cm-bkt-gutter",
+  lineMarker(view, line) {
+    const fVal = view.state.field(frameMetaField, false);
+    const midLevels = fVal && fVal.bktMidLevels;
+    if (!midLevels || !midLevels.size) return null;
+    const lineNum1 = view.state.doc.lineAt(line.from).number;
+    const info = midLevels.get(lineNum1);
+    if (!info) return null;
+    return BKT_GUTTER_MARKERS[`${info.level}:${info.hasFoldArrow ? 1 : 0}`] || null;
+  },
+  lineMarkerChange(update) {
+    return update.transactions.some((tr) =>
+      tr.effects.some((ef) => ef.is(setFrameMetaEffect) || ef.is(foldEffect) || ef.is(unfoldEffect))
+    );
   },
 });
 
@@ -1474,20 +2042,68 @@ const contextFoldService = foldService.of((editorState, lineStart) => {
   return { from: entry.foldFrom, to: entry.foldTo };
 });
 
+function hasFoldedAncestor(blockId, meta) {
+  if (!meta || !blockId) return false;
+  let cur = meta.foldBlockById.get(blockId);
+  const seen = new Set();
+  while (cur && cur.parentId) {
+    if (seen.has(cur.parentId)) break;
+    seen.add(cur.parentId);
+    if (state.foldedBlocks.has(cur.parentId)) return true;
+    cur = meta.foldBlockById.get(cur.parentId);
+  }
+  return false;
+}
+
 function syncFoldedBlocksFromEditor(editorState, meta) {
-  if (!meta || state.isSyncingFolds) return;
+  if (!meta || state.isSyncingFolds) return false;
   const folds = foldedRanges(editorState);
   const activeRanges = new Set();
   folds.between(0, editorState.doc.length, (from, to) => {
     activeRanges.add(`${from}:${to}`);
   });
+  const justUnfolded = new Set();
+  let needsRestoreChildren = false;
   for (const blk of meta.foldBlocks) {
-    if (activeRanges.has(`${blk.foldFrom}:${blk.foldTo}`)) {
+    if (hasFoldedAncestor(blk.blockId, meta)) {
+      continue;
+    }
+    let ancId = blk.parentId;
+    let underJustUnfolded = false;
+    while (ancId) {
+      if (justUnfolded.has(ancId)) {
+        underJustUnfolded = true;
+        break;
+      }
+      const anc = meta.foldBlockById.get(ancId);
+      ancId = anc ? anc.parentId : null;
+    }
+    if (underJustUnfolded) {
+      if (state.foldedBlocks.has(blk.blockId) && !activeRanges.has(`${blk.foldFrom}:${blk.foldTo}`)) {
+        needsRestoreChildren = true;
+      }
+      continue;
+    }
+
+    const isNowFolded = activeRanges.has(`${blk.foldFrom}:${blk.foldTo}`);
+    const wasFolded = state.foldedBlocks.has(blk.blockId);
+    if (blk.kind === "section" && !wasFolded && isNowFolded) {
+      const secKey = blk.blockId.slice(4);
+      const ownedByChildBucket = (meta.bucketGroups || []).some(
+        (b) => b.sectionKey === secKey && b.foldFrom === blk.foldFrom && b.foldTo === blk.foldTo && state.foldedBlocks.has(b.blockId)
+      );
+      if (ownedByChildBucket) continue;
+    }
+    if (isNowFolded) {
       state.foldedBlocks.add(blk.blockId);
     } else {
       state.foldedBlocks.delete(blk.blockId);
+      if (wasFolded) {
+        justUnfolded.add(blk.blockId);
+      }
     }
   }
+  return needsRestoreChildren;
 }
 
 function applySavedFoldsToEditor() {
@@ -1500,14 +2116,28 @@ function applySavedFoldsToEditor() {
     });
     const unfoldEffects = currentFolds.map((r) => unfoldEffect.of(r));
 
-    const foldEffects = [];
-    const seenFrom = new Set();
+    const rawRanges = [];
     for (const blk of state.meta.foldBlocks) {
-      if (state.foldedBlocks.has(blk.blockId) && !seenFrom.has(blk.foldFrom)) {
-        seenFrom.add(blk.foldFrom);
-        foldEffects.push(foldEffect.of({ from: blk.foldFrom, to: blk.foldTo }));
+      if (
+        state.foldedBlocks.has(blk.blockId) &&
+        !hasFoldedAncestor(blk.blockId, state.meta) &&
+        blk.foldTo > blk.foldFrom
+      ) {
+        rawRanges.push({ from: blk.foldFrom, to: blk.foldTo });
       }
     }
+    rawRanges.sort((a, b) => a.from - b.from || b.to - a.to);
+
+    const dedupedRanges = [];
+    let maxTo = -1;
+    for (const r of rawRanges) {
+      if (r.from < maxTo) continue;
+      if (dedupedRanges.length && dedupedRanges[dedupedRanges.length - 1].from === r.from) continue;
+      dedupedRanges.push(r);
+      maxTo = r.to;
+    }
+
+    const foldEffects = dedupedRanges.map((r) => foldEffect.of(r));
     const allEffects = [...unfoldEffects, ...foldEffects];
     if (allEffects.length) {
       editorView.dispatch({ effects: allEffects });
@@ -1522,24 +2152,12 @@ function toggleFoldById(blockId) {
   if (!editorView || !state.meta || !blockId) return;
   const blk = state.meta.foldBlockById.get(blockId);
   if (!blk) return;
-
-  const folds = foldedRanges(editorView.state);
-  let existing = null;
-  folds.between(blk.foldFrom, blk.foldTo, (from, to) => {
-    if (from === blk.foldFrom && to === blk.foldTo) {
-      existing = { from, to };
-      return false;
-    }
-  });
-
-  if (existing) {
+  if (state.foldedBlocks.has(blockId)) {
     state.foldedBlocks.delete(blockId);
-    editorView.dispatch({ effects: unfoldEffect.of(existing) });
   } else {
     state.foldedBlocks.add(blockId);
-    editorView.dispatch({ effects: foldEffect.of({ from: blk.foldFrom, to: blk.foldTo }) });
   }
-  editorView.requestMeasure();
+  applySavedFoldsToEditor();
   focusEditor();
 }
 
@@ -1556,23 +2174,34 @@ function toggleFoldAtCaret() {
     return false;
   });
   if (foldedHere) {
+    const matchedBlk =
+      state.meta.foldBlocks.find(
+        (b) => b.foldFrom === foldedHere.from && b.foldTo === foldedHere.to && state.foldedBlocks.has(b.blockId)
+      ) ||
+      state.meta.foldBlocks.find((b) => b.foldFrom === foldedHere.from && b.foldTo === foldedHere.to);
+    if (matchedBlk) {
+      toggleFoldById(matchedBlk.blockId);
+      return true;
+    }
     editorView.dispatch({ effects: unfoldEffect.of(foldedHere) });
-    syncFoldedBlocksFromEditor(editorView.state, state.meta);
+    const restoreChildren = syncFoldedBlocksFromEditor(editorView.state, state.meta);
+    if (restoreChildren) queueMicrotask(() => applySavedFoldsToEditor());
     editorView.requestMeasure();
     return true;
   }
 
-  // Prefer sub-block if cursor is on its header or inside it, otherwise section
+  // Prefer sub-block -> bucket -> section
   const sub = state.meta.lineToSubBlock.get(line.number);
-  if (sub && sub.foldable && (line.number === sub.startLine1 || !state.meta.lineToSection.get(line.number)?.foldable)) {
-    toggleFoldById(sub.blockId);
-    return true;
-  }
-  const sec = state.meta.lineToSection.get(line.number);
   if (sub && sub.foldable) {
     toggleFoldById(sub.blockId);
     return true;
   }
+  const bkt = state.meta.lineToBucket && state.meta.lineToBucket.get(line.number);
+  if (bkt && bkt.foldable) {
+    toggleFoldById(bkt.blockId);
+    return true;
+  }
+  const sec = state.meta.lineToSection.get(line.number);
   if (sec && sec.foldable) {
     toggleFoldById(sec.blockId);
     return true;
@@ -1582,23 +2211,25 @@ function toggleFoldAtCaret() {
 
 function toggleFoldAllSections() {
   if (!editorView || !state.meta) return;
-  const sections = state.meta.sections.filter((s) => s.foldable);
-  if (!sections.length) return;
-  const folds = foldedRanges(editorView.state);
-  let hasAnyFold = false;
-  folds.between(0, editorView.state.doc.length, () => {
-    hasAnyFold = true;
-    return false;
-  });
-
-  if (hasAnyFold) {
-    unfoldAll(editorView);
-    state.foldedBlocks.clear();
-  } else {
-    foldAll(editorView);
-    syncFoldedBlocksFromEditor(editorView.state, state.meta);
+  const targetIds = [];
+  for (const sec of state.meta.sections) {
+    if (sec.foldable && !MANUAL_ONLY_SECTIONS.has(sec.key)) {
+      targetIds.push(sec.blockId);
+    }
   }
-  editorView.requestMeasure();
+  for (const bkt of state.meta.bucketGroups || []) {
+    if (bkt.foldable) {
+      targetIds.push(bkt.blockId);
+    }
+  }
+  if (!targetIds.length) return;
+  const anyFolded = targetIds.some((id) => state.foldedBlocks.has(id));
+  if (anyFolded) {
+    for (const id of targetIds) state.foldedBlocks.delete(id);
+  } else {
+    for (const id of targetIds) state.foldedBlocks.add(id);
+  }
+  applySavedFoldsToEditor();
   focusEditor();
 }
 
@@ -1629,16 +2260,15 @@ function jumpToSectionStep(dir) {
 
 function unfoldContainingPos(pos) {
   if (!editorView || !state.meta) return;
-  const folds = foldedRanges(editorView.state);
-  const toUnfold = [];
-  folds.between(0, editorView.state.doc.length, (from, to) => {
-    if (pos >= from && pos <= to) {
-      toUnfold.push({ from, to });
+  let changed = false;
+  for (const blk of state.meta.foldBlocks) {
+    if (state.foldedBlocks.has(blk.blockId) && pos >= blk.foldFrom && pos <= blk.foldTo) {
+      state.foldedBlocks.delete(blk.blockId);
+      changed = true;
     }
-  });
-  if (toUnfold.length) {
-    editorView.dispatch({ effects: toUnfold.map((r) => unfoldEffect.of(r)) });
-    syncFoldedBlocksFromEditor(editorView.state, state.meta);
+  }
+  if (changed) {
+    applySavedFoldsToEditor();
   }
 }
 
@@ -1727,6 +2357,35 @@ function moveCaretLines(deltaLines) {
 }
 
 /* ── Editor initialization & sync ── */
+function createReadOnlyEditorBaseExts() {
+  return [
+    EditorState.readOnly.of(true),
+    EditorView.contentAttributes.of({ draggable: "false" }),
+    EditorView.domEventHandlers({
+      dragstart(ev) {
+        ev.preventDefault();
+        return true;
+      },
+      mousedown(ev, view) {
+        if (ev.button !== 0 || ev.detail !== 1 || ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return false;
+        const sel = view.state.selection.main;
+        if (sel.empty) return false;
+        const pos = view.posAtCoords({ x: ev.clientX, y: ev.clientY });
+        if (pos !== null && pos >= sel.from && pos <= sel.to) {
+          view.dispatch({ selection: { anchor: pos } });
+        }
+        return false;
+      },
+    }),
+    EditorView.lineWrapping,
+    lineNumbers(),
+    syntaxHighlightExtension,
+    search({ top: true }),
+    highlightSelectionMatches(),
+    keymap.of([...searchKeymap, ...defaultKeymap]),
+  ];
+}
+
 function createContextEditor(host) {
   const customKeymap = keymap.of([
     {
@@ -1761,44 +2420,34 @@ function createContextEditor(host) {
   ]);
 
   const extensions = [
-    EditorState.readOnly.of(true),
-    EditorView.contentAttributes.of({ draggable: "false" }),
-    EditorView.domEventHandlers({
-      dragstart(ev) {
-        ev.preventDefault();
-        return true;
-      },
-      mousedown(ev, view) {
-        if (ev.button !== 0 || ev.detail !== 1 || ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return false;
-        const sel = view.state.selection.main;
-        if (sel.empty) return false;
-        const pos = view.posAtCoords({ x: ev.clientX, y: ev.clientY });
-        if (pos !== null && pos >= sel.from && pos <= sel.to) {
-          view.dispatch({ selection: { anchor: pos } });
-        }
-        return false;
-      },
-    }),
-    EditorView.lineWrapping,
+    kvGutterExtension,
     drawSelection(),
     highlightActiveLine(),
     highlightActiveLineGutter(),
-    kvGutterExtension,
-    lineNumbers(),
+    customKeymap,
+    ...createReadOnlyEditorBaseExts(),
     foldGutter({
       markerDOM(open) {
-        return el("span", { class: "cm-fold-icon", title: open ? "Свернуть (Space)" : "Развернуть (Space)" }, open ? "▾" : "▸");
+        return el("span", { class: "cm-fold-icon", title: open ? "Свернуть (Space)" : "Развернуть (Space)" }, mkFoldTriangleSvg(open, 12));
       },
     }),
+    bktGutterExtension,
     codeFolding({
-      placeholderDOM(view, onclick, range) {
-        let label = "… (свёрнуто)";
-        if (range && range.from !== undefined && range.to !== undefined) {
-          const fromLn = view.state.doc.lineAt(range.from).number;
-          const toLn = view.state.doc.lineAt(range.to).number;
-          const cnt = Math.max(1, toLn - fromLn);
-          label = `… (${cnt} стр, свёрнуто)`;
+      preparePlaceholder(editorState, range) {
+        const meta = state.meta;
+        if (meta && meta.hiddenFoldRanges && meta.hiddenFoldRanges.has(`${range.from}:${range.to}`)) {
+          return "hidden";
         }
+        const fromLn = editorState.doc.lineAt(Math.min(range.from, editorState.doc.length)).number;
+        const toLn = editorState.doc.lineAt(Math.min(range.to, editorState.doc.length)).number;
+        return String(Math.max(0, toLn - fromLn));
+      },
+      placeholderDOM(view, onclick, prepared) {
+        if (prepared === "hidden") {
+          return el("span", { class: "cm-foldPlaceholder-sec", "aria-hidden": "true" });
+        }
+        const cnt = Number(prepared || 0);
+        const label = cnt > 0 ? `… (${cnt} стр, свёрнуто)` : "… (свёрнуто)";
         const span = el(
           "span",
           {
@@ -1815,14 +2464,13 @@ function createContextEditor(host) {
     }),
     contextFoldService,
     frameMetaField,
-    syntaxHighlightExtension,
-    search({ top: true }),
-    highlightSelectionMatches(),
-    customKeymap,
-    keymap.of([...searchKeymap, ...defaultKeymap]),
+    activeSubBlockField,
     EditorView.updateListener.of((update) => {
       if (update.transactions.some((tr) => tr.effects.some((ef) => ef.is(foldEffect) || ef.is(unfoldEffect)))) {
-        syncFoldedBlocksFromEditor(update.state, state.meta);
+        const restoreChildren = syncFoldedBlocksFromEditor(update.state, state.meta);
+        if (restoreChildren) {
+          queueMicrotask(() => applySavedFoldsToEditor());
+        }
       }
       if (update.selectionSet || update.docChanged) {
         renderCaretBar();
@@ -1925,6 +2573,7 @@ function applyFramePayload(data) {
   // Auto-collapse very large (>300 lines) sections only the very first time they appear in this session view
   if (!state.hasRenderedOnce) {
     for (const sec of state.meta.sections) {
+      if (MANUAL_ONLY_SECTIONS.has(sec.key)) continue;
       if (AUTO_COLLAPSE_KEYS.has(sec.key) || sec.lineCount > 300) {
         state.foldedBlocks.add(sec.blockId);
       }
@@ -1986,6 +2635,7 @@ function switchSession(sid, opts = {}) {
   state.selectedDiff = null;
   state.compareSeq = null;
   state.compareData = null;
+  resetHiddenState();
   state.hasRenderedOnce = false;
   state.foldedBlocks = new Set(Array.from(AUTO_COLLAPSE_KEYS, (k) => `sec:${k}`));
   syncUrl(opts.pushHistory !== false);
@@ -2079,23 +2729,6 @@ function renderCaretBar() {
   loc.textContent = parts.join(" · ");
 
   acts.textContent = "";
-  const targetFoldId =
-    (ctx.subBlock && ctx.subBlock.foldable && ctx.subBlock.blockId) ||
-    (ctx.section && ctx.section.foldable && ctx.section.blockId) ||
-    "";
-  if (targetFoldId) {
-    acts.append(
-      mkBtn(
-        {
-          class: "ctx-btn ctx-btn-xs",
-          onClick: () => toggleFoldById(targetFoldId),
-        },
-        "📂",
-        "Свернуть",
-        "Space"
-      )
-    );
-  }
 
   if (ctx.slot) {
     const sl = ctx.slot;
@@ -2197,25 +2830,6 @@ function renderCaretBar() {
       ].filter(Boolean)
     );
   }
-
-  if (ctx.sectionKey || ctx.slot || ctx.threadItem) {
-    acts.append(
-      mkBtn(
-        {
-          class: "ctx-btn ctx-btn-xs",
-          title: "Открыть чистый текстовый срез (/sam/context/text) (r)",
-          onClick: () => openRawSliceModal(ctx),
-        },
-        "📄",
-        "Чистый текст",
-        "r"
-      )
-    );
-  }
-  acts.append(
-    mkBtn({ class: "ctx-btn ctx-btn-xs ctx-btn-amber", onClick: jumpToKvBreak }, "⚡", "KV-BREAK", "b"),
-    mkBtn({ class: "ctx-btn ctx-btn-xs", onClick: toggleFoldAllSections }, "↕️", "Все секции", "z")
-  );
 }
 
 /* ── Confirmation Bar ── */
@@ -2287,6 +2901,62 @@ function formatCompareStats(chunks, beforeText, afterText) {
   return `${chunks.length} изм. · +${addedLines} -${removedLines} стр`;
 }
 
+function buildCompareLabelsBar(data, sideBySide) {
+  const rawBefore = String(data.before_label || "база").trim();
+  const rawAfter = String(data.after_label || "кадр").trim();
+  const beforeLabelText = /^До\b/i.test(rawBefore) ? `− ${rawBefore}` : `− До: ${rawBefore}`;
+  const afterLabelText = /^После\b/i.test(rawAfter) ? `+ ${rawAfter}` : `+ После: ${rawAfter}`;
+
+  const labelsBar = el("div", { class: `ctx-compare-labels ${sideBySide ? "side" : "unified"}` });
+  labelsBar.append(
+    el("span", { class: "ctx-compare-label before" }, beforeLabelText),
+    el("span", { class: "ctx-compare-label after" }, afterLabelText)
+  );
+  return labelsBar;
+}
+
+function mountCompareEditor(host, beforeText, afterText, labelsBar, sideBySide, collapseCfg) {
+  const sharedExts = createReadOnlyEditorBaseExts();
+  if (sideBySide) {
+    const mv = new MergeView({
+      a: { doc: beforeText, extensions: sharedExts },
+      b: { doc: afterText, extensions: sharedExts },
+      parent: host,
+      gutter: true,
+      highlightChanges: true,
+      collapseUnchanged: collapseCfg,
+    });
+    if (mv.dom) {
+      mv.dom.prepend(labelsBar);
+    } else {
+      host.prepend(labelsBar);
+    }
+    state.compareInstance = mv;
+    return (getChunks(mv.b.state) && getChunks(mv.b.state).chunks) || mv.chunks || [];
+  }
+
+  host.append(labelsBar);
+  const uv = new EditorView({
+    state: EditorState.create({
+      doc: afterText,
+      extensions: [
+        ...sharedExts,
+        unifiedMergeView({
+          original: beforeText,
+          gutter: true,
+          highlightChanges: true,
+          mergeControls: false,
+          collapseUnchanged: collapseCfg,
+        }),
+      ],
+    }),
+    parent: host,
+  });
+  state.compareInstance = uv;
+  const ch = getChunks(uv.state);
+  return (ch && ch.chunks) || [];
+}
+
 function renderCompareView() {
   const host = $("ctx-compare-host");
   const statsEl = $("compare-stats");
@@ -2304,74 +2974,8 @@ function renderCompareView() {
   const collapse = Boolean($("compare-collapse") && $("compare-collapse").checked);
   const collapseCfg = collapse ? { margin: 3, minSize: 4 } : undefined;
   const sideBySide = window.innerWidth >= 860;
-
-  const labelsBar = el("div", { class: `ctx-compare-labels ${sideBySide ? "side" : "unified"}` });
-  labelsBar.append(
-    el("span", { class: "ctx-compare-label before" }, `− До: ${data.before_label || "база"}`),
-    el("span", { class: "ctx-compare-label after" }, `+ После: ${data.after_label || "кадр"}`)
-  );
-  host.append(labelsBar);
-
-  const sharedExts = [
-    EditorState.readOnly.of(true),
-    EditorView.contentAttributes.of({ draggable: "false" }),
-    EditorView.domEventHandlers({
-      dragstart(ev) {
-        ev.preventDefault();
-        return true;
-      },
-      mousedown(ev, view) {
-        if (ev.button !== 0 || ev.detail !== 1 || ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return false;
-        const sel = view.state.selection.main;
-        if (sel.empty) return false;
-        const pos = view.posAtCoords({ x: ev.clientX, y: ev.clientY });
-        if (pos !== null && pos >= sel.from && pos <= sel.to) {
-          view.dispatch({ selection: { anchor: pos } });
-        }
-        return false;
-      },
-    }),
-    EditorView.lineWrapping,
-    lineNumbers(),
-    syntaxHighlightExtension,
-    search({ top: true }),
-    highlightSelectionMatches(),
-    keymap.of([...searchKeymap, ...defaultKeymap]),
-  ];
-
-  let chunks = [];
-  if (sideBySide) {
-    const mv = new MergeView({
-      a: { doc: beforeText, extensions: sharedExts },
-      b: { doc: afterText, extensions: sharedExts },
-      parent: host,
-      gutter: true,
-      highlightChanges: true,
-      collapseUnchanged: collapseCfg,
-    });
-    state.compareInstance = mv;
-    chunks = (getChunks(mv.b.state) && getChunks(mv.b.state).chunks) || mv.chunks || [];
-  } else {
-    const uv = new EditorView({
-      state: EditorState.create({
-        doc: afterText,
-        extensions: [
-          ...sharedExts,
-          unifiedMergeView({
-            original: beforeText,
-            gutter: true,
-            highlightChanges: true,
-            mergeControls: false,
-            collapseUnchanged: collapseCfg,
-          }),
-        ],
-      }),
-      parent: host,
-    });
-    state.compareInstance = uv;
-    const ch = getChunks(uv.state);
-    chunks = (ch && ch.chunks) || [];
-  }
+  const labelsBar = buildCompareLabelsBar(data, sideBySide);
+  const chunks = mountCompareEditor(host, beforeText, afterText, labelsBar, sideBySide, collapseCfg);
 
   if (statsEl) {
     statsEl.textContent = formatCompareStats(chunks, beforeText, afterText);
@@ -2379,15 +2983,21 @@ function renderCompareView() {
 }
 
 async function loadAndRenderCompare(seq, silent) {
-  state.compareSeq = seq !== undefined && seq !== null && Number(seq) > 0 ? Number(seq) : null;
+  const reqSession = state.session;
+  const reqSeq = seq !== undefined && seq !== null && Number(seq) > 0 ? Number(seq) : null;
+  state.compareSeq = reqSeq;
   renderCompareSelect();
-  const qs = new URLSearchParams({ session: state.session });
-  if (state.compareSeq !== null) qs.set("seq", String(state.compareSeq));
+  const qs = new URLSearchParams({ session: reqSession });
+  if (reqSeq !== null) qs.set("seq", String(reqSeq));
   try {
-    state.compareData = await apiJson(`/sam/context/compare?${qs.toString()}`);
+    const data = await apiJson(`/sam/context/compare?${qs.toString()}`);
+    if (state.session !== reqSession || state.compareSeq !== reqSeq) return;
+    state.compareData = data;
     if (state.compareOpen) renderCompareView();
   } catch (err) {
-    if (!silent) toast(`Ошибка сравнения До/После: ${err.message}`, "error");
+    if (!silent && state.session === reqSession && state.compareSeq === reqSeq) {
+      toast(`Ошибка сравнения До/После: ${err.message}`, "error");
+    }
   }
 }
 
@@ -2395,9 +3005,11 @@ function setCompareOpen(open, seq) {
   state.compareOpen = Boolean(open);
   const docWrap = $("ctx-doc-wrap");
   const cmpWrap = $("ctx-compare-wrap");
+  const caretBar = $("ctx-caret-bar");
   const cmpBtn = $("btn-compare");
   if (docWrap) docWrap.hidden = state.compareOpen;
   if (cmpWrap) cmpWrap.hidden = !state.compareOpen;
+  if (caretBar) caretBar.hidden = state.compareOpen;
   if (cmpBtn) {
     cmpBtn.setAttribute("aria-pressed", state.compareOpen ? "true" : "false");
     cmpBtn.classList.toggle("ctx-btn-ice", state.compareOpen);
@@ -2418,6 +3030,26 @@ function setCompareOpen(open, seq) {
 }
 
 /* ── Side Inspector Panel (SAMShell sidebar or fallback) ── */
+function getInspectorPanelNode() {
+  return inspectorPanelNode || $("ctx-panel-root");
+}
+
+function panelEl(id) {
+  const direct = $(id);
+  if (direct) return direct;
+  const root = getInspectorPanelNode();
+  return root ? root.querySelector(`#${id}`) : null;
+}
+
+function parkInspectorPanelNode() {
+  const node = getInspectorPanelNode();
+  if (!node) return;
+  node.hidden = true;
+  if (inspectorHomeParent && node.parentNode !== inspectorHomeParent) {
+    inspectorHomeParent.append(node);
+  }
+}
+
 function isNativePanelOpen() {
   return document.body.classList.contains("nav-open") || document.body.classList.contains("wide");
 }
@@ -2445,22 +3077,36 @@ function syncDrawerToggleBtn() {
 
 function setDrawerOpen(open) {
   const wantOpen = Boolean(open);
-  const panelRoot = $("ctx-panel-root");
+  const panelRoot = getInspectorPanelNode();
+  if (!panelRoot) return;
   if (window.SAMShell && window.SAMShell.enabled) {
     if (wantOpen) {
-      if (panelRoot) {
+      if (isDrawerOpen() && panelRoot.parentNode && panelRoot.parentNode.id === "side-body") {
         panelRoot.hidden = false;
-        panelRoot.classList.remove("is-fallback");
+        renderDrawer();
+        syncDrawerToggleBtn();
+        return;
+      }
+      panelRoot.hidden = false;
+      panelRoot.classList.remove("is-fallback");
+      isOpeningNativePanel = true;
+      try {
+        window.SAMShell.openPanel({
+          title: "Инспектор контекста",
+          node: panelRoot,
+          onClose: () => {
+            if (isOpeningNativePanel) return;
+            state.drawerOpen = false;
+            parkInspectorPanelNode();
+            syncDrawerToggleBtn();
+          },
+        });
+      } finally {
+        isOpeningNativePanel = false;
       }
       state.drawerOpen = true;
-      window.SAMShell.openPanel({
-        title: "Инспектор контекста",
-        node: panelRoot,
-        onClose: () => {
-          state.drawerOpen = false;
-          syncDrawerToggleBtn();
-        },
-      });
+      panelRoot.hidden = false;
+      renderDrawer();
       if (typeof window.setNav === "function" && !document.body.classList.contains("wide")) {
         window.setNav(true);
       }
@@ -2468,6 +3114,7 @@ function setDrawerOpen(open) {
     } else {
       state.drawerOpen = false;
       window.SAMShell.closePanel();
+      parkInspectorPanelNode();
       if (typeof window.setNav === "function") {
         window.setNav(false);
       }
@@ -2476,16 +3123,20 @@ function setDrawerOpen(open) {
     return;
   }
   state.drawerOpen = wantOpen;
-  if (panelRoot) {
-    panelRoot.classList.add("is-fallback");
-    panelRoot.hidden = !state.drawerOpen;
+  if (inspectorHomeParent && panelRoot.parentNode !== inspectorHomeParent) {
+    inspectorHomeParent.append(panelRoot);
   }
+  panelRoot.classList.add("is-fallback");
+  panelRoot.hidden = !state.drawerOpen;
+  if (state.drawerOpen) renderDrawer();
   syncDrawerToggleBtn();
 }
 
 function initNativeShellPanel() {
   const panelRoot = $("ctx-panel-root");
   if (!panelRoot) return;
+  inspectorPanelNode = panelRoot;
+  inspectorHomeParent = panelRoot.parentNode;
   if (window.SAMShell && window.SAMShell.enabled) {
     panelRoot.hidden = true;
     panelRoot.classList.remove("is-fallback");
@@ -2509,6 +3160,7 @@ function initNativeShellPanel() {
       if (!isNativePanelOpen() && state.drawerOpen) {
         state.drawerOpen = false;
         window.SAMShell.closePanel();
+        parkInspectorPanelNode();
       }
       syncDrawerToggleBtn();
     });
@@ -2526,54 +3178,66 @@ function activateTab(tabName, moveFocus) {
   if (!isDrawerOpen()) setDrawerOpen(true);
   renderDrawer();
   if (moveFocus) {
-    const btn = document.querySelector(`.ctx-tab[data-tab="${tabName}"]`);
+    const panelRoot = getInspectorPanelNode();
+    const btn = (panelRoot || document).querySelector(`.ctx-tab[data-tab="${tabName}"]`);
     if (btn) btn.focus();
   }
 }
 
 function renderDrawer() {
   const p = state.payload;
-  if (!p) return;
+  const panelRoot = getInspectorPanelNode();
+  if (!p || !panelRoot) return;
   const frame = p.frame || {};
   const board = frame.board || {};
   const thread = frame.thread || {};
-  const dropped = frame.dropped || {};
   const trail = p.trail || {};
+  const currentGhosts = Array.isArray(frame.ghost_blocks) ? frame.ghost_blocks : [];
 
-  $("board-budget-text").textContent = `доска ${fmtNum(board.total_chars || 0)}/${fmtNum(board.max_chars || 0)} зн`;
-  $("shield-meta").textContent = `Last N: ${thread.keep_recent ?? 6}`;
-  $("dropped-count").textContent = String((dropped.ignored || []).length + (dropped.archived_recent || []).length);
-  $("trail-count").textContent = String((trail.steps || []).length);
+  const budgetEl = panelEl("board-budget-text");
+  const shieldEl = panelEl("shield-meta");
+  const droppedCntEl = panelEl("dropped-count");
+  const trailCntEl = panelEl("trail-count");
+  if (budgetEl) budgetEl.textContent = `доска ${fmtNum(board.total_chars || 0)}/${fmtNum(board.max_chars || 0)} зн`;
+  if (shieldEl) shieldEl.textContent = `Last N: ${thread.keep_recent ?? 6}`;
+  if (droppedCntEl) droppedCntEl.textContent = String(currentGhosts.length);
+  if (trailCntEl) trailCntEl.textContent = String((trail.steps || []).length);
 
-  const strip = $("buckets-bars");
-  strip.textContent = "";
-  for (const b of thread.buckets || []) {
-    strip.append(
-      el(
-        "div",
-        { class: `ctx-bucket-chip ${b.overflow ? "overflow" : ""}` },
-        el("span", { class: "ctx-bucket-title" }, `B${b.level}`),
-        el("span", { class: "ctx-bucket-stat mono" }, `${b.msgs}/${b.max_msgs} · ${fmtNum(b.tokens)}т`)
-      )
-    );
+  const strip = panelEl("buckets-bars");
+  if (strip) {
+    strip.textContent = "";
+    for (const b of thread.buckets || []) {
+      strip.append(
+        el(
+          "div",
+          { class: `ctx-bucket-chip ${b.overflow ? "overflow" : ""}` },
+          el("span", { class: "ctx-bucket-title" }, `B${b.level}`),
+          el("span", { class: "ctx-bucket-stat mono" }, `${b.msgs}/${b.max_msgs} · ${fmtNum(b.tokens)}т`)
+        )
+      );
+    }
   }
 
-  document.querySelectorAll(".ctx-tab").forEach((btn) => {
+  panelRoot.querySelectorAll(".ctx-tab").forEach((btn) => {
     const active = btn.dataset.tab === state.activeTab;
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", active ? "true" : "false");
   });
-  $("tab-motivation").hidden = state.activeTab !== "motivation";
-  $("tab-dropped").hidden = state.activeTab !== "dropped";
-  $("tab-trail").hidden = state.activeTab !== "trail";
+  const tabMot = panelEl("tab-motivation");
+  const tabDrop = panelEl("tab-dropped");
+  const tabTrail = panelEl("tab-trail");
+  if (tabMot) tabMot.hidden = state.activeTab !== "motivation";
+  if (tabDrop) tabDrop.hidden = state.activeTab !== "dropped";
+  if (tabTrail) tabTrail.hidden = state.activeTab !== "trail";
 
   renderMotivationTab(frame);
-  renderDroppedTab(dropped);
+  renderDroppedTab(frame, trail);
   renderTrailTab(trail);
 }
 
 function renderMotivationTab(frame) {
-  const host = $("tab-motivation");
+  const host = panelEl("tab-motivation");
+  if (!host) return;
   host.textContent = "";
   const mot = frame.motivation || {};
   const board = frame.board || {};
@@ -2640,60 +3304,255 @@ function renderMotivationTab(frame) {
   host.append(thBox);
 }
 
-function renderDroppedTab(dropped) {
-  const host = $("tab-dropped");
+async function loadHiddenSnapshot(seq, page = 1) {
+  const reqSession = state.session;
+  const reqSeq = Number(seq);
+  const reqPage = Math.max(1, Number(page) || 1);
+  state.hiddenSeq = reqSeq;
+  state.hiddenPage = reqPage;
+  state.hiddenLoading = true;
+  state.hiddenError = null;
+  renderDrawer();
+  try {
+    const qs = new URLSearchParams({
+      session: reqSession,
+      seq: String(reqSeq),
+      page: String(reqPage),
+      page_size: String(state.hiddenPageSize),
+    });
+    const data = await apiJson(`/sam/context/hidden?${qs.toString()}`);
+    if (
+      state.session === reqSession &&
+      state.hiddenSeq !== null &&
+      Number(state.hiddenSeq) === reqSeq &&
+      data.session_id === reqSession
+    ) {
+      state.hiddenResponse = data;
+      state.hiddenPage = Number(data.page || reqPage);
+      state.hiddenError = null;
+    }
+  } catch (err) {
+    if (state.session === reqSession && state.hiddenSeq !== null && Number(state.hiddenSeq) === reqSeq) {
+      state.hiddenError = (err && err.message) || "ошибка загрузки";
+    }
+    toast(`Ошибка загрузки скрытых #${seq}: ${err.message}`, "error");
+  } finally {
+    if (state.session === reqSession && state.hiddenSeq !== null && Number(state.hiddenSeq) === reqSeq) {
+      state.hiddenLoading = false;
+    }
+    renderDrawer();
+  }
+}
+
+function resetHiddenState() {
+  state.hiddenSeq = null;
+  state.hiddenPage = 1;
+  state.hiddenResponse = null;
+  state.hiddenLoading = false;
+  state.hiddenError = null;
+}
+
+function resolveHiddenTabView(currentItems) {
+  if (state.hiddenSeq === null) {
+    const total = currentItems.length;
+    const totalPages = Math.max(1, Math.ceil(total / state.hiddenPageSize));
+    const page = Math.min(Math.max(1, state.hiddenPage), totalPages);
+    state.hiddenPage = page;
+    const items = currentItems.slice((page - 1) * state.hiddenPageSize, page * state.hiddenPageSize);
+    return { kind: "ready", items, total, page, totalPages };
+  }
+  if (state.hiddenLoading) {
+    return { kind: "loading" };
+  }
+  if (state.hiddenError) {
+    return { kind: "error", message: `Ошибка загрузки снимка #${state.hiddenSeq}: ${state.hiddenError}` };
+  }
+  const resp = state.hiddenResponse;
+  if (resp && Number(resp.seq) === Number(state.hiddenSeq) && resp.session_id === state.session) {
+    const items = Array.isArray(resp.items) ? resp.items : [];
+    const total = Number(resp.total ?? items.length);
+    const page = Math.max(1, Number(resp.page || state.hiddenPage));
+    const totalPages = Math.max(1, Number(resp.total_pages || Math.ceil(total / state.hiddenPageSize)));
+    return { kind: "ready", items, total, page, totalPages };
+  }
+  return { kind: "unloaded", message: `Данные снимка #${state.hiddenSeq} ещё не загружены` };
+}
+
+function renderHiddenNotice(host, title, btnLabel, onRetry, onReset) {
+  host.append(
+    el(
+      "div",
+      { class: "ctx-box" },
+      el("div", { class: "ctx-meta" }, title),
+      el(
+        "div",
+        { class: "ctx-inline-tools" },
+        el("button", { type: "button", class: "ctx-btn ctx-btn-xs ctx-btn-ice", onClick: onRetry }, btnLabel),
+        el("button", { type: "button", class: "ctx-btn ctx-btn-xs", onClick: onReset }, "Текущий снимок")
+      )
+    )
+  );
+}
+
+function renderHiddenItemsList(items) {
+  const list = el("div", { class: "ctx-hidden-list" });
+  for (const it of items) {
+    const isIgnored = it.status === "ignored";
+    const statusLabel = isIgnored ? "⊘ скрыто" : it.status === "archived" ? "📦 архив" : "✕ удалено";
+    const reasonText =
+      it.reason === "manual_inspector"
+        ? "вручную"
+        : it.ref_source === "last_llm_request"
+        ? "прошлый ход"
+        : it.reason || "скрыто";
+    const fullPreview = String(it.preview || it.content || "").trim();
+    const metaRow = el(
+      "div",
+      { class: "ctx-hidden-meta" },
+      el("span", { class: `cm-ghost-badge ${isIgnored ? "is-ignored" : "is-deleted"}` }, statusLabel),
+      el("span", { class: "cm-inlay-pin" }, `B${Number(it.compression_level ?? 0)}`),
+      it.id ? el("span", { class: "cm-inlay-id" }, String(it.id).slice(0, 10)) : null,
+      el("span", { class: "cm-inlay-meta" }, `[${it.role || "msg"}]`),
+      el("span", { class: "cm-inlay-stats" }, reasonText),
+      el("span", { class: "cm-inlay-stats" }, `${fmtNum(it.chars || 0)} зн`)
+    );
+    if (it.can_restore && state.hiddenSeq === null && it.id) {
+      metaRow.append(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "cm-ghost-restore",
+            title: "Вернуть блок в контекст треда",
+            onClick: () => runThreadAction("unignore", { session_id: state.session, ids: [it.id] }),
+          },
+          "Вернуть"
+        )
+      );
+    }
+    list.append(
+      el(
+        "div",
+        { class: `ctx-hidden-row ${isIgnored ? "is-ignored" : "is-deleted"}` },
+        metaRow,
+        el("div", { class: "ctx-hidden-preview", title: fullPreview }, fullPreview || "(без текста)")
+      )
+    );
+  }
+  return list;
+}
+
+function renderHiddenPager(page, totalPages) {
+  const goPage = (nextPage) => {
+    const clamped = Math.min(totalPages, Math.max(1, nextPage));
+    if (state.hiddenSeq === null) {
+      state.hiddenPage = clamped;
+      renderDrawer();
+    } else {
+      loadHiddenSnapshot(state.hiddenSeq, clamped);
+    }
+  };
+  return el(
+    "div",
+    { class: "ctx-hidden-pager" },
+    el(
+      "button",
+      {
+        type: "button",
+        class: "ctx-btn ctx-btn-xs",
+        disabled: page <= 1,
+        onClick: () => goPage(page - 1),
+      },
+      "← Пред"
+    ),
+    el("span", { class: "ctx-meta mono" }, `Стр ${page} из ${totalPages}`),
+    el(
+      "button",
+      {
+        type: "button",
+        class: "ctx-btn ctx-btn-xs",
+        disabled: page >= totalPages,
+        onClick: () => goPage(page + 1),
+      },
+      "След →"
+    )
+  );
+}
+
+function renderDroppedTab(frame, trail) {
+  const host = panelEl("tab-dropped");
+  if (!host) return;
   host.textContent = "";
 
-  const ignBox = el("div", { class: "ctx-box" }, el("h3", {}, `Игнорируемые (${(dropped.ignored || []).length})`));
-  if (!(dropped.ignored || []).length) {
-    ignBox.append(el("div", { class: "ctx-empty" }, "Нет скрытых записей"));
-  } else {
-    for (const it of dropped.ignored) {
-      ignBox.append(
-        el(
-          "div",
-          { class: "ctx-msg" },
-          el(
-            "div",
-            { class: "ctx-item-top" },
-            el("span", { class: "mono" }, `${it.role || "?"} · ${it.reason || "ignore"}`),
-            el(
-              "button",
-              {
-                type: "button",
-                class: "ctx-btn ctx-btn-xs ctx-btn-ice",
-                onClick: () => runThreadAction("unignore", { session_id: state.session, ids: [it.id] }),
-              },
-              "Вернуть"
-            )
-          ),
-          el("p", { class: "ctx-item-text" }, it.preview || it.content || "")
-        )
-      );
-    }
+  const currentItems = Array.isArray(frame.ghost_blocks)
+    ? frame.ghost_blocks
+    : Array.isArray(frame.dropped && frame.dropped.snapshot_hidden)
+    ? frame.dropped.snapshot_hidden
+    : [];
+  const steps = (trail && trail.steps) || [];
+
+  const resetToLive = () => {
+    resetHiddenState();
+    renderDrawer();
+  };
+
+  const sel = el("select", {
+    class: "filter-sel mono-inp",
+    "aria-label": "Снимок для просмотра скрытых блоков",
+    onChange: (ev) => {
+      const val = ev.target.value;
+      if (val === "live") {
+        resetToLive();
+      } else {
+        loadHiddenSnapshot(Number(val), 1);
+      }
+    },
+  });
+  const liveOpt = el("option", { value: "live" }, `Текущий снимок (${currentItems.length})`);
+  if (state.hiddenSeq === null) liveOpt.selected = true;
+  sel.append(liveOpt);
+  for (const s of steps) {
+    const hc = s.hidden_count ?? 0;
+    const opt = el("option", { value: String(s.seq) }, `#${s.seq} · ${s.action} (${hc})`);
+    if (state.hiddenSeq !== null && Number(state.hiddenSeq) === Number(s.seq)) opt.selected = true;
+    sel.append(opt);
+  }
+  host.append(el("div", { class: "ctx-hidden-bar" }, sel));
+
+  const view = resolveHiddenTabView(currentItems);
+  if (view.kind === "loading") {
+    host.append(el("div", { class: "ctx-empty" }, `Загрузка снимка #${state.hiddenSeq}…`));
+    return;
+  }
+  if (view.kind === "error") {
+    renderHiddenNotice(host, view.message, "Повторить", () => loadHiddenSnapshot(state.hiddenSeq, state.hiddenPage), resetToLive);
+    return;
+  }
+  if (view.kind === "unloaded") {
+    renderHiddenNotice(host, view.message, "Загрузить", () => loadHiddenSnapshot(state.hiddenSeq, state.hiddenPage), resetToLive);
+    return;
   }
 
-  const archBox = el("div", { class: "ctx-box" }, el("h3", {}, `Архив (${(dropped.archived_recent || []).length})`));
-  if (!(dropped.archived_recent || []).length) {
-    archBox.append(el("div", { class: "ctx-empty" }, "Архив пуст"));
-  } else {
-    for (const a of dropped.archived_recent) {
-      archBox.append(
-        el(
-          "div",
-          { class: "ctx-msg" },
-          el("div", { class: "ctx-item-top" }, el("span", { class: "mono" }, `${a.role || "?"} · ${a.reason || "архив"}`), el("span", { class: "ctx-meta mono" }, `${a.chars} зн`)),
-          el("p", { class: "ctx-item-text" }, a.preview || a.content || "")
-        )
-      );
-    }
+  if (!view.items.length) {
+    host.append(
+      el(
+        "div",
+        { class: "ctx-empty" },
+        state.hiddenSeq === null ? "Нет скрытых или удалённых блоков в текущем снимке" : `В снимке #${state.hiddenSeq} нет скрытых блоков`
+      )
+    );
+    return;
   }
 
-  host.append(ignBox, archBox);
+  host.append(renderHiddenItemsList(view.items));
+  if (view.totalPages > 1) {
+    host.append(renderHiddenPager(view.page, view.totalPages));
+  }
 }
 
 function renderTrailTab(trail) {
-  const host = $("tab-trail");
+  const host = panelEl("tab-trail");
+  if (!host) return;
   host.textContent = "";
   host.append(
     el(
@@ -2820,6 +3679,7 @@ async function runClear(mode) {
     });
     state.selectedDiffSeq = null;
     state.selectedDiff = null;
+    resetHiddenState();
     applyFramePayload(data);
     toast(`/clear ${mode} выполнен`, mode === "all" || mode === "soft" ? "warn" : "");
   } catch (err) {
@@ -3114,6 +3974,293 @@ function isTypingTarget(target) {
   return false;
 }
 
+const FOOT_ACTIONS = {
+  "caret-up": () => {
+    if (!state.compareOpen) {
+      moveCaretLines(-1);
+      focusEditor();
+    }
+  },
+  "caret-down": () => {
+    if (!state.compareOpen) {
+      moveCaretLines(1);
+      focusEditor();
+    }
+  },
+  "fold-caret": () => {
+    if (!state.compareOpen) {
+      toggleFoldAtCaret();
+      focusEditor();
+    }
+  },
+  "sec-prev": () => {
+    if (!state.compareOpen) jumpToSectionStep(-1);
+  },
+  "sec-next": () => {
+    if (!state.compareOpen) jumpToSectionStep(1);
+  },
+  "kv-break": () => {
+    jumpToKvBreak();
+  },
+  "fold-all": () => {
+    if (!state.compareOpen) toggleFoldAllSections();
+  },
+  edit: () => {
+    const ctx = getContextAtCaret();
+    if (ctx && ctx.slot) openSlotModal(ctx.slot);
+    else if (ctx && ctx.threadItem && ctx.threadItem.is_summary) openSummaryModal(ctx.threadItem);
+    else toast("Поставь каретку на слот или сводку для правки", "warn");
+  },
+  "raw-text": () => {
+    openRawSliceModal(getContextAtCaret());
+  },
+  compare: () => {
+    setCompareOpen(!state.compareOpen);
+  },
+  search: () => {
+    if (state.compareOpen && state.compareInstance) {
+      const targetView = state.compareInstance.b || state.compareInstance;
+      if (targetView) openSearchPanel(targetView);
+    } else if (editorView) {
+      focusEditor();
+      openSearchPanel(editorView);
+    }
+  },
+  inspector: () => {
+    setDrawerOpen(!isDrawerOpen());
+  },
+  session: () => {
+    const sel = $("session-select");
+    if (sel) sel.focus();
+  },
+};
+
+function wireFooterActions() {
+  const kbdHint = $("ctx-kbd-hint");
+  if (!kbdHint) return;
+  kbdHint.addEventListener("mousedown", (ev) => {
+    if (ev.target instanceof Element && ev.target.closest("button[data-foot-action]")) {
+      ev.preventDefault();
+    }
+  });
+  kbdHint.addEventListener("click", (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest("button[data-foot-action]") : null;
+    if (!btn) return;
+    const handler = FOOT_ACTIONS[btn.dataset.footAction];
+    if (handler) handler();
+  });
+}
+
+function handleModalKeydown(ev, backdrop) {
+  if (ev.key === "Escape") {
+    ev.preventDefault();
+    ev.stopPropagation();
+    closeModal();
+    return;
+  }
+  if (ev.key === "Tab") {
+    const modal = backdrop.querySelector(".ctx-modal");
+    const focusables = modal
+      ? Array.from(modal.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+      : [];
+    if (focusables.length) {
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (ev.shiftKey && document.activeElement === first) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && document.activeElement === last) {
+        ev.preventDefault();
+        first.focus();
+      }
+    }
+    return;
+  }
+  const isInputEnter = ev.key === "Enter" && ev.target && ev.target.tagName === "INPUT" && ev.target.type !== "checkbox";
+  if (((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") || isInputEnter) {
+    const primaryBtn = $("ctx-modal-body").querySelector(".ctx-btn-ice:not([disabled])");
+    if (primaryBtn) {
+      ev.preventDefault();
+      primaryBtn.click();
+    }
+  }
+}
+
+function handleSingleKeyShortcut(ev, ctx) {
+  const key = ev.key;
+  if (key === "/") {
+    ev.preventDefault();
+    if (editorView && editorView.hasFocus && !state.compareOpen) openSearchPanel(editorView);
+    else $("session-select").focus();
+  } else if (key === "]" || key === "[") {
+    if (!state.compareOpen) {
+      ev.preventDefault();
+      jumpToSectionStep(key === "]" ? 1 : -1);
+    }
+  } else if (key === "b" || key === "B") {
+    ev.preventDefault();
+    jumpToKvBreak();
+  } else if (key === "z" || key === "Z" || key === "e" || key === "E") {
+    if (!state.compareOpen) {
+      ev.preventDefault();
+      toggleFoldAllSections();
+    }
+  } else if (key === " " || key === "Enter") {
+    if (!state.compareOpen) {
+      ev.preventDefault();
+      toggleFoldAtCaret();
+    }
+  } else if (key === "v" || key === "V") {
+    ev.preventDefault();
+    setCompareOpen(!state.compareOpen);
+  } else if (key === "r" || key === "R") {
+    ev.preventDefault();
+    openRawSliceModal(ctx);
+  } else if (key === "\\" || ev.code === "Backslash" || key === "0") {
+    ev.preventDefault();
+    setDrawerOpen(!isDrawerOpen());
+  } else if (key === "1" || key === "2" || key === "3") {
+    ev.preventDefault();
+    activateTab(key === "1" ? "motivation" : key === "2" ? "dropped" : "trail", true);
+  } else if (key === "n" || key === "N") {
+    ev.preventDefault();
+    openSlotModal(null);
+  } else if (key === "s" || key === "S") {
+    ev.preventDefault();
+    openSettingsModal();
+  } else if (key === "c" || key === "C") {
+    ev.preventDefault();
+    requestConfirm("Запустить сжатие треда (B0 -> B1..B3)?", () => runThreadAction("compress", { session_id: state.session, force: false }));
+  } else if (key === "m" || key === "M") {
+    if (ctx && ctx.slot) {
+      ev.preventDefault();
+      openSlotModal(ctx.slot);
+    } else if (ctx && ctx.threadItem && ctx.threadItem.is_summary) {
+      ev.preventDefault();
+      openSummaryModal(ctx.threadItem);
+    }
+  } else if (key === "t" || key === "T") {
+    if (ctx && ctx.slot && ctx.slot.pin_zone !== "top") {
+      ev.preventDefault();
+      requestConfirm(
+        `Закрепить слот ${ctx.slot.id} в PIN_TOP (сбросит KV-кэш префикса)?`,
+        () => runBoardAction("pin_top", { session_id: state.session, slot_id: ctx.slot.id }, true)
+      );
+    }
+  } else if (key === "p" || key === "P") {
+    if (ctx && ctx.slot && ctx.slot.pin_zone !== "bottom") {
+      ev.preventDefault();
+      requestConfirm(
+        `Закрепить слот ${ctx.slot.id} в PIN_BOTTOM (ttl=3)?`,
+        () => runBoardAction("pin_bottom", { session_id: state.session, slot_id: ctx.slot.id, ttl_turns: 3 })
+      );
+    }
+  } else if (key === "u" || key === "U") {
+    if (ctx && ctx.slot && ctx.slot.pinned) {
+      ev.preventDefault();
+      requestConfirm(
+        `Открепить ${ctx.slot.id} и перенести в голову blobs?`,
+        () => runBoardAction("unpin", { session_id: state.session, slot_id: ctx.slot.id }, ctx.slot.pin_zone === "top")
+      );
+    }
+  } else if (key === "i" || key === "I") {
+    if (ctx && ctx.threadItem) {
+      ev.preventDefault();
+      requestConfirm(
+        `Скрыть (ignore) сообщение ${String(ctx.threadItem.id).slice(0, 12)}?`,
+        () => runThreadAction("ignore", { session_id: state.session, ids: [ctx.threadItem.id], reason: "manual_inspector" })
+      );
+    }
+  } else if (key === "x" || key === "X") {
+    if (ctx && ctx.threadItem) {
+      ev.preventDefault();
+      openExtractModal(ctx.threadItem);
+    }
+  } else if (key === "d" || key === "D") {
+    if (ctx && ctx.slot) {
+      ev.preventDefault();
+      requestConfirm(
+        `Удалить слот ${ctx.slot.id} из WorkingBoard?`,
+        () => runBoardAction("drop", { session_id: state.session, slot_id: ctx.slot.id }, ctx.slot.pin_zone === "top")
+      );
+    } else if (ctx && ctx.threadItem) {
+      ev.preventDefault();
+      requestConfirm(
+        `Удалить сообщение ${String(ctx.threadItem.id).slice(0, 12)} из треда?`,
+        () => runThreadAction("delete_ids", { session_id: state.session, ids: [ctx.threadItem.id] })
+      );
+    }
+  }
+}
+
+function handleGlobalKeydown(ev, clearMenu) {
+  const backdrop = $("ctx-modal-backdrop");
+  if (backdrop && !backdrop.hidden) {
+    handleModalKeydown(ev, backdrop);
+    return;
+  }
+
+  if (state.pendingConfirm) {
+    if (ev.key === "y" || ev.key === "Y" || ev.key === "Enter") {
+      ev.preventDefault();
+      acceptConfirm();
+    } else if (ev.key === "n" || ev.key === "N" || ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      clearConfirm(true);
+    }
+    return;
+  }
+
+  if (ev.key === "Escape") {
+    if (!clearMenu.hidden) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      setClearMenuOpen(false, true);
+      return;
+    }
+    const searchEl = document.querySelector("#ctx-doc .cm-search");
+    if (searchEl && editorView) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeSearchPanel(editorView);
+      focusEditor();
+      return;
+    }
+    if (state.compareOpen) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      setCompareOpen(false);
+      return;
+    }
+    if (document.body.classList.contains("nav-open") || (!(window.SAMShell && window.SAMShell.enabled) && isDrawerOpen())) {
+      ev.preventDefault();
+      setDrawerOpen(false);
+      focusEditor();
+      return;
+    }
+    focusEditor();
+    return;
+  }
+
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === "f" || ev.key === "F")) {
+    if (!state.compareOpen && editorView) {
+      ev.preventDefault();
+      focusEditor();
+      openSearchPanel(editorView);
+    }
+    return;
+  }
+
+  if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey || isTypingTarget(ev.target)) return;
+  const t = ev.target;
+  if (t instanceof Element && t.closest("button, a, summary, [role='button'], [role='menuitem'], [role='tab']") && (ev.key === " " || ev.key === "Enter")) {
+    return;
+  }
+
+  handleSingleKeyShortcut(ev, getContextAtCaret());
+}
+
 function wireUi() {
   $("session-select").addEventListener("change", (ev) => switchSession(ev.target.value));
   $("new-session-btn").addEventListener("click", () => {
@@ -3194,6 +4341,7 @@ function wireUi() {
 
   $("btn-confirm-yes").addEventListener("click", acceptConfirm);
   $("btn-confirm-no").addEventListener("click", () => clearConfirm(true));
+  wireFooterActions();
 
   const clearBtn = $("btn-clear-menu");
   const clearMenu = $("clear-menu");
@@ -3223,11 +4371,12 @@ function wireUi() {
       items[items.length - 1].focus();
     } else if (ev.key === "Escape") {
       ev.preventDefault();
+      ev.stopPropagation();
       setClearMenuOpen(false, true);
     }
   });
   document.addEventListener("click", (ev) => {
-    if (!clearMenu.hidden && !clearMenu.contains(ev.target) && ev.target !== clearBtn) {
+    if (!clearMenu.hidden && !clearMenu.contains(ev.target) && !clearBtn.contains(ev.target)) {
       setClearMenuOpen(false, false);
     }
   });
@@ -3263,226 +4412,7 @@ function wireUi() {
     if (ev.target === $("ctx-modal-backdrop")) closeModal();
   });
 
-  document.addEventListener("keydown", (ev) => {
-    const backdrop = $("ctx-modal-backdrop");
-    const modalOpen = backdrop && !backdrop.hidden;
-    if (modalOpen) {
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        closeModal();
-        return;
-      }
-      if (ev.key === "Tab") {
-        const modal = backdrop.querySelector(".ctx-modal");
-        const focusables = modal
-          ? Array.from(modal.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'))
-          : [];
-        if (focusables.length) {
-          const first = focusables[0];
-          const last = focusables[focusables.length - 1];
-          if (ev.shiftKey && document.activeElement === first) {
-            ev.preventDefault();
-            last.focus();
-          } else if (!ev.shiftKey && document.activeElement === last) {
-            ev.preventDefault();
-            first.focus();
-          }
-        }
-        return;
-      }
-      const isInputEnter = ev.key === "Enter" && ev.target && ev.target.tagName === "INPUT" && ev.target.type !== "checkbox";
-      if (((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") || isInputEnter) {
-        const primaryBtn = $("ctx-modal-body").querySelector(".ctx-btn-ice:not([disabled])");
-        if (primaryBtn) {
-          ev.preventDefault();
-          primaryBtn.click();
-        }
-      }
-      return;
-    }
-
-    if (state.pendingConfirm) {
-      if (ev.key === "y" || ev.key === "Y" || ev.key === "Enter") {
-        ev.preventDefault();
-        acceptConfirm();
-      } else if (ev.key === "n" || ev.key === "N" || ev.key === "Escape") {
-        ev.preventDefault();
-        clearConfirm(true);
-      }
-      return;
-    }
-
-    if (ev.key === "Escape") {
-      if (!clearMenu.hidden) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        setClearMenuOpen(false, true);
-        return;
-      }
-      const searchEl = document.querySelector("#ctx-doc .cm-search");
-      if (searchEl && editorView) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        closeSearchPanel(editorView);
-        focusEditor();
-        return;
-      }
-      if (state.compareOpen) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        setCompareOpen(false);
-        return;
-      }
-      if (document.body.classList.contains("nav-open") || (!(window.SAMShell && window.SAMShell.enabled) && isDrawerOpen())) {
-        ev.preventDefault();
-        setDrawerOpen(false);
-        focusEditor();
-        return;
-      }
-      focusEditor();
-      return;
-    }
-
-    // Ctrl+F / Cmd+F opens CM6 search panel when not inside compare editor
-    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === "f" || ev.key === "F")) {
-      if (!state.compareOpen && editorView) {
-        ev.preventDefault();
-        focusEditor();
-        openSearchPanel(editorView);
-      }
-      return;
-    }
-
-    if (ev.defaultPrevented) return;
-    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-    if (isTypingTarget(ev.target)) return;
-
-    const key = ev.key;
-    const t = ev.target;
-    if (t instanceof Element && t.closest("button, a, summary, [role='button'], [role='menuitem'], [role='tab']") && (key === " " || key === "Enter")) {
-      return;
-    }
-
-    const ctx = getContextAtCaret();
-    if (key === "/") {
-      if (editorView && editorView.hasFocus && !state.compareOpen) {
-        ev.preventDefault();
-        openSearchPanel(editorView);
-      } else {
-        ev.preventDefault();
-        $("session-select").focus();
-      }
-    } else if (key === "]") {
-      if (!state.compareOpen) {
-        ev.preventDefault();
-        jumpToSectionStep(1);
-      }
-    } else if (key === "[") {
-      if (!state.compareOpen) {
-        ev.preventDefault();
-        jumpToSectionStep(-1);
-      }
-    } else if (key === "b" || key === "B") {
-      ev.preventDefault();
-      jumpToKvBreak();
-    } else if (key === "z" || key === "Z" || key === "e" || key === "E") {
-      if (!state.compareOpen) {
-        ev.preventDefault();
-        toggleFoldAllSections();
-      }
-    } else if (key === " " || key === "Enter") {
-      if (!state.compareOpen) {
-        ev.preventDefault();
-        toggleFoldAtCaret();
-      }
-    } else if (key === "v" || key === "V") {
-      ev.preventDefault();
-      setCompareOpen(!state.compareOpen);
-    } else if (key === "r" || key === "R") {
-      ev.preventDefault();
-      openRawSliceModal(ctx);
-    } else if (key === "\\" || ev.code === "Backslash" || key === "0") {
-      ev.preventDefault();
-      setDrawerOpen(!isDrawerOpen());
-    } else if (key === "1") {
-      ev.preventDefault();
-      activateTab("motivation", true);
-    } else if (key === "2") {
-      ev.preventDefault();
-      activateTab("dropped", true);
-    } else if (key === "3") {
-      ev.preventDefault();
-      activateTab("trail", true);
-    } else if (key === "n" || key === "N") {
-      ev.preventDefault();
-      openSlotModal(null);
-    } else if (key === "s" || key === "S") {
-      ev.preventDefault();
-      openSettingsModal();
-    } else if (key === "c" || key === "C") {
-      ev.preventDefault();
-      requestConfirm("Запустить сжатие треда (B0 -> B1..B3)?", () => runThreadAction("compress", { session_id: state.session, force: false }));
-    } else if (key === "m" || key === "M") {
-      if (ctx && ctx.slot) {
-        ev.preventDefault();
-        openSlotModal(ctx.slot);
-      } else if (ctx && ctx.threadItem && ctx.threadItem.is_summary) {
-        ev.preventDefault();
-        openSummaryModal(ctx.threadItem);
-      }
-    } else if (key === "t" || key === "T") {
-      if (ctx && ctx.slot && ctx.slot.pin_zone !== "top") {
-        ev.preventDefault();
-        requestConfirm(
-          `Закрепить слот ${ctx.slot.id} в PIN_TOP (сбросит KV-кэш префикса)?`,
-          () => runBoardAction("pin_top", { session_id: state.session, slot_id: ctx.slot.id }, true)
-        );
-      }
-    } else if (key === "p" || key === "P") {
-      if (ctx && ctx.slot && ctx.slot.pin_zone !== "bottom") {
-        ev.preventDefault();
-        requestConfirm(
-          `Закрепить слот ${ctx.slot.id} в PIN_BOTTOM (ttl=3)?`,
-          () => runBoardAction("pin_bottom", { session_id: state.session, slot_id: ctx.slot.id, ttl_turns: 3 })
-        );
-      }
-    } else if (key === "u" || key === "U") {
-      if (ctx && ctx.slot && ctx.slot.pinned) {
-        ev.preventDefault();
-        requestConfirm(
-          `Открепить ${ctx.slot.id} и перенести в голову blobs?`,
-          () => runBoardAction("unpin", { session_id: state.session, slot_id: ctx.slot.id }, ctx.slot.pin_zone === "top")
-        );
-      }
-    } else if (key === "i" || key === "I") {
-      if (ctx && ctx.threadItem) {
-        ev.preventDefault();
-        requestConfirm(
-          `Скрыть (ignore) сообщение ${String(ctx.threadItem.id).slice(0, 12)}?`,
-          () => runThreadAction("ignore", { session_id: state.session, ids: [ctx.threadItem.id], reason: "manual_inspector" })
-        );
-      }
-    } else if (key === "x" || key === "X") {
-      if (ctx && ctx.threadItem) {
-        ev.preventDefault();
-        openExtractModal(ctx.threadItem);
-      }
-    } else if (key === "d" || key === "D") {
-      if (ctx && ctx.slot) {
-        ev.preventDefault();
-        requestConfirm(
-          `Удалить слот ${ctx.slot.id} из WorkingBoard?`,
-          () => runBoardAction("drop", { session_id: state.session, slot_id: ctx.slot.id }, ctx.slot.pin_zone === "top")
-        );
-      } else if (ctx && ctx.threadItem) {
-        ev.preventDefault();
-        requestConfirm(
-          `Удалить сообщение ${String(ctx.threadItem.id).slice(0, 12)} из треда?`,
-          () => runThreadAction("delete_ids", { session_id: state.session, ids: [ctx.threadItem.id] })
-        );
-      }
-    }
-  });
+  document.addEventListener("keydown", (ev) => handleGlobalKeydown(ev, clearMenu));
 }
 
 function bootContextPage() {

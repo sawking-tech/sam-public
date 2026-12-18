@@ -129,6 +129,11 @@ def _wrap_xml(tag: str, body: str) -> str:
     return f"<{tag}>\n{body}\n</{tag}>"
 
 
+def _wrap_xml_or_empty(tag: str, body: str) -> str:
+    """Обернуть секцию в XML-тег либо вернуть самозакрывающийся пустой тег."""
+    return _wrap_xml(tag, body) if body else f"<{tag} />"
+
+
 def format_native_tools(tools: Sequence[dict[str, Any]], *, max_desc_chars: int = 120) -> str:
     """Детерминированный компактный рендер OpenAI `tools=[...]` для секции `1e_tools` инспектора."""
     if not tools:
@@ -160,6 +165,42 @@ def format_native_tools(tools: Sequence[dict[str, Any]], *, max_desc_chars: int 
     return f'<tools count="{len(lines)}">\n' + "\n".join(lines) + "\n</tools>"
 
 
+def _append_summaries_block(blocks: list[ContextBlock], inp: ContextInput) -> None:
+    """Добавить секцию `[3] Сводки` (или явный плейсхолдер режима треда)."""
+    if inp.thread_mode == MODE_ISOLATED_WORKFLOW:
+        wf = f" ({inp.workflow_name})" if inp.workflow_name else ""
+        blocks.append(ContextBlock("3_summaries", "system", _wrap_xml("summaries", f"{PLACEHOLDER_OMITTED_WORKFLOW}{wf}"), cacheable=True))
+    elif inp.thread_mode == MODE_MIRROR_FALLBACK:
+        blocks.append(ContextBlock("3_summaries", "system", _wrap_xml("summaries", PLACEHOLDER_UNAVAILABLE), cacheable=True))
+    elif inp.summaries:
+        joined = "\n---\n".join(s.strip() for s in inp.summaries if s and s.strip())
+        if joined:
+            blocks.append(ContextBlock("3_summaries", "system", _wrap_xml("summaries", f"{SUMMARIES_HEADER}\n{joined}"), cacheable=True))
+
+
+def _append_turn_context_block(blocks: list[ContextBlock], inp: ContextInput) -> None:
+    """Добавить динамический хвост `[7] Контекст текущего хода`."""
+    tail_parts: list[str] = []
+    pressure = memory_pressure_line(
+        inp.board,
+        incoming_rate_per_min=inp.incoming_rate_per_min,
+        active_channels=inp.active_channels,
+    )
+    if pressure:
+        tail_parts.append(pressure)
+    for item in (inp.time_line, inp.session_break, inp.own_work, inp.dialogue_notes):
+        if item and item.strip():
+            tail_parts.append(item.strip())
+    if inp.thread_mode == MODE_MIRROR_FALLBACK:
+        tail_parts.append(PLACEHOLDER_MIRROR_NOTE)
+    if inp.message.strip():
+        tail_parts.append(inp.message.strip())
+    if inp.reasoning_instruction.strip():
+        tail_parts.append(inp.reasoning_instruction.strip())
+    if tail_parts:
+        blocks.append(ContextBlock("7_turn_context", "user", _wrap_xml("turn_context", "\n\n".join(tail_parts)), cacheable=False))
+
+
 def build_context_blocks(inp: ContextInput) -> list[ContextBlock]:
     """Собрать именованные блоки контекста в кэш-дружелюбном порядке."""
     blocks: list[ContextBlock] = []
@@ -177,26 +218,14 @@ def build_context_blocks(inp: ContextInput) -> list[ContextBlock]:
 
     # ── [2] Закреплённые слоты (PINNED) ─────────────────────────────────────
     if inp.board is not None:
-        pinned = inp.board.render_pinned()
-        if pinned:
-            blocks.append(ContextBlock("2_pinned", "system", _wrap_xml("pinned_top", pinned), cacheable=True))
+        blocks.append(ContextBlock("2_pinned", "system", _wrap_xml_or_empty("pinned_top", inp.board.render_pinned()), cacheable=True))
 
     # ── [3] Сводки треда (или явный плейсхолдер режима) ─────────────────────
-    if inp.thread_mode == MODE_ISOLATED_WORKFLOW:
-        wf = f" ({inp.workflow_name})" if inp.workflow_name else ""
-        blocks.append(ContextBlock("3_summaries", "system", _wrap_xml("summaries", f"{PLACEHOLDER_OMITTED_WORKFLOW}{wf}"), cacheable=True))
-    elif inp.thread_mode == MODE_MIRROR_FALLBACK:
-        blocks.append(ContextBlock("3_summaries", "system", _wrap_xml("summaries", PLACEHOLDER_UNAVAILABLE), cacheable=True))
-    elif inp.summaries:
-        joined = "\n---\n".join(s.strip() for s in inp.summaries if s and s.strip())
-        if joined:
-            blocks.append(ContextBlock("3_summaries", "system", _wrap_xml("summaries", f"{SUMMARIES_HEADER}\n{joined}"), cacheable=True))
+    _append_summaries_block(blocks, inp)
 
     # ── [5] Рабочая доска (незакреплённые слоты + оглавление) ───────────────
     if inp.board is not None:
-        blobs = inp.board.render_blobs()
-        if blobs:
-            blocks.append(ContextBlock("5_board_blobs", "user", _wrap_xml("working_board", blobs), cacheable=False))
+        blocks.append(ContextBlock("5_board_blobs", "user", _wrap_xml_or_empty("working_board", inp.board.render_blobs()), cacheable=False))
 
     # ── [5b] Компактная лента активности инструментов ──────────────────────
     act_lines = [line.strip() for line in inp.tool_activity if line and line.strip()]
@@ -223,32 +252,12 @@ def build_context_blocks(inp: ContextInput) -> list[ContextBlock]:
 
     # ── [6b] Горячий фокус внизу (PIN_BOTTOM, не сдвигает KV-кэш блоков 1..4) ─
     if inp.board is not None:
-        pinned_bottom = inp.board.render_pinned_bottom()
-        if pinned_bottom:
-            blocks.append(
-                ContextBlock("6b_pinned_bottom", "user", _wrap_xml("pinned_bottom", pinned_bottom), cacheable=False)
-            )
+        blocks.append(
+            ContextBlock("6b_pinned_bottom", "user", _wrap_xml_or_empty("pinned_bottom", inp.board.render_pinned_bottom()), cacheable=False)
+        )
 
     # ── [7] Контекст текущего хода ──────────────────────────────────────────
-    tail_parts: list[str] = []
-    pressure = memory_pressure_line(
-        inp.board,
-        incoming_rate_per_min=inp.incoming_rate_per_min,
-        active_channels=inp.active_channels,
-    )
-    if pressure:
-        tail_parts.append(pressure)
-    for item in (inp.time_line, inp.session_break, inp.own_work, inp.dialogue_notes):
-        if item and item.strip():
-            tail_parts.append(item.strip())
-    if inp.thread_mode == MODE_MIRROR_FALLBACK:
-        tail_parts.append(PLACEHOLDER_MIRROR_NOTE)
-    if inp.message.strip():
-        tail_parts.append(inp.message.strip())
-    if inp.reasoning_instruction.strip():
-        tail_parts.append(inp.reasoning_instruction.strip())
-    if tail_parts:
-        blocks.append(ContextBlock("7_turn_context", "user", _wrap_xml("turn_context", "\n\n".join(tail_parts)), cacheable=False))
+    _append_turn_context_block(blocks, inp)
 
     return blocks
 
@@ -736,6 +745,101 @@ def _format_turn_for_inspect(msg: dict[str, Any], call_names: dict[str, str]) ->
     return f"[{role}] {body}".rstrip()
 
 
+def _turn_content_matches(turn: dict[str, Any], item: dict[str, Any]) -> bool:
+    t_content = str(turn.get("content") or "").strip()
+    i_content = str(item.get("content") or "").strip()
+    if t_content and i_content:
+        if t_content == i_content or t_content.endswith(f"] {i_content}"):
+            return True
+        if len(i_content) >= 8 and i_content in t_content:
+            return True
+        if len(t_content) >= 8 and t_content in i_content:
+            return True
+    if not t_content and turn.get("tool_calls") and item.get("role") == "tool_call":
+        return True
+    return False
+
+
+def _turn_role_compatible(turn: dict[str, Any], item: dict[str, Any]) -> bool:
+    t_role = str(turn.get("role") or "")
+    i_role = str(item.get("role") or "")
+    if item.get("is_summary"):
+        if t_role == "summary":
+            return True
+        return t_role in ("user", "assistant") and _turn_content_matches(turn, item)
+    if t_role == "summary":
+        return False
+    if t_role == "assistant" and i_role == "tool_call" and turn.get("tool_calls"):
+        return True
+    return t_role == i_role
+
+
+def _match_turn_to_item(
+    turn_idx: int,
+    turns: Sequence[dict[str, Any]],
+    items: Sequence[dict[str, Any]],
+    cursor: int,
+) -> tuple[dict[str, Any] | None, int]:
+    turn = turns[turn_idx]
+    for j in range(cursor, len(items)):
+        if _turn_role_compatible(turn, items[j]) and _turn_content_matches(turn, items[j]):
+            return items[j], j + 1
+    for j in range(cursor, len(items)):
+        cand = items[j]
+        if not _turn_role_compatible(turn, cand):
+            continue
+        if any(
+            _turn_role_compatible(turns[k], cand) and _turn_content_matches(turns[k], cand)
+            for k in range(turn_idx + 1, len(turns))
+        ):
+            continue
+        return cand, j + 1
+    return None, cursor
+
+
+def _build_thread_turn_spans(
+    turn_lines: Sequence[str],
+    turns: Sequence[dict[str, Any]],
+    items: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Привязать 0-based диапазоны строк `4_thread` к структурным метаданным элементов без сдвига ID."""
+    if not turn_lines:
+        return []
+    spans: list[dict[str, Any]] = []
+    cur = 0
+    cursor = 0
+    for i, ln in enumerate(turn_lines):
+        n_lines = len(ln.split("\n"))
+        start_line = cur
+        end_line = cur + n_lines - 1
+        cur += n_lines
+        turn = turns[i] if i < len(turns) else {}
+        it, cursor = _match_turn_to_item(i, turns, items, cursor) if i < len(turns) else (None, cursor)
+        if it is not None:
+            spans.append({
+                "start_line": start_line,
+                "end_line": end_line,
+                "item_id": it["id"],
+                "role": it["role"],
+                "compression_level": it["compression_level"],
+                "is_summary": it["is_summary"],
+                "protected_tail": it["protected_tail"],
+                "chars": it["chars"],
+            })
+        else:
+            spans.append({
+                "start_line": start_line,
+                "end_line": end_line,
+                "item_id": None,
+                "role": str(turn.get("role") or ""),
+                "compression_level": 0,
+                "is_summary": False,
+                "protected_tail": False,
+                "chars": len(ln),
+            })
+    return spans
+
+
 def inspect_context_frame(
     inp: ContextInput,
     *,
@@ -759,8 +863,9 @@ def inspect_context_frame(
         if inp.thread_mode == MODE_NORMAL
         else inp.mirror_turns if inp.thread_mode == MODE_MIRROR_FALLBACK else []
     )
+    valid_turns = [m for m in turns if isinstance(m, dict)]
     call_names: dict[str, str] = {}
-    turn_lines = [_format_turn_for_inspect(m, call_names) for m in turns if isinstance(m, dict)]
+    turn_lines = [_format_turn_for_inspect(m, call_names) for m in valid_turns]
     thread_text = "\n".join(turn_lines)
 
     tools_text = format_native_tools(inp.tools)
@@ -967,6 +1072,7 @@ def inspect_context_frame(
             "keep_recent": shield_n,
             "total_items": len(items),
             "buckets": buckets_out,
+            "turn_spans": _build_thread_turn_spans(turn_lines, valid_turns, items),
         },
         "board": board_info,
         "motivation": motivation,
@@ -1005,6 +1111,20 @@ def build_snapshot_state(frame: dict[str, Any], settings: dict[str, Any] | None 
         for s in (board.get("all_slots") or [])
     ]
     ignored_ids = [d["id"] for d in ((frame.get("dropped") or {}).get("ignored") or [])]
+    hidden_items = [
+        {
+            "id": str(g.get("id") or ""),
+            "role": str(g.get("role") or ""),
+            "compression_level": int(g.get("compression_level") or 0),
+            "chars": int(g.get("chars") or 0),
+            "preview": str(g.get("preview") or ""),
+            "status": str(g.get("status") or "ignored"),
+            "reason": str(g.get("reason") or ""),
+            "can_restore": bool(g.get("can_restore")),
+        }
+        for g in (frame.get("ghost_blocks") or [])
+        if isinstance(g, dict) and str(g.get("id") or "")
+    ]
     totals = frame.get("totals") or {}
     return {
         "prefix_hash": str(totals.get("prefix_hash") or ""),
@@ -1015,6 +1135,7 @@ def build_snapshot_state(frame: dict[str, Any], settings: dict[str, Any] | None 
         "board_slots": board_slots,
         "thread_items": thread_items,
         "ignored_ids": ignored_ids,
+        "hidden_items": hidden_items,
         "settings": dict(settings or {}),
         "totals": {
             "total_tokens": totals.get("total_tokens", 0),

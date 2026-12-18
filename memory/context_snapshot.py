@@ -15,7 +15,7 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 DEFAULT_TRAIL_DEPTH = 10
 DEFAULT_PREFIX_REFRESH_KV_PCT = 50
@@ -72,6 +72,25 @@ _DELTA_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _norm_session_id(session_id: str) -> str:
+    return (session_id or "default").strip() or "default"
+
+
+def _replay_state(
+    base_json: str,
+    deltas: Sequence[sqlite3.Row],
+    *,
+    max_seq: int | None = None,
+) -> dict[str, Any]:
+    """Склеить каноническое состояние из `base_json` и дельт до `max_seq` включительно."""
+    state = json.loads(base_json)
+    for row in deltas:
+        if max_seq is not None and int(row["seq"]) > max_seq:
+            continue
+        state = apply_delta(state, json.loads(row["delta_json"]))
+    return state
 
 
 def compute_static_prefix_hash(prefix: dict[str, Any]) -> str:
@@ -242,6 +261,10 @@ def diff_states(prev: dict[str, Any], curr: dict[str, Any]) -> dict[str, Any]:
     curr_ignored = list(curr.get("ignored_ids") or [])
     ignored_changed = prev_ignored != curr_ignored
 
+    prev_hidden = list(prev.get("hidden_items") or [])
+    curr_hidden = list(curr.get("hidden_items") or [])
+    hidden_changed = prev_hidden != curr_hidden
+
     prev_hash = str(prev.get("prefix_hash") or "")
     curr_hash = str(curr.get("prefix_hash") or "")
     prefix_changed = prev_hash != curr_hash
@@ -263,6 +286,7 @@ def diff_states(prev: dict[str, Any], curr: dict[str, Any]) -> dict[str, Any]:
         or thread_modified
         or settings_changed
         or ignored_changed
+        or hidden_changed
         or prefix_changed
         or board_order_changed
         or thread_order_changed
@@ -290,6 +314,7 @@ def diff_states(prev: dict[str, Any], curr: dict[str, Any]) -> dict[str, Any]:
             "order": curr_torder,
         },
         "ignored_ids": curr_ignored if ignored_changed else None,
+        "hidden_items": copy.deepcopy(curr_hidden) if hidden_changed else None,
         "settings": settings_changed,
         "totals": dict(curr.get("totals") or {}),
     }
@@ -333,6 +358,8 @@ def apply_delta(state: dict[str, Any], delta: dict[str, Any]) -> dict[str, Any]:
 
     if delta.get("ignored_ids") is not None:
         next_state["ignored_ids"] = list(delta["ignored_ids"])
+    if delta.get("hidden_items") is not None:
+        next_state["hidden_items"] = copy.deepcopy(delta["hidden_items"])
 
     settings_d = delta.get("settings") or {}
     if settings_d:
@@ -408,27 +435,31 @@ class ContextSnapshotStore:
         with self._lock:
             self._conn.close()
 
-    def _stitch_locked(self, session_id: str) -> tuple[dict[str, Any] | None, int, list[sqlite3.Row]]:
+    def _load_base_and_deltas_locked(self, session_id: str) -> tuple[sqlite3.Row | None, list[sqlite3.Row]]:
         base_row = self._conn.execute(
-            "SELECT base_seq, base_json FROM context_snapshots WHERE session_id = ?",
+            "SELECT base_seq, base_json, last_turn_seq FROM context_snapshots WHERE session_id = ?",
             (session_id,),
         ).fetchone()
         if base_row is None:
-            return None, 0, []
-        state = json.loads(base_row["base_json"])
+            return None, []
         deltas = self._conn.execute(
             "SELECT id, seq, ts, actor, action, summary, delta_json FROM context_deltas "
             "WHERE session_id = ? ORDER BY seq ASC",
             (session_id,),
         ).fetchall()
-        for row in deltas:
-            state = apply_delta(state, json.loads(row["delta_json"]))
-        return state, int(base_row["base_seq"]), deltas
+        return base_row, deltas
+
+    def _stitch_locked(self, session_id: str) -> tuple[dict[str, Any] | None, int, list[sqlite3.Row]]:
+        base_row, deltas = self._load_base_and_deltas_locked(session_id)
+        if base_row is None:
+            return None, 0, []
+        return _replay_state(base_row["base_json"], deltas), int(base_row["base_seq"]), deltas
 
     def restore_context(self, session_id: str) -> dict[str, Any] | None:
         """Склеить `base + deltas` и вернуть готовое восстановленное состояние контекста."""
+        sid = _norm_session_id(session_id)
         with self._lock:
-            state, _, _ = self._stitch_locked(session_id)
+            state, _, _ = self._stitch_locked(sid)
             return state
 
     def record_state(
@@ -443,7 +474,7 @@ class ContextSnapshotStore:
         prompt_text: str | None = None,
     ) -> dict[str, Any] | None:
         """Сохранить первый базовый снимок либо очередную дельту (со свёрткой сверх max_deltas)."""
-        sid = (session_id or "default").strip() or "default"
+        sid = _norm_session_id(session_id)
         depth = max(1, int(max_deltas if max_deltas is not None else self._max_deltas))
         now = _now_iso()
         with self._lock:
@@ -595,21 +626,24 @@ class ContextSnapshotStore:
 
     def list_trail(self, session_id: str) -> dict[str, Any]:
         """Вернуть метаданные базового снимка и список последних дельт (до max_deltas)."""
-        sid = (session_id or "default").strip() or "default"
+        sid = _norm_session_id(session_id)
         with self._lock:
             base = self._conn.execute(
-                "SELECT base_seq, updated_at FROM context_snapshots WHERE session_id = ?",
+                "SELECT base_seq, base_json, updated_at FROM context_snapshots WHERE session_id = ?",
                 (sid,),
             ).fetchone()
             rows = self._conn.execute(
                 "SELECT seq, ts, actor, action, summary, delta_json FROM context_deltas "
-                "WHERE session_id = ? ORDER BY seq DESC",
+                "WHERE session_id = ? ORDER BY seq ASC",
                 (sid,),
             ).fetchall()
-        steps: list[dict[str, Any]] = []
+        hidden_count = len((json.loads(base["base_json"]) if base is not None else {}).get("hidden_items") or [])
+        steps_asc: list[dict[str, Any]] = []
         for r in rows:
             d = json.loads(r["delta_json"])
-            steps.append({
+            if d.get("hidden_items") is not None:
+                hidden_count = len(d["hidden_items"])
+            steps_asc.append({
                 "seq": int(r["seq"]),
                 "ts": r["ts"],
                 "actor": r["actor"],
@@ -617,7 +651,9 @@ class ContextSnapshotStore:
                 "summary": r["summary"],
                 "counts": d.get("counts") or {"added": 0, "removed": 0, "modified": 0},
                 "prefix_changed": bool(d.get("prefix_changed")),
+                "hidden_count": hidden_count,
             })
+        steps = list(reversed(steps_asc))
         return {
             "session_id": sid,
             "has_base": base is not None,
@@ -627,9 +663,36 @@ class ContextSnapshotStore:
             "steps": steps,
         }
 
+    def get_snapshot_hidden(self, session_id: str, seq: int | None = None) -> dict[str, Any] | None:
+        """Вернуть скрытые/удалённые блоки, привязанные к снимку `seq` (или к последнему снимку)."""
+        sid = _norm_session_id(session_id)
+        with self._lock:
+            base, deltas = self._load_base_and_deltas_locked(sid)
+        if base is None:
+            if seq is not None:
+                return None
+            return {"session_id": sid, "seq": 0, "items": [], "has_base": False}
+
+        base_seq = int(base["base_seq"])
+        delta_seqs = {int(r["seq"]) for r in deltas}
+        if seq is not None:
+            target_seq = int(seq)
+            if target_seq != base_seq and target_seq not in delta_seqs:
+                return None
+        else:
+            target_seq = int(deltas[-1]["seq"]) if deltas else base_seq
+
+        state = _replay_state(base["base_json"], deltas, max_seq=target_seq)
+        return {
+            "session_id": sid,
+            "seq": target_seq,
+            "items": list(state.get("hidden_items") or []),
+            "has_base": True,
+        }
+
     def get_step_diff(self, session_id: str, seq: int) -> dict[str, Any] | None:
         """Вернуть полную структурированную дельту для шага `seq`."""
-        sid = (session_id or "default").strip() or "default"
+        sid = _norm_session_id(session_id)
         with self._lock:
             row = self._conn.execute(
                 "SELECT seq, ts, actor, action, summary, delta_json, before_prompt, after_prompt "
@@ -652,7 +715,7 @@ class ContextSnapshotStore:
 
     def clear_session(self, session_id: str, *, drop_all: bool = False) -> None:
         """Очистить историю снимков сессии (`drop_all=True` стирает базовый снимок и весь шлейф дельт)."""
-        sid = (session_id or "default").strip() or "default"
+        sid = _norm_session_id(session_id)
         if not drop_all:
             return
         with self._lock:
@@ -668,7 +731,7 @@ class ContextSnapshotStore:
 
     def get_frozen_prefix(self, session_id: str) -> dict[str, Any] | None:
         """Вернуть замороженный статический префикс (`1a..1e`) сессии или `None`."""
-        sid = (session_id or "default").strip() or "default"
+        sid = _norm_session_id(session_id)
         with self._lock:
             row = self._conn.execute(
                 "SELECT frozen_prefix_json FROM context_static_prefixes WHERE session_id = ?",
@@ -684,7 +747,7 @@ class ContextSnapshotStore:
 
     def set_frozen_prefix(self, session_id: str, prefix: dict[str, Any]) -> None:
         """Сохранить замороженный статический префикс (`1a..1e`) сессии."""
-        sid = (session_id or "default").strip() or "default"
+        sid = _norm_session_id(session_id)
         payload = json.dumps(prefix, ensure_ascii=False, separators=(",", ":"))
         now = _now_iso()
         with self._lock:
@@ -698,14 +761,14 @@ class ContextSnapshotStore:
 
     def clear_frozen_prefix(self, session_id: str) -> bool:
         """Снять замороженный префикс сессии (окно обновления после `/clear`, `B3` или ручного сброса)."""
-        sid = (session_id or "default").strip() or "default"
+        sid = _norm_session_id(session_id)
         with self._lock:
             cur = self._conn.execute("DELETE FROM context_static_prefixes WHERE session_id = ?", (sid,))
             return cur.rowcount > 0
 
     def estimate_last_kv_hit_pct(self, session_id: str) -> float | None:
         """Оценить долю совпадения прошлого перехода `prev_prompt -> curr_prompt` (%)."""
-        sid = (session_id or "default").strip() or "default"
+        sid = _norm_session_id(session_id)
         with self._lock:
             row = self._conn.execute(
                 "SELECT prev_prompt, curr_prompt FROM context_snapshots WHERE session_id = ?",
@@ -717,7 +780,7 @@ class ContextSnapshotStore:
 
     def get_kv_baseline(self, session_id: str, current_prompt_text: str) -> tuple[str | None, str, int]:
         """Вернуть (baseline_text, source, seq) для реального 1-в-1 сравнения KV-префикса."""
-        sid = (session_id or "default").strip() or "default"
+        sid = _norm_session_id(session_id)
         with self._lock:
             row = self._conn.execute(
                 "SELECT last_turn_prompt, last_turn_seq, prev_prompt, prev_seq, curr_prompt, curr_seq "
@@ -741,18 +804,11 @@ class ContextSnapshotStore:
 
     def get_reference_thread_items(self, session_id: str) -> tuple[list[dict[str, Any]], str, int]:
         """Вернуть (thread_items, source, seq) опорного кадра (последний ход модели или исходный baseline до ручных правок)."""
-        sid = (session_id or "default").strip() or "default"
+        sid = _norm_session_id(session_id)
         with self._lock:
-            row = self._conn.execute(
-                "SELECT base_seq, base_json, last_turn_seq FROM context_snapshots WHERE session_id = ?",
-                (sid,),
-            ).fetchone()
-            if row is None:
-                return [], "", 0
-            deltas = self._conn.execute(
-                "SELECT seq, actor, delta_json FROM context_deltas WHERE session_id = ? ORDER BY seq ASC",
-                (sid,),
-            ).fetchall()
+            row, deltas = self._load_base_and_deltas_locked(sid)
+        if row is None:
+            return [], "", 0
 
         last_turn_seq = int(row["last_turn_seq"] or 0)
         base_seq = int(row["base_seq"] or 0)
@@ -764,10 +820,7 @@ class ContextSnapshotStore:
             ref_seq = max(non_human) if non_human else base_seq
             ref_source = "baseline"
 
-        state = json.loads(row["base_json"])
-        for d in deltas:
-            if int(d["seq"]) <= ref_seq:
-                state = apply_delta(state, json.loads(d["delta_json"]))
+        state = _replay_state(row["base_json"], deltas, max_seq=ref_seq)
         return list(state.get("thread_items") or []), ref_source, ref_seq
 
     def sessions(self) -> list[str]:

@@ -416,5 +416,81 @@ def test_agent_live_static_prefix_matches_runner_and_inspector(
     assert compute_static_prefix_hash(live) == compute_static_prefix_hash(runner_prefix)
 
 
+def test_context_frame_empty_board_self_closing_xml_zones(tmp_path: Path) -> None:
+    app, _, _, _ = _build_isolated_inspector(tmp_path)
+    client = TestClient(app)
+
+    res = client.get("/sam/context/frame?session=empty_board")
+    assert res.status_code == 200
+    sections = {s["key"]: s["content"] for s in res.json()["frame"]["sections"]}
+    assert sections["2_pinned"] == "<pinned_top />"
+    assert sections["5_board_blobs"] == "<working_board />"
+    assert sections["6b_pinned_bottom"] == "<pinned_bottom />"
+
+
+def test_context_hidden_snapshot_scoped_pagination_and_seq_lookup(tmp_path: Path) -> None:
+    app, _, srepo, _ = _build_isolated_inspector(tmp_path)
+    old_wf_id = srepo.insert_raw({
+        "session_id": "hid",
+        "role": "assistant",
+        "content": "legacy workflow noise",
+        "ignore": "workflow",
+        "timestamp": datetime(2026, 12, 18, 9, 0, tzinfo=timezone.utc),
+    })
+    m1 = srepo.insert_raw({"session_id": "hid", "role": "user", "content": "msg 1", "timestamp": datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)})
+    m2 = srepo.insert_raw({"session_id": "hid", "role": "assistant", "content": "msg 2", "timestamp": datetime(2026, 12, 18, 10, 1, tzinfo=timezone.utc)})
+    m3 = srepo.insert_raw({"session_id": "hid", "role": "user", "content": "msg 3", "timestamp": datetime(2026, 12, 18, 10, 2, tzinfo=timezone.utc)})
+    srepo.insert_raw({"session_id": "hid", "role": "assistant", "content": "msg 4", "timestamp": datetime(2026, 12, 18, 10, 3, tzinfo=timezone.utc)})
+
+    client = TestClient(app)
+
+    # До ручного скрытия старая workflow-запись не протекает в dropped.ignored / ghost_blocks
+    f0 = client.get("/sam/context/frame?session=hid").json()["frame"]
+    assert f0["dropped"]["ignored"] == []
+    assert f0["ghost_blocks"] == []
+    assert f0["dropped"]["snapshot_hidden"] == []
+
+    # Шаг 1: скрываем m1 и m2 (создаётся baseline seq=0 и дельта seq=1 с 2 скрытыми)
+    r1 = client.post("/sam/context/thread/ignore", json={"session_id": "hid", "ids": [m1, m2], "reason": "noise"})
+    assert r1.status_code == 200
+    f1 = r1.json()["frame"]
+    ignored_ids_1 = {d["id"] for d in f1["dropped"]["ignored"]}
+    ghost_ids_1 = {g["id"] for g in f1["ghost_blocks"]}
+    assert old_wf_id not in ignored_ids_1 and old_wf_id not in ghost_ids_1
+    assert ignored_ids_1 == {m1, m2}
+    assert ghost_ids_1 == {m1, m2}
+    assert [g["id"] for g in f1["dropped"]["snapshot_hidden"]] == [g["id"] for g in f1["ghost_blocks"]]
+    assert f1["dropped"]["snapshot_seq"] == 0
+
+    # Шаг 2: скрываем m3 -> теперь 3 скрытых блока, проверяем пагинацию и выбор seq
+    r2 = client.post("/sam/context/thread/ignore", json={"session_id": "hid", "ids": [m3], "reason": "noise2"})
+    assert r2.status_code == 200
+
+    p1 = client.get("/sam/context/hidden?session=hid&page=1&page_size=2")
+    assert p1.status_code == 200
+    d1 = p1.json()
+    assert d1["ok"] is True and d1["total"] == 3 and d1["page"] == 1 and d1["total_pages"] == 2
+    assert len(d1["items"]) == 2
+    assert all(it["id"] != old_wf_id for it in d1["items"])
+    assert d1["snapshots"][0]["seq"] is None and d1["snapshots"][0]["count"] == 3
+    snap_counts = {s["seq"]: s["count"] for s in d1["snapshots"] if s["seq"] is not None}
+    assert snap_counts[1] == 2 and snap_counts[2] == 3
+
+    p2 = client.get("/sam/context/hidden?session=hid&page=2&page_size=2")
+    assert p2.status_code == 200
+    d2 = p2.json()
+    assert d2["page"] == 2 and len(d2["items"]) == 1
+    assert {it["id"] for it in d1["items"] + d2["items"]} == {m1, m2, m3}
+
+    hist = client.get("/sam/context/hidden?session=hid&seq=1")
+    assert hist.status_code == 200
+    dh = hist.json()
+    assert dh["seq"] == 1 and dh["total"] == 2
+    assert {it["id"] for it in dh["items"]} == {m1, m2}
+
+    missing = client.get("/sam/context/hidden?session=hid&seq=999")
+    assert missing.status_code == 404
+
+
 # TODO(context-semantic-chunks-group-ops): cover group pin/ignore by stable chunk slug (<msg>.k / <slot>.k).
 # TODO(kv-provider-usage-telemetry): cover 1:1 provider cached_tokens comparison and cold-routing alert.

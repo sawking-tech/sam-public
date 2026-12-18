@@ -59,11 +59,21 @@ _WS_WATCHED_EVENTS = frozenset({
 })
 _WS_COALESCE_S = 0.12
 _CLEAR_MODES = frozenset({"thread", "blobs", "soft", "all"})
+IGNORED_FETCH_LIMIT = 50
+ARCHIVED_FETCH_LIMIT = 20
+DEFAULT_HIDDEN_PAGE_SIZE = 12
+MAX_HIDDEN_PAGE_SIZE = 50
 
 
 def safe_session_id(session_id: str | None) -> str:
     raw = (session_id or "default").strip()
     return raw or "default"
+
+
+def _extract_doc_id(doc: dict[str, Any], *, include_orig: bool = False) -> str:
+    if include_orig:
+        return str(doc.get("_orig_id") or doc.get("_id") or doc.get("id") or "")
+    return str(doc.get("_id") or doc.get("id") or doc.get("msg_id") or "")
 
 
 def board_path_for(boards_dir: Path, session_id: str) -> Path:
@@ -184,18 +194,17 @@ def _ensure_mutable_board(deps: ContextApiDeps, session_id: str) -> WorkingBoard
     return WorkingBoard(path=board_path_for(deps.boards_dir, sid), max_chars=DEFAULT_BOARD_MAX_CHARS)
 
 
-def build_dry_run_frame(deps: ContextApiDeps, session_id: str) -> dict[str, Any]:
-    """Собрать будущий кадр контекста без мутации состояния (0 side effects)."""
-    sid = safe_session_id(session_id)
-    settings = _read_settings(deps.self_config)
+def _load_thread_and_dropped(
+    deps: ContextApiDeps,
+    sid: str,
+    history_limit: int,
+    restored_state: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], bool, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], str, int]:
+    """Загрузить активный тред (с fallback на снимок) и отфильтрованные относительно опорного снимка ignored/archived записи."""
     srepo = deps.get_session_repo()
     arepo = deps.get_archive_repo()
-
-    thread_docs = list(srepo.get_recent(sid, limit=settings["context_history_limit"])) if srepo is not None else []
-    ignored_docs = list(srepo.get_ignored(sid, limit=50)) if (srepo is not None and hasattr(srepo, "get_ignored")) else []
-    archived_docs = list(arepo.search("", sid, 20)) if arepo is not None else []
-
-    board, restored_state, restored_flag = _restore_board_from_snapshot(deps, sid)
+    thread_docs = list(srepo.get_recent(sid, limit=history_limit)) if srepo is not None else []
+    restored_thread = False
     if not thread_docs and restored_state and restored_state.get("thread_items"):
         thread_docs = [
             {
@@ -207,7 +216,46 @@ def build_dry_run_frame(deps: ContextApiDeps, session_id: str) -> dict[str, Any]
             }
             for it in restored_state["thread_items"]
         ]
-        restored_flag = True
+        restored_thread = True
+
+    ref_items, ref_source, ref_seq = deps.snapshot_store.get_reference_thread_items(sid)
+    curr_ids = {
+        doc_id
+        for d in thread_docs
+        if isinstance(d, dict) and (doc_id := _extract_doc_id(d))
+    }
+    missing_ref_ids = {
+        str(it.get("id") or "")
+        for it in ref_items
+        if it.get("id") and str(it.get("id") or "") not in curr_ids
+    }
+    raw_ignored = (
+        list(srepo.get_ignored(sid, limit=IGNORED_FETCH_LIMIT))
+        if (srepo is not None and hasattr(srepo, "get_ignored") and missing_ref_ids)
+        else []
+    )
+    ignored_docs = [d for d in raw_ignored if isinstance(d, dict) and _extract_doc_id(d) in missing_ref_ids]
+    raw_archived = (
+        list(arepo.search("", sid, ARCHIVED_FETCH_LIMIT))
+        if (arepo is not None and missing_ref_ids)
+        else []
+    )
+    archived_docs = [
+        d for d in raw_archived if isinstance(d, dict) and _extract_doc_id(d, include_orig=True) in missing_ref_ids
+    ]
+    return thread_docs, restored_thread, ignored_docs, archived_docs, ref_items, ref_source, ref_seq
+
+
+def build_dry_run_frame(deps: ContextApiDeps, session_id: str) -> dict[str, Any]:
+    """Собрать будущий кадр контекста без мутации состояния (0 side effects)."""
+    sid = safe_session_id(session_id)
+    settings = _read_settings(deps.self_config)
+
+    board, restored_state, restored_flag = _restore_board_from_snapshot(deps, sid)
+    thread_docs, restored_thread, ignored_docs, archived_docs, ref_items, ref_source, ref_seq = (
+        _load_thread_and_dropped(deps, sid, settings["context_history_limit"], restored_state=restored_state)
+    )
+    restored_flag = restored_flag or restored_thread
 
     view_board = board if board is not None else WorkingBoard(path=board_path_for(deps.boards_dir, sid))
     inp = deps.build_context_input(sid, view_board, thread_docs)
@@ -231,7 +279,9 @@ def build_dry_run_frame(deps: ContextApiDeps, session_id: str) -> dict[str, Any]
         baseline_source=base_src,
         baseline_seq=base_seq,
     )
-    frame["ghost_blocks"] = _build_ghost_blocks(deps, sid, frame)
+    frame["ghost_blocks"] = _build_ghost_blocks(frame, ref_items, ref_source, ref_seq)
+    frame["dropped"]["snapshot_hidden"] = list(frame["ghost_blocks"])
+    frame["dropped"]["snapshot_seq"] = ref_seq
     frame["prefix_freeze"] = (
         deps.get_prefix_status(sid)
         if deps.get_prefix_status is not None
@@ -272,9 +322,13 @@ def _seed_baseline_if_missing(deps: ContextApiDeps, sid: str, before_payload: di
     )
 
 
-def _build_ghost_blocks(deps: ContextApiDeps, sid: str, frame: dict[str, Any]) -> list[dict[str, Any]]:
+def _build_ghost_blocks(
+    frame: dict[str, Any],
+    ref_items: list[dict[str, Any]],
+    ref_source: str,
+    ref_seq: int,
+) -> list[dict[str, Any]]:
     """Собрать скрытые/удалённые относительно прошлого хода блоки для показа призраков в [4] Тред."""
-    ref_items, ref_source, ref_seq = deps.snapshot_store.get_reference_thread_items(sid)
     curr_ids = {
         str(it.get("id") or "")
         for bkt in ((frame.get("thread") or {}).get("buckets") or [])
@@ -331,28 +385,60 @@ def _build_ghost_blocks(deps: ContextApiDeps, sid: str, frame: dict[str, Any]) -
             "ref_source": ref_source,
             "ref_seq": ref_seq,
         })
-    for ign in dropped.get("ignored") or []:
-        iid = str(ign.get("id") or "")
-        if not iid or iid in seen or iid in curr_ids:
-            continue
-        if str(ign.get("reason") or "") != "manual_inspector":
-            continue
-        seen.add(iid)
-        ghosts.append({
-            "id": iid,
-            "role": ign.get("role", "user"),
-            "compression_level": int(ign.get("compression_level") or 0),
-            "chars": int(ign.get("chars") or 0),
-            "preview": str(ign.get("preview") or ""),
-            "status": "ignored",
-            "reason": "manual_inspector",
-            "can_restore": True,
-            "anchor_before_id": None,
-            "anchor_after_id": None,
-            "ref_source": "manual",
-            "ref_seq": 0,
-        })
     return ghosts
+
+
+def _paginate_items(
+    items: list[dict[str, Any]], page: int, page_size: int
+) -> tuple[list[dict[str, Any]], int, int, int, int]:
+    """Разбить список элементов на страницы с нормализацией границ `page` и `page_size`."""
+    eff_page_size = max(1, min(MAX_HIDDEN_PAGE_SIZE, int(page_size)))
+    total = len(items)
+    total_pages = max(1, (total + eff_page_size - 1) // eff_page_size)
+    eff_page = min(max(1, int(page)), total_pages)
+    start = (eff_page - 1) * eff_page_size
+    return items[start : start + eff_page_size], total, eff_page, eff_page_size, total_pages
+
+
+def load_hidden_page(
+    deps: ContextApiDeps,
+    sid: str,
+    *,
+    seq: int | None = None,
+    page: int = 1,
+    page_size: int = DEFAULT_HIDDEN_PAGE_SIZE,
+) -> dict[str, Any] | None:
+    """Загрузить страницу скрытых блоков для текущего кадра или исторического снимка `seq`."""
+    snap: dict[str, Any] | None = None
+    if seq is not None:
+        snap = deps.snapshot_store.get_snapshot_hidden(sid, seq)
+        if snap is None:
+            return None
+
+    live_payload = build_dry_run_frame(deps, sid)
+    live_items = list(live_payload["frame"].get("ghost_blocks") or [])
+    all_items = live_items if seq is None else list(snap["items"])
+    items, total, eff_page, eff_page_size, total_pages = _paginate_items(all_items, page, page_size)
+    trail = live_payload["trail"]
+    snapshots = [{"seq": None, "label": "Текущий снимок", "count": len(live_items)}] + [
+        {
+            "seq": s["seq"],
+            "label": f"#{s['seq']} · {s['actor']} · {s['action']}",
+            "count": int(s.get("hidden_count") or 0),
+        }
+        for s in trail["steps"]
+    ]
+    return {
+        "ok": True,
+        "session_id": sid,
+        "seq": seq,
+        "items": items,
+        "total": total,
+        "page": eff_page,
+        "page_size": eff_page_size,
+        "total_pages": total_pages,
+        "snapshots": snapshots,
+    }
 
 
 def record_session_snapshot(
@@ -494,6 +580,19 @@ def make_router(deps: ContextApiDeps) -> APIRouter:
         if step is None:
             raise HTTPException(status_code=404, detail=f"Дельта #{seq} не найдена для сессии {session!r}")
         return JSONResponse({"ok": True, **step}, headers={"Cache-Control": "no-store"})
+
+    @router.get("/sam/context/hidden")
+    async def context_hidden(
+        session: str = "default",
+        seq: int | None = None,
+        page: int = 1,
+        page_size: int = DEFAULT_HIDDEN_PAGE_SIZE,
+    ):
+        sid = safe_session_id(session)
+        data = await asyncio.to_thread(load_hidden_page, deps, sid, seq=seq, page=page, page_size=page_size)
+        if data is None:
+            raise HTTPException(status_code=404, detail=f"Снимок #{seq} не найден для сессии {sid!r}")
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @router.get("/sam/context/compare")
     async def context_compare(session: str = "default", seq: int | None = None):
@@ -676,7 +775,7 @@ def make_router(deps: ContextApiDeps) -> APIRouter:
                 if arepo is not None and body.ids:
                     all_docs = srepo.get_all_full(sid)
                     id_set = {str(x) for x in body.ids}
-                    to_arch = [d for d in all_docs if str(d.get("_id") or d.get("id") or "") in id_set]
+                    to_arch = [d for d in all_docs if isinstance(d, dict) and _extract_doc_id(d) in id_set]
                     if to_arch:
                         arepo.archive_messages(sid, to_arch, "inspector_delete")
                 cnt = srepo.delete_by_ids(body.ids)
@@ -699,7 +798,7 @@ def make_router(deps: ContextApiDeps) -> APIRouter:
                     raise HTTPException(status_code=400, detail="Нужен doc_id записи")
                 all_docs = srepo.get_all_full(sid)
                 doc = next(
-                    (d for d in all_docs if str(d.get("_id") or d.get("id") or d.get("msg_id") or "") == body.doc_id),
+                    (d for d in all_docs if isinstance(d, dict) and _extract_doc_id(d) == body.doc_id),
                     None,
                 )
                 if doc is None:

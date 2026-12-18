@@ -194,6 +194,7 @@ def test_pin_down_keeps_system_prefix_and_thread_byte_identical(pin_down_sequenc
         assert mk[1:-1] == m0[1:-1]
         if next_val is None:
             assert "<pinned_bottom>" not in mk[-1]["content"]
+            assert "<pinned_bottom />" in mk[-1]["content"]
         else:
             assert next_val in mk[-1]["content"]
             assert pin_down_sequence[step_idx - 1] not in mk[-1]["content"]
@@ -393,3 +394,130 @@ def test_inspect_context_frame_renders_openai_tool_calls_and_tool_names() -> Non
     all_items = [it for b in frame["thread"]["buckets"] for it in b.get("items", [])]
     tc_item = next(it for it in all_items if it["id"] == "tc1")
     assert tc_item["content"].startswith('call:spawn_agent({"name": "read_poem"})')
+
+
+@pytest.mark.parametrize(
+    "block_name, expected_role, expected_cacheable, expected_tag",
+    [
+        ("2_pinned", "system", True, "<pinned_top />"),
+        ("5_board_blobs", "user", False, "<working_board />"),
+        ("6b_pinned_bottom", "user", False, "<pinned_bottom />"),
+    ],
+)
+def test_empty_working_board_renders_self_closing_xml_zones_1to1(
+    block_name: str,
+    expected_role: str,
+    expected_cacheable: bool,
+    expected_tag: str,
+) -> None:
+    inp = ContextInput(identity="Я SAM", board=WorkingBoard(max_chars=8_000), message="привет")
+    blocks = {b.name: b for b in build_context_blocks(inp)}
+    assert block_name in blocks
+    assert blocks[block_name].role == expected_role
+    assert blocks[block_name].cacheable is expected_cacheable
+    assert blocks[block_name].content == expected_tag
+
+    frame = inspect_context_frame(inp)
+    sec = next(s for s in frame["sections"] if s["key"] == block_name)
+    assert sec["content"] == expected_tag
+    assert sec["chars"] == len(expected_tag)
+
+
+def test_thread_turn_spans_map_metadata_structurally_without_text_parsing() -> None:
+    thread_docs = [
+        {
+            "_id": "sum_b2",
+            "role": "summary",
+            "is_summary": True,
+            "compression_level": 2,
+            "content": "сжатый итог без префикса\nвторая строка итога",
+        },
+        {
+            "_id": "user_quote",
+            "role": "user",
+            "content": "[Сводка B3] это просто цитата",
+        },
+    ]
+    chat_turns = [
+        {"role": "assistant", "content": "сжатый итог без префикса\nвторая строка итога"},
+        {"role": "user", "content": "[Сводка B3] это просто цитата"},
+    ]
+
+    frame = inspect_context_frame(
+        ContextInput(identity="SAM", chat_turns=chat_turns, message="дальше"),
+        thread_docs=thread_docs,
+        keep_recent=1,
+    )
+    spans = frame["thread"]["turn_spans"]
+    assert len(spans) == 2
+    assert spans[0] == {
+        "start_line": 0,
+        "end_line": 1,
+        "item_id": "sum_b2",
+        "role": "summary",
+        "compression_level": 2,
+        "is_summary": True,
+        "protected_tail": False,
+        "chars": len(thread_docs[0]["content"]),
+    }
+    assert spans[1] == {
+        "start_line": 2,
+        "end_line": 2,
+        "item_id": "user_quote",
+        "role": "user",
+        "compression_level": 0,
+        "is_summary": False,
+        "protected_tail": True,
+        "chars": len(thread_docs[1]["content"]),
+    }
+
+    # Когда сводки вынесены в [3], а chat_turns содержит только живые реплики -> сопоставление с non_sum
+    frame_non_sum = inspect_context_frame(
+        ContextInput(identity="SAM", chat_turns=[chat_turns[1]], message="дальше"),
+        thread_docs=thread_docs,
+        keep_recent=1,
+    )
+    spans_non_sum = frame_non_sum["thread"]["turn_spans"]
+    assert len(spans_non_sum) == 1
+    assert spans_non_sum[0]["item_id"] == "user_quote"
+    assert spans_non_sum[0]["is_summary"] is False
+    assert spans_non_sum[0]["compression_level"] == 0
+
+
+@pytest.mark.parametrize("summary_turn_role", ["summary", "user", "assistant"])
+def test_thread_turn_spans_no_id_shift_when_expired_tool_omitted(summary_turn_role: str) -> None:
+    """Пропуск просроченного tool в chat_turns (3 vs 4) не сдвигает item_id и не путает сводку с user."""
+    thread_docs = [
+        {"_id": "sum_b2", "role": "summary", "is_summary": True, "compression_level": 2, "content": "итог по прошлым шагам"},
+        {"_id": "u1", "role": "user", "content": "вопрос пользователя"},
+        {"_id": "expired_tool", "role": "tool", "content": "просроченный вывод"},
+        {"_id": "a1", "role": "assistant", "content": "ответ ассистента"},
+    ]
+    chat_turns = [
+        {"role": summary_turn_role, "content": "[Сводка B2] итог по прошлым шагам"},
+        {"role": "user", "content": "вопрос пользователя"},
+        {"role": "assistant", "content": "ответ ассистента"},
+    ]
+
+    frame = inspect_context_frame(
+        ContextInput(identity="SAM", chat_turns=chat_turns, message="дальше"),
+        thread_docs=thread_docs,
+        keep_recent=1,
+    )
+    spans = frame["thread"]["turn_spans"]
+    assert [(s["item_id"], s["compression_level"], s["is_summary"]) for s in spans] == [
+        ("sum_b2", 2, True),
+        ("u1", 0, False),
+        ("a1", 0, False),
+    ]
+
+    # Неизвестный синтетический tool-ход не получает чужой item_id (отдаётся None)
+    frame_extra = inspect_context_frame(
+        ContextInput(
+            identity="SAM",
+            chat_turns=[chat_turns[1], {"role": "tool", "content": "untracked"}, chat_turns[2]],
+            message="дальше",
+        ),
+        thread_docs=[thread_docs[1], thread_docs[3]],
+    )
+    assert [s["item_id"] for s in frame_extra["thread"]["turn_spans"]] == ["u1", None, "a1"]

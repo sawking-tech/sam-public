@@ -288,5 +288,106 @@ def test_resolve_static_prefix_freeze_and_refresh_window(
     store.close()
 
 
+def test_snapshot_store_hidden_items_across_fold_and_lookup(tmp_path: Path) -> None:
+    db_file = tmp_path / "hidden.db"
+    store = ContextSnapshotStore(db_file, max_deltas=10)
+
+    assert store.get_snapshot_hidden("missing") == {
+        "session_id": "missing",
+        "seq": 0,
+        "items": [],
+        "has_base": False,
+    }
+    assert store.get_snapshot_hidden("missing", seq=0) is None
+
+    def _hidden_for(step: int) -> list[dict]:
+        return [
+            {
+                "id": f"h{i}",
+                "role": "user",
+                "compression_level": 0,
+                "chars": 10 + i,
+                "preview": f"hidden {i}",
+                "status": "ignored",
+                "reason": "manual_inspector",
+                "can_restore": True,
+            }
+            for i in range(step % 4)
+        ]
+
+    for step in range(13):
+        st = {**_sample_state(step), "hidden_items": _hidden_for(step)}
+        store.record_state("s_hid", st, actor="human" if step else "system", action=f"step_{step}")
+
+    trail = store.list_trail("s_hid")
+    assert trail["base_seq"] == 2
+    assert [s["seq"] for s in trail["steps"]] == list(range(12, 2, -1))
+    assert {s["seq"]: s["hidden_count"] for s in trail["steps"]} == {seq: seq % 4 for seq in range(3, 13)}
+
+    store.close()
+    reopened = ContextSnapshotStore(db_file, max_deltas=10)
+
+    latest = reopened.get_snapshot_hidden("s_hid")
+    assert latest is not None and latest["seq"] == 12 and latest["has_base"] is True
+    assert latest["items"] == _hidden_for(12)
+
+    at_base = reopened.get_snapshot_hidden("s_hid", seq=2)
+    assert at_base is not None and at_base["seq"] == 2 and at_base["items"] == _hidden_for(2)
+
+    at_mid = reopened.get_snapshot_hidden("s_hid", seq=7)
+    assert at_mid is not None and at_mid["seq"] == 7 and at_mid["items"] == _hidden_for(7)
+
+    assert reopened.get_snapshot_hidden("s_hid", seq=1) is None
+    assert reopened.get_snapshot_hidden("s_hid", seq=999) is None
+    reopened.close()
+
+
+def test_legacy_snapshot_and_delta_without_hidden_items_key_backward_compat(tmp_path: Path) -> None:
+    import json
+
+    prev_legacy = _sample_state(1)
+    curr_legacy = _sample_state(2)
+    assert "hidden_items" not in prev_legacy and "hidden_items" not in curr_legacy
+
+    delta = diff_states(prev_legacy, curr_legacy)
+    assert delta["hidden_items"] is None
+    applied = apply_delta(prev_legacy, delta)
+    assert applied == curr_legacy
+    assert "hidden_items" not in applied
+
+    # Симулируем старую запись в SQLite, где ни в base_json, ни в delta_json нет ключа hidden_items
+    legacy_delta_without_key = {k: v for k, v in delta.items() if k != "hidden_items"}
+    db_file = tmp_path / "legacy_hidden.db"
+    store = ContextSnapshotStore(db_file)
+    store.close()
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            "INSERT INTO context_snapshots (session_id, base_seq, base_json, updated_at) VALUES (?, 0, ?, '2026-01-01T00:00:00Z')",
+            ("old", json.dumps(prev_legacy)),
+        )
+        conn.execute(
+            "INSERT INTO context_deltas (session_id, seq, ts, actor, action, summary, delta_json) "
+            "VALUES (?, 1, '2026-01-01T00:01:00Z', 'model', 'turn', 'legacy', ?)",
+            ("old", json.dumps(legacy_delta_without_key)),
+        )
+
+    reopened = ContextSnapshotStore(db_file)
+    trail = reopened.list_trail("old")
+    assert trail["has_base"] is True and len(trail["steps"]) == 1
+    assert trail["steps"][0]["hidden_count"] == 0
+
+    for q_seq in (None, 0, 1):
+        hid = reopened.get_snapshot_hidden("old", seq=q_seq)
+        assert hid is not None and hid["has_base"] is True and hid["items"] == []
+
+    # Новая запись с hidden_items поверх старой базы работает без сбоев
+    next_state = {**_sample_state(3), "hidden_items": [{"id": "m1", "status": "ignored"}]}
+    reopened.record_state("old", next_state, actor="human", action="thread.ignore")
+    assert reopened.list_trail("old")["steps"][0]["hidden_count"] == 1
+    latest = reopened.get_snapshot_hidden("old")
+    assert latest is not None and latest["seq"] == 2 and latest["items"] == [{"id": "m1", "status": "ignored"}]
+    reopened.close()
+
+
 # TODO(kv-provider-usage-telemetry): cover provider_usage persistence across base+delta compaction.
 # TODO(context-semantic-chunks-group-ops): cover chunk-level ignore_blocks diffing in ContextSnapshotStore.
