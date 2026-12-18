@@ -507,3 +507,32 @@ async def test_run_turn_injects_pin_bottom_and_ticks_ttl_only_on_user_turns(tmp_
     reloaded = WorkingBoard.load(board_path)
     assert reloaded.slots[0].pin_zone == PIN_NONE and reloaded.slots[0].pinned is False
     assert reloaded.slots[0].ttl_turns is None
+
+
+def test_prompt_parts_orders_interleaved_buckets_strictly_b3_to_b0() -> None:
+    history = [
+        {"_id": "b3-0", "role": "summary", "is_summary": True, "compression_level": 3, "time_range": "02:00", "content": "B3 02:00"},
+        {"_id": "b2-1", "role": "summary", "is_summary": True, "compression_level": 2, "time_range": "03:05", "content": "B2 03:05"},
+        {"_id": "b2-2", "role": "summary", "is_summary": True, "compression_level": 2, "time_range": "03:42", "content": "B2 03:42"},
+        {"_id": "b1-th", "role": "summary", "is_summary": True, "compression_level": 1, "summary_channel": "thoughts", "time_range": "05:10", "content": "B1 thoughts 05:10"},
+        {"_id": "b2-3", "role": "summary", "is_summary": True, "compression_level": 2, "time_range": "07:43", "content": "B2 07:43"},
+        {"_id": "b1-t", "role": "summary", "is_summary": True, "compression_level": 1, "time_range": "07:45", "content": "B1 talk 07:45"},
+        {"_id": "u0", "role": "user", "content": "B0 user 07:58"},
+        {"_id": "a0", "role": "assistant", "content": "B0 assistant 07:59"},
+    ]
+    parts = runner.prompt_parts(runner_deps(), "default", "новый вопрос", history, "", {"prompt_format": "standard"})
+    texts = [t["content"] for t in parts.chat_turns]
+    assert len(texts) == 8
+    expected_substrings = [
+        "B3 02:00",
+        "B2 03:05",
+        "B2 03:42",
+        "B2 07:43",
+        "B1 thoughts 05:10",
+        "B1 talk 07:45",
+        "B0 user 07:58",
+        "B0 assistant 07:59",
+    ]
+    for turn_text, needle in zip(texts, expected_substrings):
+        assert needle in turn_text
+    assert [t["role"] for t in parts.chat_turns[-2:]] == ["user", "assistant"]

@@ -213,9 +213,9 @@ _soul.store().refresh()   # первый снимок - на старте, не 
 
 
 def get_session_history(session_id: str, limit: int | None = None) -> list:
-    """История сессии: не больше limit видимых записей (сводки B3+B2+B1 и сырой хвост B0) по хронологии."""
+    """История сессии: активные сводки (B3+B2+B1, talk+thoughts) и сырой хвост B0 до limit по хронологии."""
     eff_limit = _runner_module.HISTORY_LIMIT if limit is None else limit
-    return session_repo.get_recent(session_id, eff_limit)
+    return _compression_module.fetch_recent_with_summaries(session_repo, session_id, eff_limit)
 
 
 def turn_history(session_id: str, limit: int | None = None) -> list:

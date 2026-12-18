@@ -176,10 +176,6 @@
 
 .ctx-bar {
   flex: none;
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 4px;
   padding: 5px 6px;
   background: var(--panel);
   border: 1px solid var(--line);
@@ -187,22 +183,74 @@
   min-width: 0;
 }
 
-.ctx-bar-row {
+.ctx-bar-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 132px)) minmax(0, auto);
+  justify-content: start;
+  align-items: center;
+  gap: 5px 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.ctx-session-select-cell {
+  grid-column: 1 / span 2;
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+
+.ctx-session-select-cell #session-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+}
+
+.ctx-bar-new-id {
+  grid-column: 3;
+  width: 100%;
+}
+
+.ctx-bar-grid .ctx-meter {
+  grid-column: 4 / span 2;
+  width: 100%;
+  min-width: 0;
+  justify-content: space-between;
+}
+
+.ctx-bar-grid .ctx-meter #tokens-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-bar-kv,
+.ctx-bar-grid #kv-status-badge {
+  grid-column: 6;
+  width: 100%;
+  justify-content: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ctx-bar-tail {
+  grid-column: 7;
+  display: flex;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 4px 6px;
   min-width: 0;
 }
 
-.ctx-bar-status,
-.ctx-bar-actions {
-  justify-content: space-between;
+.ctx-bar-act,
+.ctx-clear-wrap > .ctx-btn {
+  width: 100%;
+  min-width: 0;
 }
 
-.ctx-row-left,
-.ctx-row-right,
-.ctx-session-box,
 .ctx-caret-meta,
 .ctx-caret-actions,
 .ctx-inline-tools {
@@ -211,11 +259,6 @@
   align-items: center;
   gap: 4px 6px;
   min-width: 0;
-}
-
-.ctx-row-right {
-  margin-left: auto;
-  justify-content: flex-end;
 }
 
 .ctx-bar .filter-sel,
@@ -2486,15 +2529,37 @@
   color: var(--muted);
 }
 
-@media (max-width: 720px) {
-  .ctx-row-left,
-  .ctx-row-right {
-    width: 100%;
+/* Tablet viewports (641px..860px): compact aligned grid without clipping */
+@media (max-width: 860px) and (min-width: 641px) {
+  .ctx-bar-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
   }
 
-  .ctx-row-right {
-    margin-left: 0;
-    justify-content: flex-start;
+  .ctx-session-select-cell {
+    grid-column: 1 / span 3;
+  }
+
+  .ctx-bar-new-id {
+    grid-column: 4;
+  }
+
+  .ctx-bar-tail {
+    grid-column: 5 / span 2;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .ctx-bar-grid .ctx-meter {
+    grid-column: 1 / span 4;
+  }
+
+  .ctx-bar-kv,
+  .ctx-bar-grid #kv-status-badge {
+    grid-column: 5 / span 2;
+  }
+
+  .ctx-bar .ctx-btn-kbd {
+    display: none;
   }
 }
 
@@ -2516,13 +2581,61 @@
     position: relative;
   }
 
-  .ctx-bar-actions,
-  .ctx-session-box,
+  .ctx-bar-grid {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    gap: 4px;
+  }
+
+  .ctx-session-select-cell {
+    grid-column: 1 / span 10;
+  }
+
+  .ctx-bar-new-id {
+    grid-column: 11 / span 2;
+    padding: 0;
+  }
+
+  .ctx-bar-grid .ctx-meter {
+    grid-column: 1 / span 5;
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+
+  .ctx-bar-grid .ctx-mini-bar {
+    width: 26px;
+  }
+
+  .ctx-bar-kv,
+  .ctx-bar-grid #kv-status-badge {
+    grid-column: 6 / span 4;
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+
+  .ctx-bar-tail {
+    grid-column: 10 / span 3;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+    min-width: 0;
+  }
+
+  .ctx-bar-tail #ws-badge {
+    width: 100%;
+    justify-content: center;
+    padding: 0 4px;
+    font-size: 10.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ctx-bar-act {
+    grid-column: span 2;
+  }
+
   .ctx-compare-bar-left {
     width: 100%;
   }
 
-  #session-select,
   #compare-select {
     flex: 1 1 140px;
     min-width: 0;
@@ -2542,24 +2655,12 @@
     font-size: 16px;
   }
 
-  .ctx-bar-actions {
-    display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    gap: 4px;
-  }
-
-  .ctx-bar-actions > .ctx-row-left,
-  .ctx-bar-actions > .ctx-row-right {
-    display: contents;
-  }
-
   .ctx-clear-wrap {
     position: static;
     width: 100%;
   }
 
-  .ctx-bar-actions .ctx-row-left > .ctx-btn,
-  .ctx-bar-actions .ctx-row-right > .ctx-btn,
+  .ctx-bar-grid .ctx-bar-act,
   .ctx-clear-wrap > .ctx-btn {
     width: 100%;
     height: auto;
@@ -2660,6 +2761,12 @@
   .cm-search input {
     min-height: 40px;
     touch-action: manipulation;
+  }
+
+  .ctx-bar .ctx-btn,
+  .ctx-bar .filter-sel {
+    height: auto;
+    min-height: 40px;
   }
 
   .ctx-shell-insp-btn {

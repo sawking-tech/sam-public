@@ -430,7 +430,10 @@ def prompt_parts(
 
     rules = [GUARD_SECRET_RULES, *([GUARD_INLINE_RULES] if deps.guard_inline else [])]
 
+    from .compression import order_thread_by_buckets
+
     prompt_format = llm_config.get("prompt_format", "standard")
+    history = order_thread_by_buckets(history)
     history, message = _take_current_phrase(deps, history, message)
     summary_parts: list[str] = []
     chat_turns: list[dict] = []

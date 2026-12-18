@@ -91,24 +91,29 @@ class SqliteSessionRepo:
             docs = [loads_doc(r["doc"]) for r in rows]
         else:
             r_msgs = self._store.fetchall(
-                "SELECT doc FROM sessions WHERE session_id = ? AND ignored = 0 AND is_summary = 0 "
+                "SELECT rowid, doc FROM sessions WHERE session_id = ? AND ignored = 0 AND is_summary = 0 "
                 "ORDER BY timestamp DESC, rowid DESC LIMIT ?",
                 (session_id, limit),
             )
             r_talk = self._store.fetchall(
-                "SELECT doc FROM sessions WHERE session_id = ? AND ignored = 0 AND is_summary = 1 "
+                "SELECT rowid, doc FROM sessions WHERE session_id = ? AND ignored = 0 AND is_summary = 1 "
                 "AND summary_channel != ? ORDER BY timestamp DESC, rowid DESC LIMIT ?",
                 (session_id, THOUGHTS_CHANNEL, summaries),
             )
-            docs = [loads_doc(r["doc"]) for r in r_msgs] + [loads_doc(r["doc"]) for r in r_talk]
+            merged: list[tuple[int, dict]] = [
+                (int(r["rowid"]), loads_doc(r["doc"])) for r in r_msgs
+            ] + [
+                (int(r["rowid"]), loads_doc(r["doc"])) for r in r_talk
+            ]
             if thought_summaries:
                 r_th = self._store.fetchall(
-                    "SELECT doc FROM sessions WHERE session_id = ? AND ignored = 0 AND is_summary = 1 "
-                    "AND summary_channel = ? ORDER BY timestamp DESC, id DESC LIMIT ?",
+                    "SELECT rowid, doc FROM sessions WHERE session_id = ? AND ignored = 0 AND is_summary = 1 "
+                    "AND summary_channel = ? ORDER BY timestamp DESC, rowid DESC LIMIT ?",
                     (session_id, THOUGHTS_CHANNEL, thought_summaries),
                 )
-                docs += [loads_doc(r["doc"]) for r in r_th]
-            docs.sort(key=lambda d: _norm_dt(d.get("timestamp")), reverse=True)
+                merged += [(int(r["rowid"]), loads_doc(r["doc"])) for r in r_th]
+            merged.sort(key=lambda pair: (_norm_dt(pair[1].get("timestamp")), pair[0]))
+            return [doc for _, doc in merged]
         return list(reversed(docs))
 
     def active_summaries(self, session_id: str, channel: str | None = None) -> list[dict]:

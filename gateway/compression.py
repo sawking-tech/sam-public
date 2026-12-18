@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
+import math
 import os
 import re
 import time
@@ -52,11 +54,28 @@ COMPRESS_BLOCK_MAX_LINES = env_int("SAM_COMPRESS_BLOCK_MAX_LINES", 12)
 COMPRESS_BLOCK_MAX_CHARS = env_int("SAM_COMPRESS_BLOCK_MAX_CHARS", 500)
 BLOCK_OMITTED_ONE = "[… опущено как неважное; оригинал в архиве]"
 BLOCK_OMITTED_MANY = "[… опущено как неважное ({n} бл.); оригинал в архиве]"
+_BLOCK_OMITTED_RE = re.compile(
+    r"^(?:"
+    + re.escape(BLOCK_OMITTED_ONE)
+    + r"|"
+    + re.escape(BLOCK_OMITTED_MANY).replace(r"\{n\}", r"\d+")
+    + r")$"
+)
 BLOCK_CUT_INTO = "блоки вырезаны в {msg_id}"
 
 GROUP_MIN = 2
 GROUP_MAX = 4
 DEFAULT_GROUP_SIZE = 3
+SUMMARY_FETCH_CAP = 500
+PROTECTED_SUMMARY_MIN_FLOOR = 3
+PROTECTED_BUCKET_MIN_LEVEL = 2
+DEFAULT_LEGACY_IGNORE_CONFIDENCE = 0.50
+IGNORE_CONFIDENCE_THRESHOLDS: dict[int, float] = {
+    0: 0.50,
+    1: 0.70,
+    2: 0.85,
+    3: 0.92,
+}
 IGNORED_OFFTOPIC = "оффтоп/неважное при сжатии"
 # Пропускает короткие филлеры/оффтоп вроде «ага» или «Оффтоп_2 ага, просто мимо прохожу» (33 зн.), но защищает критику и команды.
 USER_IGNORE_MAX_CHARS = env_int("SAM_COMPRESS_USER_IGNORE_MAX_CHARS", 40)
@@ -282,13 +301,17 @@ def message_blocks(
     return split_semantic_blocks(text, max_lines=max_lines, max_chars=max_chars)
 
 
+def _is_omitted_placeholder(block: str) -> bool:
+    return bool(_BLOCK_OMITTED_RE.match(block.strip()))
+
+
 def strip_ignored_blocks(
     doc: dict,
     drop_indices: list[int],
     max_lines: int = COMPRESS_BLOCK_MAX_LINES,
     max_chars: int = COMPRESS_BLOCK_MAX_CHARS,
 ) -> dict | None:
-    """Вырезает указанные блоки и подставляет компактный плейсхолдер без потери смысла; None если не осталось блоков."""
+    """Вырезает указанные блоки и подставляет компактный плейсхолдер без потери смысла; None если не осталось содержательных блоков."""
     blocks = message_blocks(doc, max_lines=max_lines, max_chars=max_chars)
     if not blocks:
         return None
@@ -296,6 +319,8 @@ def strip_ignored_blocks(
     if not drop_set:
         return doc
     if len(drop_set) >= len(blocks):
+        return None
+    if not any(i not in drop_set and not _is_omitted_placeholder(blk) for i, blk in enumerate(blocks)):
         return None
     parts: list[str] = []
     run = 0
@@ -678,6 +703,73 @@ class SlicePlan:
     groups: list[list[int]]
     ignore_blocks: dict[int, list[int]] = field(default_factory=dict)
     defer: list[int] = field(default_factory=list)
+    ignore_confidence: dict[int, float] = field(default_factory=dict)
+
+
+def _summary_channel_key(doc: dict) -> str:
+    return THOUGHTS_CHANNEL if doc.get(SUMMARY_CHANNEL) == THOUGHTS_CHANNEL else TALK
+
+
+def order_thread_by_buckets(docs: list[dict], max_level: int | None = None) -> list[dict]:
+    """Упорядочить записи треда строго по убыванию бакетов (B3 -> B2 -> B1 -> B0), сохраняя хронологию внутри бакета."""
+    if len(docs) <= 1:
+        return list(docs)
+    eff_max = (
+        max_level
+        if max_level is not None
+        else max(
+            [
+                3,
+                *(
+                    int(d.get("compression_level") or 0)
+                    for d in docs
+                    if isinstance(d, dict) and d.get("role") == "summary"
+                ),
+            ]
+        )
+    )
+    return sorted(
+        docs,
+        key=lambda d: -bucket_level_of(d, eff_max) if isinstance(d, dict) else 0,
+    )
+
+
+def fetch_recent_with_summaries(session_repo, session_id: str, limit: int) -> list[dict]:
+    """Выбрать сырой хвост до `limit` плюс активные сводки (`talk` и `thoughts`) отдельно от окна `limit`."""
+    if session_repo is None:
+        return []
+    sum_cap = max(int(limit), SUMMARY_FETCH_CAP)
+    fn = session_repo.get_recent
+    supports_summary_kwargs = False
+    try:
+        params = inspect.signature(fn).parameters
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        supports_summary_kwargs = has_var_kw or ("summaries" in params and "thought_summaries" in params)
+    except (TypeError, ValueError):
+        supports_summary_kwargs = False
+    if supports_summary_kwargs:
+        return order_thread_by_buckets(list(fn(session_id, limit, summaries=sum_cap, thought_summaries=sum_cap)))
+    return order_thread_by_buckets(list(fn(session_id, limit)))
+
+
+def _parse_ignore_entry(entry: object, total: int) -> tuple[int, float] | None:
+    """Разобрать элемент 'ignore': либо int (legacy confidence), либо {'idx': int, 'confidence': float}."""
+    if isinstance(entry, int) and not isinstance(entry, bool):
+        if not (0 <= entry < total):
+            return None
+        return entry, DEFAULT_LEGACY_IGNORE_CONFIDENCE
+    if isinstance(entry, dict):
+        idx = entry.get("idx")
+        conf = entry.get("confidence")
+        if not isinstance(idx, int) or isinstance(idx, bool) or not (0 <= idx < total):
+            return None
+        if isinstance(conf, bool) or not isinstance(conf, (int, float)):
+            return None
+        conf_f = float(conf)
+        if not math.isfinite(conf_f) or not (0.0 <= conf_f <= 1.0):
+            return None
+        return idx, conf_f
+    return None
 
 
 def _parse_block_drop(idx: int, raw_val, n_blocks: int | None) -> list[int] | None:
@@ -704,6 +796,9 @@ def validate_ai_plan(
     min_size: int = GROUP_MIN,
     max_size: int = GROUP_MAX,
     block_counts: list[int] | None = None,
+    *,
+    items: list[dict] | None = None,
+    require_same_channel: bool = False,
 ) -> SlicePlan | None:
     """Проверяет JSON-план от ИИ ('ignore', 'ignore_blocks', 'defer', 'groups' по 2..4 без пропусков и дублей)."""
     if not isinstance(raw_plan, dict) or total <= 0:
@@ -718,11 +813,15 @@ def validate_ai_plan(
 
     seen: set[int] = set()
     ignored: list[int] = []
+    ignore_confidence: dict[int, float] = {}
     for x in raw_ignore:
-        if not isinstance(x, int) or isinstance(x, bool) or not (0 <= x < total) or x in seen:
+        parsed = _parse_ignore_entry(x, total)
+        if parsed is None or parsed[0] in seen:
             return None
-        seen.add(x)
-        ignored.append(x)
+        idx, conf = parsed
+        seen.add(idx)
+        ignored.append(idx)
+        ignore_confidence[idx] = conf
 
     defer: list[int] = []
     max_defer = min(2, max(0, total - min_size))
@@ -749,6 +848,9 @@ def validate_ai_plan(
         clean_g.sort()
         if len(clean_g) > max_size:
             return None
+        if items is not None and require_same_channel and len(clean_g) >= 2:
+            if len({_summary_channel_key(items[x]) for x in clean_g}) > 1:
+                return None
         groups.append(clean_g)
 
     if len(seen) != total:
@@ -770,10 +872,14 @@ def validate_ai_plan(
         drop = _parse_block_drop(idx, val, n_blocks)
         if drop is None:
             return None
-        if n_blocks is not None and len(drop) >= n_blocks:
-            # Все блоки записи вырезаны — переводим саму запись в ignore целиком
+        all_dropped = (n_blocks is not None and len(drop) >= n_blocks) or (
+            items is not None and idx < len(items) and strip_ignored_blocks(items[idx], drop) is None
+        )
+        if all_dropped:
+            # Все содержательные блоки записи вырезаны — переводим саму запись в ignore с confidence=0.0 (не пройдёт скрытый порог)
             ignore_set.add(idx)
             ignored.append(idx)
+            ignore_confidence[idx] = 0.0
             groups = [[item for item in grp if item != idx] for grp in groups]
         else:
             ignore_blocks[idx] = drop
@@ -784,7 +890,13 @@ def validate_ai_plan(
         return None
     groups.sort(key=lambda grp: grp[0])
     ignored.sort()
-    return SlicePlan(ignore=ignored, groups=groups, ignore_blocks=ignore_blocks, defer=defer)
+    return SlicePlan(
+        ignore=ignored,
+        groups=groups,
+        ignore_blocks=ignore_blocks,
+        defer=defer,
+        ignore_confidence=ignore_confidence,
+    )
 
 
 def local_slot_cap(spec: BucketSpec) -> int:
@@ -815,11 +927,15 @@ def validate_local_compact_plan(
 
     seen: set[int] = set()
     ignored: list[int] = []
+    ignore_confidence: dict[int, float] = {}
     for x in raw_ignore:
-        if not isinstance(x, int) or isinstance(x, bool) or not (0 <= x < total) or x in seen:
+        parsed = _parse_ignore_entry(x, total)
+        if parsed is None or parsed[0] in seen:
             return None
-        seen.add(x)
-        ignored.append(x)
+        idx, conf = parsed
+        seen.add(idx)
+        ignored.append(idx)
+        ignore_confidence[idx] = conf
 
     ignore_blocks: dict[int, list[int]] = {}
     for k, val in raw_ib.items():
@@ -836,8 +952,9 @@ def validate_local_compact_plan(
         if drop is None:
             return None
         seen.add(idx)
-        if len(drop) >= n_blocks:
+        if len(drop) >= n_blocks or strip_ignored_blocks(items[idx], drop, max_lines=max_lines, max_chars=max_chars) is None:
             ignored.append(idx)
+            ignore_confidence[idx] = 0.0
         else:
             ignore_blocks[idx] = drop
 
@@ -865,7 +982,13 @@ def validate_local_compact_plan(
         return None
     groups.sort(key=lambda grp: grp[0])
     ignored.sort()
-    return SlicePlan(ignore=ignored, groups=groups, ignore_blocks=ignore_blocks, defer=[])
+    return SlicePlan(
+        ignore=ignored,
+        groups=groups,
+        ignore_blocks=ignore_blocks,
+        defer=[],
+        ignore_confidence=ignore_confidence,
+    )
 
 
 def needs_compression(messages: list[dict], chunk: int = COMPRESS_CHUNK, chunk_tokens: int = CHUNK_TOKENS,
@@ -1425,21 +1548,38 @@ def _is_protected_user_ignore(items: list[dict], idx: int) -> bool:
     return len(text) > USER_IGNORE_MAX_CHARS or "?" in text or "http://" in low or "https://" in low
 
 
-def _rescue_protected_ignores(plan: SlicePlan, items: list[dict]) -> SlicePlan:
-    """Возвращает защищённые user-реплики из plan.ignore в ближайшие хронологические группы."""
-    rescued = [idx for idx in plan.ignore if _is_protected_user_ignore(items, idx)]
-    if not rescued:
+def _return_ignores_to_groups(
+    plan: SlicePlan,
+    returned_indices: list[int],
+    *,
+    items: list[dict] | None = None,
+    same_channel_only: bool = False,
+) -> SlicePlan:
+    """Возвращает отклонённые индексы из plan.ignore в ближайшие хронологические группы."""
+    if not returned_indices:
         return plan
-    rescued_set = set(rescued)
-    keep_ignore = [idx for idx in plan.ignore if idx not in rescued_set]
+    returned_set = set(returned_indices)
+    keep_ignore = [idx for idx in plan.ignore if idx not in returned_set]
+    keep_conf = {idx: plan.ignore_confidence[idx] for idx in keep_ignore if idx in plan.ignore_confidence}
     groups = [list(g) for g in plan.groups] or [[]]
-    for idx in sorted(rescued):
-        best_gi = min(
-            range(len(groups)),
-            key=lambda gi: min((abs(x - idx) for x in groups[gi]), default=0),
-        )
-        groups[best_gi].append(idx)
-        groups[best_gi].sort()
+    for idx in sorted(returned_set):
+        if same_channel_only and items is not None:
+            idx_ch = _summary_channel_key(items[idx])
+            cand_gis = [
+                gi for gi, g in enumerate(groups)
+                if not g or _summary_channel_key(items[g[0]]) == idx_ch
+            ]
+        else:
+            cand_gis = list(range(len(groups)))
+        if cand_gis:
+            best_gi = min(
+                cand_gis,
+                key=lambda gi: min((abs(x - idx) for x in groups[gi]), default=0),
+            )
+            groups[best_gi].append(idx)
+            groups[best_gi].sort()
+        else:
+            groups.append([idx])
     normalized: list[list[int]] = []
     for g in groups:
         if not g:
@@ -1452,7 +1592,121 @@ def _rescue_protected_ignores(plan: SlicePlan, items: list[dict]) -> SlicePlan:
             g = g[split_at:]
         normalized.append(g)
     normalized.sort(key=lambda g: g[0])
-    return SlicePlan(ignore=keep_ignore, groups=normalized, ignore_blocks=plan.ignore_blocks, defer=plan.defer)
+    return SlicePlan(
+        ignore=keep_ignore,
+        groups=normalized,
+        ignore_blocks=plan.ignore_blocks,
+        defer=plan.defer,
+        ignore_confidence=keep_conf,
+    )
+
+
+def _rescue_protected_ignores(plan: SlicePlan, items: list[dict]) -> SlicePlan:
+    """Возвращает защищённые user-реплики из plan.ignore в ближайшие хронологические группы."""
+    rescued = [idx for idx in plan.ignore if _is_protected_user_ignore(items, idx)]
+    return _return_ignores_to_groups(plan, rescued)
+
+
+def apply_ignore_policy(
+    plan: SlicePlan,
+    items: list[dict],
+    *,
+    level: int,
+    total_bucket_count: int | None = None,
+    rescue_to_groups: bool = True,
+) -> SlicePlan:
+    """Применить скрытый порог уверенности по уровню бакета и несжимаемый пол для B2/B3."""
+    if not plan.ignore:
+        return plan
+    default_thresh = IGNORE_CONFIDENCE_THRESHOLDS[max(IGNORE_CONFIDENCE_THRESHOLDS)]
+    threshold = IGNORE_CONFIDENCE_THRESHOLDS.get(level, default_thresh)
+    eligible: list[tuple[int, float]] = []
+    rejected: list[int] = []
+    for idx in plan.ignore:
+        conf = plan.ignore_confidence.get(idx, DEFAULT_LEGACY_IGNORE_CONFIDENCE)
+        if conf >= threshold:
+            eligible.append((idx, conf))
+        else:
+            rejected.append(idx)
+
+    if level >= PROTECTED_BUCKET_MIN_LEVEL and eligible:
+        bucket_count = total_bucket_count if total_bucket_count is not None else len(items)
+        max_allowed = max(0, bucket_count - PROTECTED_SUMMARY_MIN_FLOOR)
+        if len(eligible) > max_allowed:
+            ranked = sorted(eligible, key=lambda pair: (-pair[1], -pair[0]))
+            keep_set = {idx for idx, _ in ranked[:max_allowed]}
+            for idx, _ in eligible:
+                if idx not in keep_set:
+                    rejected.append(idx)
+
+    if not rejected:
+        return plan
+    if rescue_to_groups:
+        return _return_ignores_to_groups(
+            plan,
+            rejected,
+            items=items,
+            same_channel_only=(level >= 1),
+        )
+    rejected_set = set(rejected)
+    keep_ignore = [idx for idx in plan.ignore if idx not in rejected_set]
+    keep_conf = {idx: plan.ignore_confidence[idx] for idx in keep_ignore if idx in plan.ignore_confidence}
+    return SlicePlan(
+        ignore=keep_ignore,
+        groups=plan.groups,
+        ignore_blocks=plan.ignore_blocks,
+        defer=plan.defer,
+        ignore_confidence=keep_conf,
+    )
+
+
+def _enforce_local_bucket_floor(plan: SlicePlan, items: list[dict], level: int) -> SlicePlan:
+    """Защитить несжимаемый пол B2/B3 и применить скрытые пороги уверенности в локальном плане сжатия."""
+    groups = list(plan.groups)
+    projected_count = len(items)
+    if level >= PROTECTED_BUCKET_MIN_LEVEL and groups:
+        kept_groups: list[list[int]] = []
+        for grp in reversed(groups):
+            reduction = max(0, len(grp) - 1)
+            if projected_count - reduction >= PROTECTED_SUMMARY_MIN_FLOOR:
+                kept_groups.append(grp)
+                projected_count -= reduction
+        kept_groups.reverse()
+        groups = kept_groups
+    bounded = SlicePlan(
+        ignore=plan.ignore,
+        groups=groups,
+        ignore_blocks=plan.ignore_blocks,
+        defer=plan.defer,
+        ignore_confidence=plan.ignore_confidence,
+    )
+    return apply_ignore_policy(
+        bounded,
+        items,
+        level=level,
+        total_bucket_count=projected_count,
+        rescue_to_groups=False,
+    )
+
+
+def _pick_b3_bottom_slice(items: list[dict], max_msgs: int) -> list[dict]:
+    """Выбрать одноканальный нижний/свежий срез B3 для сжатия 2->1 (до GROUP_MAX->1) без нарушения пола >=3 и KV-верха."""
+    if len(items) <= PROTECTED_SUMMARY_MIN_FLOOR:
+        return []
+    excess = max(1, len(items) - max_msgs)
+    max_take_for_floor = len(items) - PROTECTED_SUMMARY_MIN_FLOOR + 1
+    desired = min(max(GROUP_MIN, min(GROUP_MAX, excess + 1)), max_take_for_floor)
+    if desired < GROUP_MIN:
+        return []
+
+    bottom_ch = _summary_channel_key(items[-1])
+    other_ch = TALK if bottom_ch == THOUGHTS_CHANNEL else THOUGHTS_CHANNEL
+    for ch in (bottom_ch, other_ch):
+        ch_items = [d for d in items if _summary_channel_key(d) == ch]
+        if len(ch_items) >= GROUP_MIN:
+            take = min(desired, len(ch_items))
+            return list(ch_items[-take:])
+    return []
 
 
 async def _plan_slice(
@@ -1462,6 +1716,8 @@ async def _plan_slice(
     llm_config: dict,
     planner: BufferPlanner | None,
     session_id: str = "",
+    *,
+    total_bucket_count: int | None = None,
 ) -> SlicePlan:
     """Выбор ИИ-планировщика (ignore + ignore_blocks + defer + группы 2..4) с детерминированным fallback."""
     if planner is not None and len(items) >= GROUP_MIN:
@@ -1469,9 +1725,23 @@ async def _plan_slice(
         try:
             with token_usage.usage_scope(session_id or "default", token_usage.ROLE_SUMMARIZE):
                 raw = await planner(items, src_level, dst_level, llm_config)
-            checked = validate_ai_plan(raw, len(items), block_counts=block_counts)
+            checked = validate_ai_plan(
+                raw,
+                len(items),
+                block_counts=block_counts,
+                items=items,
+                require_same_channel=(src_level >= 1),
+            )
             if checked is not None:
-                return _rescue_protected_ignores(checked, items) if src_level == 0 else checked
+                if src_level == 0:
+                    checked = _rescue_protected_ignores(checked, items)
+                return apply_ignore_policy(
+                    checked,
+                    items,
+                    level=src_level,
+                    total_bucket_count=total_bucket_count,
+                    rescue_to_groups=True,
+                )
             if raw is not None:
                 print(f"[Compress/plan] B{src_level}->B{dst_level} rejected raw_plan={raw!r}, fallback")
         except Exception as e:
@@ -1730,18 +2000,35 @@ async def _merge_bucket_groups(
     event_emit: EventEmitter | None,
     call_state: dict[str, int],
     force_single_group: bool = False,
+    total_bucket_count: int | None = None,
+    removed_from_src_out: list[int] | None = None,
 ) -> tuple[int, list[dict]]:
-    """Сливает переполненную старую часть бакета Bl в сводки уровня dst_level, скрывая поглощённые в БД."""
+    """Сливает переполненную часть бакета Bl в сводки уровня dst_level, скрывая поглощённые в БД."""
     if len(items) < GROUP_MIN:
         return 0, []
 
     if force_single_group and len(items) > GROUP_MAX:
         plan = SlicePlan(ignore=[], groups=[list(range(len(items)))])
     else:
-        plan = await _plan_slice(items, src_level, dst_level, llm_config, planner, session_id=session_id)
+        plan = await _plan_slice(
+            items,
+            src_level,
+            dst_level,
+            llm_config,
+            planner,
+            session_id=session_id,
+            total_bucket_count=total_bucket_count,
+        )
+
+    protect_floor = src_level >= PROTECTED_BUCKET_MIN_LEVEL
+    same_level = src_level == dst_level
+    current_bucket_count = total_bucket_count if total_bucket_count is not None else len(items)
+    removed_from_src = 0
 
     if plan.ignore:
         session_repo.hide_ids([items[i]["_id"] for i in plan.ignore], IGNORED_OFFTOPIC)
+        current_bucket_count -= len(plan.ignore)
+        removed_from_src += len(plan.ignore)
 
     changed_docs: list[dict] = []
     merged_count = len(plan.ignore)
@@ -1762,8 +2049,14 @@ async def _merge_bucket_groups(
             kept_history.append(sub[0])
             continue
         if len(sub) == 1:
+            if protect_floor and not same_level and current_bucket_count - 1 < PROTECTED_SUMMARY_MIN_FLOOR:
+                kept_history.append(sub[0])
+                continue
             replaced = _replace_group(session_id, session_repo, sub, texts[0], dst_level)
             kept_history.append(replaced)
+            if not same_level:
+                current_bucket_count -= 1
+                removed_from_src += 1
             changed_docs.append({
                 "agg_id": sub[0].get("msg_id", ""), "del_ids": [],
                 "time_from": replaced.get("time_from", ""), "time_to": replaced.get("time_to", ""),
@@ -1771,6 +2064,11 @@ async def _merge_bucket_groups(
                 **({SUMMARY_CHANNEL: replaced[SUMMARY_CHANNEL]} if replaced.get(SUMMARY_CHANNEL) else {}),
             })
             merged_count += 1
+            continue
+
+        group_src_drop = (len(sub) - 1) if same_level else len(sub)
+        if protect_floor and current_bucket_count - group_src_drop < PROTECTED_SUMMARY_MIN_FLOOR:
+            kept_history.extend(sub)
             continue
 
         call_state["calls"] += 1
@@ -1783,20 +2081,29 @@ async def _merge_bucket_groups(
         with token_usage.usage_scope(session_id, token_usage.ROLE_SUMMARIZE):
             merged_text = await merger(texts, llm_config, bg)
         if is_trivial_summary(merged_text):
-            keeper = kept_history[-1] if kept_history else sub[0]
+            sub_ch = _summary_channel_key(sub[0])
+            same_ch_kept = [d for d in kept_history if _summary_channel_key(d) == sub_ch]
+            if same_ch_kept and (not protect_floor or current_bucket_count - len(sub) >= PROTECTED_SUMMARY_MIN_FLOOR):
+                keeper = same_ch_kept[-1]
+            else:
+                keeper = sub[0]
             span = joined_range(keeper, sub[-1])
             ts_to = sub[-1].get("ts_to") or _iso_ts(sub[-1].get("timestamp"))
             src_total = sum(max(1, int(d.get("source_msgs") or 1)) for d in sub if d is not keeper) + max(1, int(keeper.get("source_msgs") or 1))
             session_repo.extend_summary(keeper["_id"], sub[-1].get("time_to", ""), span, ts_to=ts_to, source_msgs=src_total)
             hidden = [d["_id"] for d in sub if d is not keeper]
             session_repo.hide_ids(hidden, REPEATS.format(msg_id=keeper.get("msg_id", "")))
-            if not kept_history:
+            if keeper is sub[0]:
                 kept_history.append({**keeper, "time_to": sub[-1].get("time_to", ""), "time_range": span, "ts_to": ts_to, "source_msgs": src_total})
+            current_bucket_count -= len(hidden)
+            removed_from_src += len(hidden)
             merged_count += len(hidden)
             continue
 
         merged = _replace_group(session_id, session_repo, sub, merged_text, dst_level)
         kept_history.append(merged)
+        current_bucket_count -= group_src_drop
+        removed_from_src += group_src_drop
         changed_docs.append({
             "agg_id": sub[0].get("msg_id", ""),
             "del_ids": [d.get("msg_id", "") for d in sub[1:]],
@@ -1805,6 +2112,8 @@ async def _merge_bucket_groups(
             **({SUMMARY_CHANNEL: merged[SUMMARY_CHANNEL]} if merged.get(SUMMARY_CHANNEL) else {}),
         })
         merged_count += len(sub)
+    if removed_from_src_out is not None:
+        removed_from_src_out[0] = removed_from_src
     return merged_count, changed_docs
 
 
@@ -1834,6 +2143,9 @@ async def _local_compact_bucket(
     if plan is None:
         if raw_plan is not None:
             print(f"[Compress/local] B{spec.level} rejected raw_plan={raw_plan!r}, fallback")
+        return 0, []
+    plan = _enforce_local_bucket_floor(plan, items, spec.level)
+    if not plan.ignore and not plan.ignore_blocks and not plan.groups:
         return 0, []
 
     changed_docs: list[dict] = []
@@ -1889,6 +2201,61 @@ async def _local_compact_bucket(
     return changed_cnt, changed_docs
 
 
+async def _merge_bucket_by_channels(
+    session_id: str,
+    llm_config: dict,
+    items: list[dict],
+    evicted: list[dict],
+    src_level: int,
+    dst_level: int,
+    *,
+    session_repo: SessionRepoProtocol,
+    merger: LLMMerger,
+    is_trivial_summary: Callable[[str], bool],
+    planner: BufferPlanner | None,
+    event_emit: EventEmitter | None,
+    call_state: dict[str, int],
+) -> tuple[int, list[dict]]:
+    """Сливает выталкиваемый срез раздельно по каналам talk/thoughts с живым учётом остатка бакета."""
+    talk_part = [d for d in evicted if _summary_channel_key(d) == TALK]
+    th_part = [d for d in evicted if _summary_channel_key(d) == THOUGHTS_CHANNEL]
+    total_changed, docs = 0, []
+    remaining_bucket_count = len(items)
+
+    for part in (talk_part, th_part):
+        if len(part) < GROUP_MIN:
+            continue
+        if src_level >= PROTECTED_BUCKET_MIN_LEVEL and remaining_bucket_count <= PROTECTED_SUMMARY_MIN_FLOOR:
+            break
+        eff_part = part
+        if src_level >= PROTECTED_BUCKET_MIN_LEVEL and src_level != dst_level:
+            max_evict_here = max(0, remaining_bucket_count - PROTECTED_SUMMARY_MIN_FLOOR)
+            if max_evict_here < GROUP_MIN:
+                continue
+            eff_part = part[:max_evict_here]
+        removed_box = [0]
+        cnt, ch_docs = await _merge_bucket_groups(
+            session_id, llm_config, eff_part, src_level, dst_level,
+            session_repo=session_repo, merger=merger, is_trivial_summary=is_trivial_summary,
+            planner=planner, event_emit=event_emit, call_state=call_state,
+            total_bucket_count=remaining_bucket_count,
+            removed_from_src_out=removed_box,
+        )
+        total_changed += cnt
+        docs.extend(ch_docs)
+        remaining_bucket_count = max(0, remaining_bucket_count - removed_box[0])
+
+    if total_changed == 0 and len(talk_part) < GROUP_MIN and len(th_part) < GROUP_MIN:
+        if len({_summary_channel_key(d) for d in evicted}) == 1:
+            total_changed, docs = await _merge_bucket_groups(
+                session_id, llm_config, evicted, src_level, dst_level,
+                session_repo=session_repo, merger=merger, is_trivial_summary=is_trivial_summary,
+                planner=planner, event_emit=event_emit, call_state=call_state,
+                total_bucket_count=remaining_bucket_count,
+            )
+    return total_changed, docs
+
+
 async def _evict_upper_bucket(
     session_id: str,
     llm_config: dict,
@@ -1924,38 +2291,31 @@ async def _evict_upper_bucket(
                 return local_cnt, local_docs
             items = refreshed
 
-    evicted, _ = split_evict_slice(items, spec.evict_pct, keep_min=1)
-    if len(evicted) < GROUP_MIN:
+    if spec.level >= PROTECTED_BUCKET_MIN_LEVEL and len(items) <= PROTECTED_SUMMARY_MIN_FLOOR:
         return local_cnt, local_docs
 
     if spec.level == max_level:
-        need_single = (len(items) - len(evicted) + 1) <= spec.max_msgs and len(evicted) > GROUP_MAX
+        evicted = _pick_b3_bottom_slice(items, spec.max_msgs)
+        if len(evicted) < GROUP_MIN:
+            return local_cnt, local_docs
         ev_cnt, ev_docs = await _merge_bucket_groups(
             session_id, llm_config, evicted, spec.level, max_level,
             session_repo=session_repo, merger=merger, is_trivial_summary=is_trivial_summary,
-            planner=None if need_single else planner, event_emit=event_emit, call_state=call_state,
-            force_single_group=need_single,
+            planner=planner, event_emit=event_emit, call_state=call_state,
+            total_bucket_count=len(items),
         )
         return local_cnt + ev_cnt, local_docs + ev_docs
 
-    talk_part = [d for d in evicted if d.get(SUMMARY_CHANNEL) != THOUGHTS_CHANNEL]
-    th_part = [d for d in evicted if d.get(SUMMARY_CHANNEL) == THOUGHTS_CHANNEL]
-    total_changed, docs = 0, []
-    for part in (talk_part, th_part):
-        if len(part) >= GROUP_MIN:
-            cnt, ch_docs = await _merge_bucket_groups(
-                session_id, llm_config, part, spec.level, dst_level,
-                session_repo=session_repo, merger=merger, is_trivial_summary=is_trivial_summary,
-                planner=planner, event_emit=event_emit, call_state=call_state,
-            )
-            total_changed += cnt
-            docs.extend(ch_docs)
-    if total_changed == 0:
-        total_changed, docs = await _merge_bucket_groups(
-            session_id, llm_config, evicted, spec.level, dst_level,
-            session_repo=session_repo, merger=merger, is_trivial_summary=is_trivial_summary,
-            planner=planner, event_emit=event_emit, call_state=call_state,
-        )
+    keep_min = PROTECTED_SUMMARY_MIN_FLOOR if spec.level >= PROTECTED_BUCKET_MIN_LEVEL else 1
+    evicted, _ = split_evict_slice(items, spec.evict_pct, keep_min=keep_min)
+    if len(evicted) < GROUP_MIN:
+        return local_cnt, local_docs
+
+    total_changed, docs = await _merge_bucket_by_channels(
+        session_id, llm_config, items, evicted, spec.level, dst_level,
+        session_repo=session_repo, merger=merger, is_trivial_summary=is_trivial_summary,
+        planner=planner, event_emit=event_emit, call_state=call_state,
+    )
     return local_cnt + total_changed, local_docs + docs
 
 
@@ -1973,29 +2333,22 @@ async def _promote_upper_bucket(
     event_emit: EventEmitter | None,
     call_state: dict[str, int],
 ) -> tuple[int, list[dict]]:
-    """Форсированный сдвиг старой порции n (60%, минимум 2; при 2 — обе) бакета Bl на уровень dst_level."""
-    evicted = _pick_force_evict(items, spec.evict_pct)
+    """Форсированный сдвиг старой порции n (60%, минимум 2; на B2+ с соблюдением пола >=3) бакета Bl на уровень dst_level."""
+    if spec.level >= PROTECTED_BUCKET_MIN_LEVEL:
+        if len(items) <= PROTECTED_SUMMARY_MIN_FLOOR:
+            return 0, []
+        evicted, _ = split_evict_slice(items, spec.evict_pct, keep_min=PROTECTED_SUMMARY_MIN_FLOOR)
+        if len(evicted) < GROUP_MIN and len(items) - GROUP_MIN >= PROTECTED_SUMMARY_MIN_FLOOR:
+            evicted = list(items[:GROUP_MIN])
+    else:
+        evicted = _pick_force_evict(items, spec.evict_pct)
     if len(evicted) < GROUP_MIN:
         return 0, []
-    talk_part = [d for d in evicted if d.get(SUMMARY_CHANNEL) != THOUGHTS_CHANNEL]
-    th_part = [d for d in evicted if d.get(SUMMARY_CHANNEL) == THOUGHTS_CHANNEL]
-    total_changed, docs = 0, []
-    for part in (talk_part, th_part):
-        if len(part) >= GROUP_MIN:
-            cnt, ch_docs = await _merge_bucket_groups(
-                session_id, llm_config, part, spec.level, dst_level,
-                session_repo=session_repo, merger=merger, is_trivial_summary=is_trivial_summary,
-                planner=planner, event_emit=event_emit, call_state=call_state,
-            )
-            total_changed += cnt
-            docs.extend(ch_docs)
-    if total_changed == 0:
-        total_changed, docs = await _merge_bucket_groups(
-            session_id, llm_config, evicted, spec.level, dst_level,
-            session_repo=session_repo, merger=merger, is_trivial_summary=is_trivial_summary,
-            planner=planner, event_emit=event_emit, call_state=call_state,
-        )
-    return total_changed, docs
+    return await _merge_bucket_by_channels(
+        session_id, llm_config, items, evicted, spec.level, dst_level,
+        session_repo=session_repo, merger=merger, is_trivial_summary=is_trivial_summary,
+        planner=planner, event_emit=event_emit, call_state=call_state,
+    )
 
 
 async def compress_session_history(
@@ -2102,13 +2455,15 @@ async def compress_session_history(
         if compressed_msgs == 0 and merged_summaries == 0 and merger is not None:
             all_msgs = session_repo.get_all_for_compression(session_id)
             parts = partition_buckets(all_msgs, specs)
-            evicted = _pick_force_evict(parts[max_level], specs[-1].evict_pct)
+            b3_items = parts[max_level]
+            evicted = _pick_b3_bottom_slice(b3_items, specs[-1].max_msgs)
             if len(evicted) >= GROUP_MIN:
                 cnt, docs = await _merge_bucket_groups(
                     session_id, llm_config, evicted, max_level, max_level,
                     session_repo=session_repo, merger=merger,
                     is_trivial_summary=is_trivial_summary, planner=planner,
                     event_emit=event_emit, call_state=call_state,
+                    total_bucket_count=len(b3_items),
                 )
                 if cnt > 0:
                     merged_summaries += cnt

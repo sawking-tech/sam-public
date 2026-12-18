@@ -2668,7 +2668,7 @@ function renderToolbar() {
 
   const kvBadge = $("kv-status-badge");
   const tier = kvTier(kv);
-  kvBadge.className = "ctx-pill ctx-pill-mono";
+  kvBadge.className = "ctx-pill ctx-pill-mono ctx-bar-kv";
   if (kv.mode === "full_hit") {
     kvBadge.textContent = `KV 100% · ${fmtNum(kv.matched_chars)} зн`;
     kvBadge.classList.add("ctx-pill-good");

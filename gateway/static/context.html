@@ -16,20 +16,18 @@
 <body>
 <main class="ctx-tui">
   <header class="ctx-bar" aria-label="Управление контекстом">
-    <div class="ctx-bar-row ctx-bar-status">
-      <div class="ctx-row-left">
-        <div class="ctx-session-box">
-          <label class="ctx-lbl" for="session-select">Сессия</label>
-          <select id="session-select" class="filter-sel mono-inp" title="Выбор сессии (/)"></select>
-          <button id="new-session-btn" class="ctx-btn ctx-btn-ghost" type="button" title="Открыть или создать сессию по ID" aria-label="Открыть или создать сессию по ID"><span class="ctx-btn-ico" aria-hidden="true">➕</span><span class="ctx-btn-lbl">ID</span></button>
-        </div>
+    <div class="ctx-bar-grid">
+      <div class="ctx-session-select-cell">
+        <label class="ctx-lbl" for="session-select">Сессия</label>
+        <select id="session-select" class="filter-sel mono-inp" title="Выбор сессии (/)"></select>
       </div>
-      <div class="ctx-row-right">
-        <div class="ctx-meter" title="Оценка заполнения окна контекста">
-          <span id="tokens-text" class="mono">0 / 32 000 ток</span>
-          <div class="ctx-mini-bar"><div id="tokens-fill" class="ctx-bar-fill"></div></div>
-        </div>
-        <span id="kv-status-badge" class="ctx-pill ctx-pill-mono" title="Точное 1-в-1 совпадение с прошлым запросом/снимком">KV: —</span>
+      <button id="new-session-btn" class="ctx-btn ctx-btn-ghost ctx-bar-new-id" type="button" title="Открыть или создать сессию по ID" aria-label="Открыть или создать сессию по ID"><span class="ctx-btn-ico" aria-hidden="true">➕</span><span class="ctx-btn-lbl">ID</span></button>
+      <div class="ctx-meter" title="Оценка заполнения окна контекста">
+        <span id="tokens-text" class="mono">0 / 32 000 ток</span>
+        <div class="ctx-mini-bar"><div id="tokens-fill" class="ctx-bar-fill"></div></div>
+      </div>
+      <span id="kv-status-badge" class="ctx-pill ctx-pill-mono ctx-bar-kv" title="Точное 1-в-1 совпадение с прошлым запросом/снимком">KV: —</span>
+      <div class="ctx-bar-tail">
         <button id="btn-prefix-refresh" class="ctx-btn ctx-btn-amber" type="button" hidden title="Статика 1a..1e изменена, но заморожена до падения KV или ручного обновления" aria-label="Обновить замороженный статический префикс"><span class="ctx-btn-ico" aria-hidden="true">🔒</span><span class="ctx-btn-lbl">префикс заморожен · обновить</span></button>
         <span id="ws-badge" class="ctx-pill ctx-pill-ws" data-state="connecting" title="Живая подписка /ws/context">
           <span class="ctx-dot" aria-hidden="true"></span>
@@ -37,27 +35,21 @@
         </span>
         <span id="restored-badge" class="ctx-pill ctx-pill-ice" hidden title="Контекст восстановлен из SQLite-снимка прошлого запуска">снимок</span>
       </div>
-    </div>
 
-    <div class="ctx-bar-row ctx-bar-actions">
-      <div class="ctx-row-left">
-        <button id="btn-new-slot" class="ctx-btn ctx-btn-ice" type="button" title="Создать слот в WorkingBoard (n)" aria-label="Новый слот"><span class="ctx-btn-ico" aria-hidden="true">➕</span><span class="ctx-btn-lbl">Новый слот</span><kbd class="ctx-btn-kbd">n</kbd></button>
-        <button id="btn-compress" class="ctx-btn" type="button" title="Запустить сжатие треда (c)" aria-label="Сжать тред"><span class="ctx-btn-ico" aria-hidden="true">🗜️</span><span class="ctx-btn-lbl">Сжать</span><kbd class="ctx-btn-kbd">c</kbd></button>
-        <button id="btn-settings" class="ctx-btn" type="button" title="Живые настройки контекста и бакетов (s)" aria-label="Настройки контекста"><span class="ctx-btn-ico" aria-hidden="true">⚙️</span><span class="ctx-btn-lbl">Настройки</span><kbd class="ctx-btn-kbd">s</kbd></button>
-        <div class="ctx-clear-wrap">
-          <button id="btn-clear-menu" class="ctx-btn ctx-btn-alarm" type="button" aria-expanded="false" aria-haspopup="menu" title="Очистить контекст или сбросить доску" aria-label="Очистить контекст"><span class="ctx-btn-ico" aria-hidden="true">🧹</span><span class="ctx-btn-lbl">Очистить</span><span class="ctx-btn-caret" aria-hidden="true">▾</span></button>
-          <div id="clear-menu" class="ctx-menu" role="menu" hidden>
-            <button type="button" role="menuitem" data-clear-mode="thread"><strong>/clear thread</strong><span>Стереть реплики треда (в архив), оставить доску</span></button>
-            <button type="button" role="menuitem" data-clear-mode="blobs"><strong>/clear blobs</strong><span>Очистить незакреплённые слоты доски</span></button>
-            <button type="button" role="menuitem" data-clear-mode="soft"><strong>/clear soft</strong><span>Новый старт: оставить только PIN_TOP якоря</span></button>
-            <button type="button" role="menuitem" data-clear-mode="all" class="danger"><strong>/clear all</strong><span>Полный сброс: тред, доска, база+дельты</span></button>
-          </div>
+      <button id="btn-new-slot" class="ctx-btn ctx-btn-ice ctx-bar-act" type="button" title="Создать слот в WorkingBoard (n)" aria-label="Новый слот"><span class="ctx-btn-ico" aria-hidden="true">➕</span><span class="ctx-btn-lbl">Новый слот</span><kbd class="ctx-btn-kbd">n</kbd></button>
+      <button id="btn-compress" class="ctx-btn ctx-bar-act" type="button" title="Запустить сжатие треда (c)" aria-label="Сжать тред"><span class="ctx-btn-ico" aria-hidden="true">🗜️</span><span class="ctx-btn-lbl">Сжать</span><kbd class="ctx-btn-kbd">c</kbd></button>
+      <button id="btn-settings" class="ctx-btn ctx-bar-act" type="button" title="Живые настройки контекста и бакетов (s)" aria-label="Настройки контекста"><span class="ctx-btn-ico" aria-hidden="true">⚙️</span><span class="ctx-btn-lbl">Настройки</span><kbd class="ctx-btn-kbd">s</kbd></button>
+      <div class="ctx-clear-wrap ctx-bar-act">
+        <button id="btn-clear-menu" class="ctx-btn ctx-btn-alarm" type="button" aria-expanded="false" aria-haspopup="menu" title="Очистить контекст или сбросить доску" aria-label="Очистить контекст"><span class="ctx-btn-ico" aria-hidden="true">🧹</span><span class="ctx-btn-lbl">Очистить</span><span class="ctx-btn-caret" aria-hidden="true">▾</span></button>
+        <div id="clear-menu" class="ctx-menu" role="menu" hidden>
+          <button type="button" role="menuitem" data-clear-mode="thread"><strong>/clear thread</strong><span>Стереть реплики треда (в архив), оставить доску</span></button>
+          <button type="button" role="menuitem" data-clear-mode="blobs"><strong>/clear blobs</strong><span>Очистить незакреплённые слоты доски</span></button>
+          <button type="button" role="menuitem" data-clear-mode="soft"><strong>/clear soft</strong><span>Новый старт: оставить только PIN_TOP якоря</span></button>
+          <button type="button" role="menuitem" data-clear-mode="all" class="danger"><strong>/clear all</strong><span>Полный сброс: тред, доска, база+дельты</span></button>
         </div>
       </div>
-      <div class="ctx-row-right">
-        <button id="btn-compare" class="ctx-btn" type="button" aria-pressed="false" title="Сравнение До/После (GitHub diff) (v)" aria-label="Сравнение До и После"><span class="ctx-btn-ico" aria-hidden="true">⇄</span><span class="ctx-btn-lbl">До / После</span><kbd class="ctx-btn-kbd">v</kbd></button>
-        <button id="btn-toggle-drawer" class="ctx-btn" type="button" aria-expanded="false" title="Открыть или скрыть инспектор мотивации, скрытых и дельт (\)" aria-label="Инспектор контекста"><span class="ctx-btn-ico" aria-hidden="true">🔍</span><span class="ctx-btn-lbl">Инспектор</span><kbd class="ctx-btn-kbd">\</kbd></button>
-      </div>
+      <button id="btn-compare" class="ctx-btn ctx-bar-act" type="button" aria-pressed="false" title="Сравнение До/После (GitHub diff) (v)" aria-label="Сравнение До и После"><span class="ctx-btn-ico" aria-hidden="true">⇄</span><span class="ctx-btn-lbl">До / После</span><kbd class="ctx-btn-kbd">v</kbd></button>
+      <button id="btn-toggle-drawer" class="ctx-btn ctx-bar-act" type="button" aria-expanded="false" title="Открыть или скрыть инспектор мотивации, скрытых и дельт (\)" aria-label="Инспектор контекста"><span class="ctx-btn-ico" aria-hidden="true">🔍</span><span class="ctx-btn-lbl">Инспектор</span><kbd class="ctx-btn-kbd">\</kbd></button>
     </div>
   </header>
 

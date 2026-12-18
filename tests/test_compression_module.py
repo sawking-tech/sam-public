@@ -885,7 +885,7 @@ async def test_cold_start_converges_all_buckets_inside_quota(mongo_db, deps):
 
 
 def _seed_avalanche_full(db):
-    for i in range(3):
+    for i in range(5):
         db.sessions.insert_one(_msg(f"b2-{i}", f"старый B2 {i}", role="summary", minute=-60 + i,
                                     is_summary=True, compression_level=2, time_range=f"10:0{i} - 10:0{i}"))
     for i in range(4):
@@ -1139,3 +1139,523 @@ async def test_unforced_compress_passes_all_msgs_to_expire_linger_and_drain_warm
         d.get("role") == "summary" and any(k in d for k in ("linger", "tool_name", "tool_args", "tool_calls"))
         for d in remaining
     )
+
+
+# ─── Защита B2/B3 от вытеснения, скрытые пороги уверенности и сжатие B3 снизу вверх ──
+
+@pytest.mark.parametrize("raw_entry, expected_conf", [
+    (0, compression.DEFAULT_LEGACY_IGNORE_CONFIDENCE),
+    ({"idx": 0, "confidence": 0.0}, 0.0),
+    ({"idx": 0, "confidence": 0.85}, 0.85),
+    ({"idx": 0, "confidence": 1.0}, 1.0),
+    ({"idx": 0, "confidence": 1}, 1.0),
+    (True, None),
+    ({"idx": True, "confidence": 0.9}, None),
+    ({"idx": 0, "confidence": True}, None),
+    ({"idx": 0, "confidence": float("nan")}, None),
+    ({"idx": 0, "confidence": float("inf")}, None),
+    ({"idx": 0, "confidence": float("-inf")}, None),
+    ({"idx": 0, "confidence": -0.1}, None),
+    ({"idx": 0, "confidence": 1.2}, None),
+    ({"idx": 0, "confidence": "0.9"}, None),
+    ({"idx": 0}, None),
+    ({"idx": 9, "confidence": 0.9}, None),
+    ("0", None),
+])
+def test_validate_plan_ignore_confidence_and_invalid_entries(raw_entry, expected_conf):
+    ai_plan = compression.validate_ai_plan(
+        {"ignore": [raw_entry], "ignore_blocks": {}, "defer": [], "groups": [[1, 2]]},
+        total=3,
+    )
+    spec = compression.BucketSpec(level=1, max_msgs=6, max_tokens=1200)
+    items = [{"_id": str(i), "role": "summary", "content": f"sum {i}"} for i in range(3)]
+    local_plan = compression.validate_local_compact_plan(
+        {"ignore": [raw_entry], "ignore_blocks": {}, "groups": []},
+        items,
+        spec,
+    )
+    if expected_conf is None:
+        assert ai_plan is None
+        assert local_plan is None
+    else:
+        assert ai_plan is not None and ai_plan.ignore == [0]
+        assert ai_plan.ignore_confidence == {0: expected_conf}
+        assert local_plan is not None and local_plan.ignore == [0]
+        assert local_plan.ignore_confidence == {0: expected_conf}
+
+
+@pytest.mark.parametrize("level, conf, expect_kept", [
+    (0, 0.49, False),
+    (0, 0.50, True),
+    (1, 0.50, False),  # legacy default 0.50 отсекается на B1+
+    (1, 0.69, False),
+    (1, 0.70, True),
+    (2, 0.84, False),
+    (2, 0.85, True),
+    (3, 0.91, False),
+    (3, 0.92, True),
+])
+def test_apply_ignore_policy_level_thresholds(level, conf, expect_kept):
+    items = [{"_id": f"m{i}", "role": "summary" if level else "user", "content": f"item {i}"} for i in range(6)]
+    plan = compression.SlicePlan(ignore=[0], groups=[[1, 2], [3, 4, 5]], ignore_confidence={0: conf})
+
+    res_rescue = compression.apply_ignore_policy(plan, items, level=level, total_bucket_count=6, rescue_to_groups=True)
+    res_local = compression.apply_ignore_policy(plan, items, level=level, total_bucket_count=6, rescue_to_groups=False)
+    if expect_kept:
+        assert res_rescue.ignore == [0]
+        assert res_local.ignore == [0]
+    else:
+        assert res_rescue.ignore == [] and any(0 in g for g in res_rescue.groups)
+        assert res_local.ignore == [] and not any(0 in g for g in res_local.groups)
+
+
+@pytest.mark.parametrize("level", [2, 3])
+@pytest.mark.parametrize("bucket_len, expected_max_ignores", [
+    (1, 0),
+    (2, 0),
+    (3, 0),
+    (4, 1),
+    (5, 2),
+    (6, 3),
+])
+def test_apply_ignore_policy_enforces_protected_floor_and_confidence_priority(level, bucket_len, expected_max_ignores):
+    items = [{"_id": f"s{i}", "role": "summary", "content": f"sum {i}"} for i in range(max(bucket_len, 4))]
+    confs = {0: 0.93, 1: 0.99, 2: 0.96, 3: 0.94}
+    cand_indices = list(range(min(4, len(items))))
+    plan = compression.SlicePlan(
+        ignore=cand_indices,
+        groups=[],
+        ignore_confidence={i: confs[i] for i in cand_indices},
+    )
+    res = compression.apply_ignore_policy(
+        plan, items, level=level, total_bucket_count=bucket_len, rescue_to_groups=False,
+    )
+    assert len(res.ignore) == min(len(cand_indices), expected_max_ignores)
+    if expected_max_ignores == 1:
+        assert res.ignore == [1]  # наивысший confidence=0.99
+    elif expected_max_ignores == 2:
+        assert set(res.ignore) == {1, 2}  # 0.99 и 0.96
+
+
+async def test_ignore_blocks_all_subblocks_cannot_bypass_hidden_threshold(mongo_db, deps):
+    items = [
+        {"_id": "s0", "msg_id": "m0", "role": "summary", "content": "Блок 0\n\nБлок 1"},
+        {"_id": "s1", "msg_id": "m1", "role": "summary", "content": "Нормальная сводка 1"},
+        {"_id": "s2", "msg_id": "m2", "role": "summary", "content": "Нормальная сводка 2"},
+    ]
+
+    async def sneaky_slice_planner(batch, src, dst, cfg):
+        return {"ignore": [], "ignore_blocks": {"0": [0, 1]}, "defer": [], "groups": [[0, 1, 2]]}
+
+    plan = await compression._plan_slice(
+        items, 2, 3, LLM, sneaky_slice_planner, session_id="s1", total_bucket_count=6,
+    )
+    assert plan.ignore == []
+    assert any(0 in g for g in plan.groups)
+
+    spec = compression.BucketSpec(level=2, max_msgs=6, max_tokens=1500)
+
+    async def sneaky_local_planner(batch, sp, cap, cfg):
+        return {"ignore": [], "ignore_blocks": {"0": [0, 1]}, "groups": []}
+
+    async def noop_merger(texts, cfg, prior):
+        return "merged"
+
+    cnt, docs = await compression._local_compact_bucket(
+        "s1", LLM, items, spec,
+        session_repo=deps["session_repo"], archive_repo=deps["archive_repo"],
+        merger=noop_merger, is_trivial_summary=deps["is_trivial_summary"],
+        local_planner=sneaky_local_planner, event_emit=None, call_state={"calls": 0},
+    )
+    assert cnt == 0 and docs == []
+
+
+@pytest.mark.parametrize("b3_count, force, merger_reply, expect_len, expect_top_untouched", [
+    (6, False, "Слитая нижняя пара B3", 5, 4),
+    (6, False, "SKIP", 5, 4),
+    (3, False, "Слитая пара", 3, 3),
+    (3, True, "Слитая пара", 3, 3),
+    (2, True, "Слитая пара", 2, 2),
+], ids=["overflow-6-to-5-bottom", "overflow-6-skip-keeps-5", "floor-3-token-overflow", "floor-3-force", "floor-2-force"])
+async def test_b3_overflow_merges_bottom_pair_preserving_top_kv_and_respects_floor(
+    mongo_db, deps, b3_count, force, merger_reply, expect_len, expect_top_untouched,
+):
+    for i in range(b3_count):
+        # Для кейса floor-3-token-overflow раздуваем токены, чтобы B3 считался переполненным по токенам
+        pad = (" длинный эпохальный контекст" * 160) if (b3_count == 3 and not force) else ""
+        mongo_db.sessions.insert_one(_msg(
+            f"b3-{i}", f"Эпоха B3 #{i}{pad}", role="summary", minute=-60 + i,
+            is_summary=True, compression_level=3, time_range=f"09:0{i} - 09:0{i}",
+        ))
+    merged_inputs: list[list[str]] = []
+
+    async def spy_merger(texts, cfg, prior):
+        merged_inputs.append(list(texts))
+        return merger_reply
+
+    await compression.compress_session_history(
+        "s1", LLM, summarizer=_summarizer("s"), merger=spy_merger, force=force,
+        session_repo=deps["session_repo"], archive_repo=deps["archive_repo"],
+        meta_repo=deps["meta_repo"], is_trivial_summary=deps["is_trivial_summary"],
+    )
+    remaining = SessionRepo(mongo_db).get_all_for_compression("s1")
+    b3 = [m for m in remaining if m.get("role") == "summary" and m.get("compression_level") == 3]
+    assert len(b3) == expect_len
+    # Верхние записи items[:expect_top_untouched] остались нетронутыми в KV-кэше
+    for i in range(expect_top_untouched):
+        assert b3[i]["msg_id"] == f"m-b3-{i}"
+        assert b3[i]["content"].startswith(f"Эпоха B3 #{i}")
+    if b3_count == 6:
+        assert len(merged_inputs) == 1
+        assert merged_inputs[0] == ["Эпоха B3 #4", "Эпоха B3 #5"]
+    else:
+        assert merged_inputs == []
+
+
+def test_prompts_require_confidence_without_leaking_thresholds():
+    from gateway.prompts.summarize import BUCKET_LOCAL_COMPACT_PROMPT, BUFFER_PLAN_PROMPT
+
+    buf_formatted = BUFFER_PLAN_PROMPT.format(src=2, dst=3, items_text="[0] test")
+    loc_formatted = BUCKET_LOCAL_COMPACT_PROMPT.format(
+        level=2, cur_msgs=8, max_msgs=7, cur_tokens=1600, max_tokens=1500,
+        slot_cap=400, next_level=3, items_text="[0] test",
+    )
+    for text in (BUFFER_PLAN_PROMPT, BUCKET_LOCAL_COMPACT_PROMPT, buf_formatted, loc_formatted):
+        assert '"confidence"' in text
+        for secret in ("0.50", "0.70", "0.7", "0.85", "0.92"):
+            assert secret not in text
+
+
+def test_fetch_recent_with_summaries_preserves_all_buckets_and_legacy_fallback(tmp_path, monkeypatch):
+    from datetime import timezone
+    from gateway import agent as agent_mod
+    from gateway.repos.sqlite.session_repo import SqliteSessionRepo
+    from gateway.sqlite_store import SqliteStore
+
+    store = SqliteStore(tmp_path / "hist.db")
+    srepo = SqliteSessionRepo(store)
+    t0 = datetime(2026, 12, 18, 8, 0, tzinfo=timezone.utc)
+    minute = 0
+
+    def _add(role: str, content: str, *, level: int = 0, channel: str = "") -> str:
+        nonlocal minute
+        minute += 1
+        doc = {
+            "session_id": "s_full",
+            "role": role,
+            "content": content,
+            "timestamp": t0 + timedelta(minutes=minute),
+        }
+        if level > 0:
+            doc["is_summary"] = True
+            doc["compression_level"] = level
+            if channel:
+                doc[compression.SUMMARY_CHANNEL] = channel
+        return srepo.insert_raw(doc)
+
+    # 5 B3 + 3 B2 + 12 B1 (включая talk и thoughts) + 15 сырых B0 = 35 записей (> HISTORY_LIMIT=30)
+    for i in range(5):
+        _add("summary", f"B3 #{i}", level=3, channel="thoughts" if i == 4 else "talk")
+    for i in range(3):
+        _add("summary", f"B2 #{i}", level=2, channel="thoughts" if i == 2 else "talk")
+    for i in range(12):
+        _add("summary", f"B1 #{i}", level=1, channel="thoughts" if i % 4 == 0 else "talk")
+    for i in range(15):
+        _add("user" if i % 2 == 0 else "assistant", f"B0 raw #{i}")
+
+    monkeypatch.setattr(agent_mod, "session_repo", srepo)
+    hist = agent_mod.get_session_history("s_full", limit=30)
+    assert len(hist) == 35
+    b3 = [d for d in hist if d.get("is_summary") and d.get("compression_level") == 3]
+    b2 = [d for d in hist if d.get("is_summary") and d.get("compression_level") == 2]
+    b1 = [d for d in hist if d.get("is_summary") and d.get("compression_level") == 1]
+    b0 = [d for d in hist if not d.get("is_summary")]
+    assert (len(b3), len(b2), len(b1), len(b0)) == (5, 3, 12, 15)
+    assert any(d.get(compression.SUMMARY_CHANNEL) == "thoughts" for d in b3)
+    assert any(d.get(compression.SUMMARY_CHANNEL) == "thoughts" for d in b2)
+    assert any(d.get(compression.SUMMARY_CHANNEL) == "thoughts" for d in b1)
+    assert [d["timestamp"] for d in hist] == sorted(d["timestamp"] for d in hist)
+
+    # Fallback для старого 2-арг мока (TypeError)
+    class _LegacyTwoArgRepo:
+        def get_recent(self, session_id: str, limit: int = 20):
+            return [{"_id": f"{session_id}:{limit}", "role": "user", "content": "ok"}]
+
+    assert compression.fetch_recent_with_summaries(_LegacyTwoArgRepo(), "s1", 30) == [
+        {"_id": "s1:30", "role": "user", "content": "ok"}
+    ]
+
+    # Внутренний TypeError в новом get_recent НЕ глушится
+    class _BrokenNewRepo:
+        def get_recent(self, session_id: str, limit: int = 20, summaries=None, thought_summaries=0):
+            raise TypeError("internal repo bug")
+
+    with pytest.raises(TypeError, match="internal repo bug"):
+        compression.fetch_recent_with_summaries(_BrokenNewRepo(), "s1", 30)
+    store.close()
+
+
+@pytest.mark.parametrize("b2_len, force", [
+    (3, False),
+    (2, True),
+    (3, True),
+], ids=["b2-floor-3-token-overflow", "b2-floor-2-force", "b2-floor-3-force"])
+async def test_b2_floor_protected_in_step_a_step_b_and_force(mongo_db, deps, b2_len, force):
+    for i in range(b2_len):
+        pad = (" большой контекст недели" * 160) if not force else ""
+        mongo_db.sessions.insert_one(_msg(
+            f"b2-{i}", f"Сводка B2 #{i}{pad}", role="summary", minute=-40 + i,
+            is_summary=True, compression_level=2, time_range=f"10:0{i} - 10:0{i}",
+        ))
+
+    async def aggressive_local_planner(batch, sp, cap, cfg):
+        return {
+            "ignore": [{"idx": 0, "confidence": 0.99}],
+            "ignore_blocks": {},
+            "groups": [[1, 2]] if len(batch) >= 3 else [],
+        }
+
+    async def spy_merger(texts, cfg, prior):
+        return "слитая B3"
+
+    await compression.compress_session_history(
+        "s1", LLM, summarizer=_summarizer("s"), merger=spy_merger,
+        local_planner=aggressive_local_planner, force=force,
+        session_repo=deps["session_repo"], archive_repo=deps["archive_repo"],
+        meta_repo=deps["meta_repo"], is_trivial_summary=deps["is_trivial_summary"],
+    )
+    remaining = SessionRepo(mongo_db).get_all_for_compression("s1")
+    b2 = [m for m in remaining if m.get("role") == "summary" and m.get("compression_level") == 2]
+    b3 = [m for m in remaining if m.get("role") == "summary" and m.get("compression_level") == 3]
+    assert len(b2) == b2_len and b3 == []
+
+
+async def test_b2_two_channel_eviction_updates_remaining_bucket_count_and_keeps_floor(mongo_db, deps):
+    # 3 talk + 2 thoughts = 5 записей B2; агрессивный planner пытается заигнорить оба канала
+    for i in range(3):
+        mongo_db.sessions.insert_one(_msg(
+            f"b2-t-{i}", f"Talk B2 #{i}", role="summary", minute=-50 + i,
+            is_summary=True, compression_level=2, summary_channel="talk",
+            time_range=f"10:0{i} - 10:0{i}",
+        ))
+    for i in range(2):
+        mongo_db.sessions.insert_one(_msg(
+            f"b2-th-{i}", f"Thought B2 #{i}", role="summary", minute=-40 + i,
+            is_summary=True, compression_level=2, summary_channel="thoughts",
+            time_range=f"10:1{i} - 10:1{i}",
+        ))
+
+    async def ignore_all_planner(batch, src, dst, cfg):
+        return {
+            "ignore": [{"idx": i, "confidence": 0.99} for i in range(len(batch))],
+            "ignore_blocks": {},
+            "defer": [],
+            "groups": [],
+        }
+
+    all_b2 = SessionRepo(mongo_db).get_all_for_compression("s1")
+    await compression._merge_bucket_by_channels(
+        "s1", LLM, all_b2, all_b2, 2, 3,
+        session_repo=deps["session_repo"], merger=lambda t, c, p: asyncio.sleep(0, result="merged"),
+        is_trivial_summary=deps["is_trivial_summary"], planner=ignore_all_planner,
+        event_emit=None, call_state={"calls": 0},
+    )
+    remaining = SessionRepo(mongo_db).get_all_for_compression("s1")
+    b2_left = [m for m in remaining if m.get("role") == "summary" and m.get("compression_level") == 2]
+    assert len(b2_left) >= compression.PROTECTED_SUMMARY_MIN_FLOOR
+
+
+@pytest.mark.parametrize("channels, expect_merged_ids", [
+    (["talk", "talk", "talk", "talk", "talk", "thoughts"], ["m-b3-3", "m-b3-4"]),
+    (["talk", "talk", "talk", "talk", "talk", "thoughts", "talk"], ["m-b3-3", "m-b3-4", "m-b3-6"]),
+], ids=["len6-tail-talk-thoughts", "len7-tail-talk-thoughts-talk"])
+async def test_b3_mixed_channels_never_mixes_talk_and_thoughts(mongo_db, deps, channels, expect_merged_ids):
+    for i, ch in enumerate(channels):
+        mongo_db.sessions.insert_one(_msg(
+            f"b3-{i}", f"B3 {ch} #{i}", role="summary", minute=-60 + i,
+            is_summary=True, compression_level=3, summary_channel=ch,
+            time_range=f"09:0{i} - 09:0{i}",
+        ))
+    all_b3 = SessionRepo(mongo_db).get_all_for_compression("s1")
+    sliced = compression._pick_b3_bottom_slice(all_b3, max_msgs=5)
+    assert [m["msg_id"] for m in sliced] == expect_merged_ids
+    assert len({compression._summary_channel_key(m) for m in sliced}) == 1
+
+    # validate_ai_plan при require_same_channel=True отклоняет смешение каналов в группе
+    mixed_items = [
+        {"_id": "0", "role": "summary", "content": "t", "summary_channel": "talk"},
+        {"_id": "1", "role": "summary", "content": "th", "summary_channel": "thoughts"},
+    ]
+    assert compression.validate_ai_plan(
+        {"ignore": [], "ignore_blocks": {}, "defer": [], "groups": [[0, 1]]},
+        total=2, items=mixed_items, require_same_channel=True,
+    ) is None
+
+
+async def test_local_compact_combined_ignore_plus_group_and_two_round_placeholder_strip(mongo_db, deps):
+    # Одновременный ignore + group на len=4 (B2): пол >= 3 запрещает двойное сжатие до 2
+    items_4 = [
+        _msg(f"b2-{i}", f"Сводка B2 #{i}", role="summary", minute=-30 + i, is_summary=True, compression_level=2)
+        for i in range(4)
+    ]
+    for d in items_4:
+        mongo_db.sessions.insert_one(d)
+    spec_b2 = compression.BucketSpec(level=2, max_msgs=3, max_tokens=1500)
+
+    async def combo_planner(batch, sp, cap, cfg):
+        return {"ignore": [{"idx": 0, "confidence": 0.99}], "ignore_blocks": {}, "groups": [[2, 3]]}
+
+    async def ok_merger(texts, cfg, prior):
+        return "слитая B2 пара"
+
+    await compression._local_compact_bucket(
+        "s1", LLM, items_4, spec_b2,
+        session_repo=deps["session_repo"], archive_repo=deps["archive_repo"],
+        merger=ok_merger, is_trivial_summary=deps["is_trivial_summary"],
+        local_planner=combo_planner, event_emit=None, call_state={"calls": 0},
+    )
+    remaining = SessionRepo(mongo_db).get_all_for_compression("s1")
+    assert len(remaining) == 3
+
+    # 2-раундовая «зомби-сводка»: после раунда 1 остался плейсхолдер + 1 блок -> раунд 2 не может вырезать последний блок
+    doc_r1 = compression.strip_ignored_blocks(
+        {"_id": "z0", "role": "summary", "content": "Блок 0\n\nБлок 1"},
+        [0], max_lines=5, max_chars=40,
+    )
+    assert doc_r1 is not None and compression.BLOCK_OMITTED_ONE in doc_r1["content"]
+    assert compression.strip_ignored_blocks(doc_r1, [1], max_lines=5, max_chars=40) is None
+
+    # validate_local_compact_plan переводит 2-раундовую вырезку в ignore с confidence=0.0, политика отклоняет
+    zombie_items = [doc_r1, {"_id": "z1", "role": "summary", "content": "Важный блок"}]
+    raw_r2 = {"ignore": [], "ignore_blocks": {"0": [1]}, "groups": []}
+    plan_r2 = compression.validate_local_compact_plan(raw_r2, zombie_items, spec_b2, max_lines=5, max_chars=40)
+    assert plan_r2 is not None and plan_r2.ignore == [0] and plan_r2.ignore_confidence[0] == 0.0
+    filtered = compression._enforce_local_bucket_floor(plan_r2, zombie_items, level=2)
+    assert filtered.ignore == [] and filtered.ignore_blocks == {} and filtered.groups == []
+
+
+def test_sqlite_equal_timestamp_rowid_order_and_mongo_mixed_naive_aware_datetimes(tmp_path):
+    from datetime import timezone
+    from gateway.repos.sqlite.session_repo import SqliteSessionRepo
+    from gateway.sqlite_store import SqliteStore
+    from memory.repos.context_thread_repo import ContextThreadRepo
+
+    # 1. SQLite: равные timestamp сохраняют порядок вставки (rowid) при summaries is not None
+    store = SqliteStore(tmp_path / "tie.db")
+    srepo = SqliteSessionRepo(store)
+    same_ts = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+    expected_contents = ["sum_talk_1", "sum_th_2", "msg_3", "msg_4"]
+    srepo.insert_raw({"session_id": "tie", "role": "summary", "is_summary": True, "compression_level": 1, "content": expected_contents[0], "timestamp": same_ts})
+    srepo.insert_raw({"session_id": "tie", "role": "summary", "is_summary": True, "compression_level": 1, "summary_channel": "thoughts", "content": expected_contents[1], "timestamp": same_ts})
+    srepo.insert_raw({"session_id": "tie", "role": "user", "content": expected_contents[2], "timestamp": same_ts})
+    srepo.insert_raw({"session_id": "tie", "role": "assistant", "content": expected_contents[3], "timestamp": same_ts})
+
+    got = srepo.get_recent("tie", limit=10, summaries=10, thought_summaries=10)
+    assert [d["content"] for d in got] == expected_contents
+    store.close()
+
+    # 2. ContextThreadRepo: смешанные naive и aware UTC datetime не падают в []
+    class _FakeCol:
+        def __init__(self, docs):
+            self._docs = docs
+
+        def find(self, query, sort=None, limit=0):
+            out = []
+            for d in self._docs:
+                if d.get("session_id") != query.get("session_id"):
+                    continue
+                if "is_summary" in query:
+                    q_sum = query["is_summary"]
+                    if isinstance(q_sum, dict) and q_sum.get("$ne") is True and d.get("is_summary") is True:
+                        continue
+                    if q_sum is True and d.get("is_summary") is not True:
+                        continue
+                if "summary_channel" in query:
+                    q_ch = query["summary_channel"]
+                    if isinstance(q_ch, dict) and d.get("summary_channel") == q_ch.get("$ne"):
+                        continue
+                    if isinstance(q_ch, str) and d.get("summary_channel") != q_ch:
+                        continue
+                out.append(d)
+            return out[:limit] if limit else out
+
+    mixed_docs = [
+        {"_id": "1", "session_id": "mix", "role": "summary", "is_summary": True, "content": "naive_sum", "timestamp": datetime(2026, 12, 18, 9, 0)},
+        {"_id": "2", "session_id": "mix", "role": "summary", "is_summary": True, "summary_channel": "thoughts", "content": "aware_th", "timestamp": datetime(2026, 12, 18, 9, 30, tzinfo=timezone.utc)},
+        {"_id": "3", "session_id": "mix", "role": "user", "content": "aware_msg", "timestamp": datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)},
+        {"_id": "4", "session_id": "mix", "role": "assistant", "content": "no_ts_msg", "timestamp": None},
+    ]
+    repo = ContextThreadRepo({"sessions": _FakeCol(mixed_docs)})
+    res = repo.get_recent("mix", limit=10, summaries=10, thought_summaries=10)
+    assert [d["content"] for d in res] == ["no_ts_msg", "naive_sum", "aware_th", "aware_msg"]
+
+
+def test_duplicate_ignore_entries_rejected_and_empty_groups_rescue_and_kv_tiebreak():
+    dup_raw = {
+        "ignore": [{"idx": 1, "confidence": 0.99}, {"idx": 1, "confidence": 0.99}],
+        "ignore_blocks": {},
+        "defer": [],
+        "groups": [[0, 2]],
+    }
+    assert compression.validate_ai_plan(dup_raw, total=3) is None
+    spec = compression.BucketSpec(level=2, max_msgs=5, max_tokens=1500)
+    items = [{"_id": str(i), "role": "summary", "content": f"s{i}"} for i in range(4)]
+    assert compression.validate_local_compact_plan(
+        {"ignore": dup_raw["ignore"], "ignore_blocks": {}, "groups": []}, items, spec,
+    ) is None
+
+    # _return_ignores_to_groups при пустом plan.groups возвращает отклонённые индексы в новую группу
+    empty_grp_plan = compression.SlicePlan(ignore=[0, 1], groups=[], ignore_confidence={0: 0.2, 1: 0.2})
+    rescued = compression.apply_ignore_policy(empty_grp_plan, items[:2], level=2, total_bucket_count=4, rescue_to_groups=True)
+    assert rescued.ignore == [] and rescued.groups == [[0, 1]]
+
+    # При равном confidence на B2/B3 пол жертвует нижним свежим краем (больший idx), сохраняя KV-верх (меньший idx)
+    tie_plan = compression.SlicePlan(ignore=[0, 3], groups=[], ignore_confidence={0: 0.95, 3: 0.95})
+    tie_res = compression.apply_ignore_policy(tie_plan, items, level=2, total_bucket_count=4, rescue_to_groups=False)
+    assert tie_res.ignore == [3]
+
+
+@pytest.mark.parametrize("via_sqlite", [False, True], ids=["direct-order", "via-fetch-recent-sqlite"])
+def test_order_thread_by_buckets_eliminates_interleaved_b2_b1_preserving_inner_chronology(tmp_path, via_sqlite):
+    from datetime import timezone
+    from gateway.repos.sqlite.session_repo import SqliteSessionRepo
+    from gateway.sqlite_store import SqliteStore
+
+    # Точный кейс чередования с живого стенда: B2 -> B1(thoughts) -> B2 -> B1 -> B0
+    raw_docs = [
+        {"_id": "b3-0", "session_id": "ord", "role": "summary", "is_summary": True, "compression_level": 3, "summary_channel": "", "content": "B3 02:00", "timestamp": datetime(2026, 12, 18, 2, 0, tzinfo=timezone.utc)},
+        {"_id": "b2-1", "session_id": "ord", "role": "summary", "is_summary": True, "compression_level": 2, "summary_channel": "", "content": "B2 03:05", "timestamp": datetime(2026, 12, 18, 3, 5, tzinfo=timezone.utc)},
+        {"_id": "b2-2", "session_id": "ord", "role": "summary", "is_summary": True, "compression_level": 2, "summary_channel": "", "content": "B2 03:42", "timestamp": datetime(2026, 12, 18, 3, 42, tzinfo=timezone.utc)},
+        {"_id": "b1-th", "session_id": "ord", "role": "summary", "is_summary": True, "compression_level": 1, "summary_channel": "thoughts", "content": "B1 thoughts 05:10", "timestamp": datetime(2026, 12, 18, 5, 10, tzinfo=timezone.utc)},
+        {"_id": "b2-3", "session_id": "ord", "role": "summary", "is_summary": True, "compression_level": 2, "summary_channel": "", "content": "B2 07:43", "timestamp": datetime(2026, 12, 18, 7, 43, tzinfo=timezone.utc)},
+        {"_id": "b1-t", "session_id": "ord", "role": "summary", "is_summary": True, "compression_level": 1, "summary_channel": "", "content": "B1 talk 07:45", "timestamp": datetime(2026, 12, 18, 7, 45, tzinfo=timezone.utc)},
+        {"_id": "u0", "session_id": "ord", "role": "user", "content": "B0 user 07:58", "timestamp": datetime(2026, 12, 18, 7, 58, tzinfo=timezone.utc)},
+        {"_id": "a0", "session_id": "ord", "role": "assistant", "content": "B0 assistant 07:59", "timestamp": datetime(2026, 12, 18, 7, 59, tzinfo=timezone.utc)},
+    ]
+
+    if via_sqlite:
+        store = SqliteStore(tmp_path / "ord.db")
+        srepo = SqliteSessionRepo(store)
+        for d in raw_docs:
+            srepo.insert_raw(d)
+        ordered = compression.fetch_recent_with_summaries(srepo, "ord", limit=30)
+        store.close()
+    else:
+        ordered = compression.order_thread_by_buckets(raw_docs)
+
+    assert [compression.bucket_level_of(d) for d in ordered] == [3, 2, 2, 2, 1, 1, 0, 0]
+    assert [d["content"] for d in ordered] == [
+        "B3 02:00",
+        "B2 03:05",
+        "B2 03:42",
+        "B2 07:43",
+        "B1 thoughts 05:10",
+        "B1 talk 07:45",
+        "B0 user 07:58",
+        "B0 assistant 07:59",
+    ]
+    # Граничные случаи: пустой список, 1 запись и список без сводок (только B0)
+    assert compression.order_thread_by_buckets([]) == []
+    assert compression.order_thread_by_buckets([raw_docs[-1]]) == [raw_docs[-1]]
+    only_b0 = raw_docs[-2:]
+    assert [d["content"] for d in compression.order_thread_by_buckets(only_b0)] == ["B0 user 07:58", "B0 assistant 07:59"]

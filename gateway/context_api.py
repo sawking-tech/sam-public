@@ -203,7 +203,7 @@ def _load_thread_and_dropped(
     """Загрузить активный тред (с fallback на снимок) и отфильтрованные относительно опорного снимка ignored/archived записи."""
     srepo = deps.get_session_repo()
     arepo = deps.get_archive_repo()
-    thread_docs = list(srepo.get_recent(sid, limit=history_limit)) if srepo is not None else []
+    thread_docs = compression.fetch_recent_with_summaries(srepo, sid, history_limit)
     restored_thread = False
     if not thread_docs and restored_state and restored_state.get("thread_items"):
         thread_docs = [
@@ -217,6 +217,7 @@ def _load_thread_and_dropped(
             for it in restored_state["thread_items"]
         ]
         restored_thread = True
+    thread_docs = compression.order_thread_by_buckets(thread_docs)
 
     ref_items, ref_source, ref_seq = deps.snapshot_store.get_reference_thread_items(sid)
     curr_ids = {

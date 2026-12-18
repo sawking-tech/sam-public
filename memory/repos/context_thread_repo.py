@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Iterable
 
 
@@ -32,6 +32,18 @@ THOUGHTS_CHANNEL = "thoughts"
 # Индексы порций истории монитора (ensure_indexes)
 MONITOR_PAGE_INDEX = "monitor_ts_id"
 MONITOR_SESSION_INDEX = "monitor_session_ts_id"
+
+
+def _norm_ts_utc(raw: Any) -> datetime:
+    if isinstance(raw, datetime):
+        return raw.astimezone(timezone.utc) if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return datetime.min.replace(tzinfo=timezone.utc)
 
 
 class ContextThreadRepo:
@@ -62,17 +74,29 @@ class ContextThreadRepo:
             return []
         try:
             if summaries is None:
-                docs = list(self.col.find({"session_id": session_id, **_VISIBLE}, sort=[("timestamp", -1)], limit=limit))
-            else:
-                base = {"session_id": session_id, **_VISIBLE}
-                docs = list(self.col.find({**base, "is_summary": {"$ne": True}}, sort=[("timestamp", -1)], limit=limit))
-                talk = {**base, "is_summary": True, SUMMARY_CHANNEL: {"$ne": THOUGHTS_CHANNEL}}
-                docs += list(self.col.find(talk, sort=[("timestamp", -1)], limit=summaries))
-                if thought_summaries:
-                    thoughts = {**base, "is_summary": True, SUMMARY_CHANNEL: THOUGHTS_CHANNEL}
-                    docs += list(self.col.find(thoughts, sort=[("timestamp", -1)], limit=thought_summaries))
-                docs.sort(key=lambda d: d.get("timestamp") or datetime.min, reverse=True)
-            return list(reversed(docs))
+                docs = list(
+                    self.col.find(
+                        {"session_id": session_id, **_VISIBLE},
+                        sort=[("timestamp", -1), ("_id", -1)],
+                        limit=limit,
+                    )
+                )
+                return list(reversed(docs))
+            base = {"session_id": session_id, **_VISIBLE}
+            docs = list(
+                self.col.find(
+                    {**base, "is_summary": {"$ne": True}},
+                    sort=[("timestamp", -1), ("_id", -1)],
+                    limit=limit,
+                )
+            )
+            talk = {**base, "is_summary": True, SUMMARY_CHANNEL: {"$ne": THOUGHTS_CHANNEL}}
+            docs += list(self.col.find(talk, sort=[("timestamp", -1), ("_id", -1)], limit=summaries))
+            if thought_summaries:
+                thoughts = {**base, "is_summary": True, SUMMARY_CHANNEL: THOUGHTS_CHANNEL}
+                docs += list(self.col.find(thoughts, sort=[("timestamp", -1), ("_id", -1)], limit=thought_summaries))
+            docs.sort(key=lambda d: (_norm_ts_utc(d.get("timestamp")), str(d.get("_id", ""))))
+            return docs
         except Exception:
             return []
 

@@ -492,5 +492,124 @@ def test_context_hidden_snapshot_scoped_pagination_and_seq_lookup(tmp_path: Path
     assert missing.status_code == 404
 
 
+def test_context_frame_preserves_all_b1_b2_b3_summaries_with_15_b0_raw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import timedelta
+    from gateway import agent as agent_mod
+
+    app, _, srepo, _ = _build_isolated_inspector(tmp_path)
+    t0 = datetime(2026, 12, 18, 7, 0, tzinfo=timezone.utc)
+    step = 0
+
+    def _put(role: str, content: str, *, level: int = 0, channel: str = "") -> None:
+        nonlocal step
+        step += 1
+        doc: dict[str, Any] = {
+            "session_id": "full_buckets",
+            "role": role,
+            "content": content,
+            "timestamp": t0 + timedelta(minutes=step),
+        }
+        if level > 0:
+            doc["is_summary"] = True
+            doc["compression_level"] = level
+            if channel:
+                doc[compression.SUMMARY_CHANNEL] = channel
+        srepo.insert_raw(doc)
+
+    for i in range(5):
+        _put("summary", f"B3 #{i}", level=3, channel="thoughts" if i == 4 else "talk")
+    for i in range(3):
+        _put("summary", f"B2 #{i}", level=2, channel="thoughts" if i == 2 else "talk")
+    for i in range(12):
+        _put("summary", f"B1 #{i}", level=1, channel="thoughts" if i % 4 == 0 else "talk")
+    for i in range(15):
+        _put("user" if i % 2 == 0 else "assistant", f"raw #{i}")
+
+    monkeypatch.setattr(agent_mod, "session_repo", srepo)
+    agent_hist = agent_mod.get_session_history("full_buckets", limit=30)
+
+    client = TestClient(app)
+    res = client.get("/sam/context/frame?session=full_buckets")
+    assert res.status_code == 200
+    frame = res.json()["frame"]
+    counts = {b["level"]: b["msgs"] for b in frame["thread"]["buckets"]}
+    assert counts == {3: 5, 2: 3, 1: 12, 0: 15}
+    assert frame["thread"]["total_items"] == len(agent_hist) == 35
+
+
+@pytest.mark.parametrize("source", ["live_repo", "restored_snapshot"])
+def test_build_dry_run_frame_orders_interleaved_buckets_strictly_b3_to_b0(
+    tmp_path: Path, source: str,
+) -> None:
+    app, deps, srepo, _ = _build_isolated_inspector(tmp_path)
+    # Имитируем реальный порядок с инлайн-сводками в chat_turns (как в runner.prompt_parts)
+    deps.build_context_input = lambda sid, board, thread_docs: ContextInput(
+        identity="Я SAM",
+        board=board,
+        chat_turns=[{"role": d.get("role", "user"), "content": d.get("content", "")} for d in thread_docs],
+        message="",
+    )
+
+    interleaved = [
+        {"_id": "b3-0", "role": "summary", "is_summary": True, "compression_level": 3, "summary_channel": "", "content": "B3 02:00", "timestamp": datetime(2026, 12, 18, 2, 0, tzinfo=timezone.utc)},
+        {"_id": "b2-1", "role": "summary", "is_summary": True, "compression_level": 2, "summary_channel": "", "content": "B2 03:05", "timestamp": datetime(2026, 12, 18, 3, 5, tzinfo=timezone.utc)},
+        {"_id": "b2-2", "role": "summary", "is_summary": True, "compression_level": 2, "summary_channel": "", "content": "B2 03:42", "timestamp": datetime(2026, 12, 18, 3, 42, tzinfo=timezone.utc)},
+        {"_id": "b1-th", "role": "summary", "is_summary": True, "compression_level": 1, "summary_channel": "thoughts", "content": "B1 thoughts 05:10", "timestamp": datetime(2026, 12, 18, 5, 10, tzinfo=timezone.utc)},
+        {"_id": "b2-3", "role": "summary", "is_summary": True, "compression_level": 2, "summary_channel": "", "content": "B2 07:43", "timestamp": datetime(2026, 12, 18, 7, 43, tzinfo=timezone.utc)},
+        {"_id": "b1-t", "role": "summary", "is_summary": True, "compression_level": 1, "summary_channel": "", "content": "B1 talk 07:45", "timestamp": datetime(2026, 12, 18, 7, 45, tzinfo=timezone.utc)},
+        {"_id": "u0", "role": "user", "content": "B0 user 07:58", "timestamp": datetime(2026, 12, 18, 7, 58, tzinfo=timezone.utc)},
+        {"_id": "a0", "role": "assistant", "content": "B0 assistant 07:59", "timestamp": datetime(2026, 12, 18, 7, 59, tzinfo=timezone.utc)},
+    ]
+
+    if source == "live_repo":
+        for d in interleaved:
+            srepo.insert_raw({"session_id": "ord_ctx", **d})
+    else:
+        # Старый сохранённый снимок с перемешанным thread_items при пустом live repo
+        deps.snapshot_store.record_state(
+            "ord_ctx",
+            {
+                "prefix_hash": "h0",
+                "board_meta": {"max_chars": 8000, "total_chars": 0},
+                "board_slots": [],
+                "thread_items": [
+                    {
+                        "id": d["_id"],
+                        "role": d["role"],
+                        "compression_level": int(d.get("compression_level") or 0),
+                        "chars": len(d["content"]),
+                        "preview": d["content"],
+                    }
+                    for d in interleaved
+                ],
+                "ignored_ids": [],
+                "hidden_items": [],
+                "settings": {},
+                "totals": {"total_tokens": 100, "cache_prefix_pct": 80.0},
+            },
+            actor="model",
+            action="turn",
+        )
+
+    payload = context_api.build_dry_run_frame(deps, "ord_ctx")
+    spans = payload["frame"]["thread"]["turn_spans"]
+    assert [sp["compression_level"] for sp in spans] == [3, 2, 2, 2, 1, 1, 0, 0]
+    sec4 = next(s["content"] for s in payload["frame"]["sections"] if s["key"] == "4_thread")
+    lines = sec4.splitlines()
+    expected = [
+        "B3 02:00",
+        "B2 03:05",
+        "B2 03:42",
+        "B2 07:43",
+        "B1 thoughts 05:10",
+        "B1 talk 07:45",
+        "B0 user 07:58",
+        "B0 assistant 07:59",
+    ]
+    assert len(lines) == len(expected)
+    for ln, needle in zip(lines, expected):
+        assert needle in ln
+
+
 # TODO(context-semantic-chunks-group-ops): cover group pin/ignore by stable chunk slug (<msg>.k / <slot>.k).
 # TODO(kv-provider-usage-telemetry): cover 1:1 provider cached_tokens comparison and cold-routing alert.
