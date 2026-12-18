@@ -68,6 +68,8 @@ CAPABILITY_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
     ("дом и устройства: что включено, каталог, разбудить компьютер", frozenset({
         "get_devices", "get_catalog", "set_household_member", "wake_device"})),
     ("приложения: открыть, спросить у приложения", frozenset({"app_list", "app_call"})),
+    ("логи и алерты: искать и анализировать логи (KQL/SQL), ставить алерты", frozenset({
+        "query_logs", "log_alert"})),
     ("агенты: поиск в интернете, действия на компьютерах, код, музыка", frozenset({
         "spawn_agent", "list_agents", "cancel_agent", "send_to_agent", "grant_steps", "sandbox_exec"})),
     ("тихий режим", frozenset({"quiet"})),

@@ -1,4 +1,5 @@
 """start_sam.ps1 трогает только процессы SAM из .sam_pids (SAM-64)."""
+import json
 import shutil
 import subprocess
 import sys
@@ -55,7 +56,8 @@ def test_component_with_a_log_writes_output_and_restarts_there_and_rotates_a_big
     out = subprocess.run([POWERSHELL, "-NoProfile", "-File", script], capture_output=True, text=True, timeout=PS_TIMEOUT_S)
     assert out.returncode == 0 and "строка лога" not in out.stdout          # в окно ничего
     text = log.read_text(encoding="utf-8-sig")
-    assert text.count("строка лога") >= 1 and "restart #1" in text
+    parsed = [json.loads(line) for line in text.splitlines() if line.strip().startswith("{")]
+    assert text.count("строка лога") >= 1 and any(d.get("restart") == 1 for d in parsed)
     assert (tmp_path / "logs" / "test.log.1").exists()
 
 

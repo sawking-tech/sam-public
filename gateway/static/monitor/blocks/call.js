@@ -14,7 +14,7 @@ const PERSIST_TOOLS = new Set([
 const DEBUG_TOOLS = new Set([
   'noop', 'sync_skills', 'dialogue_context', 'update_dialogue_notes',
   'spawn_agent', 'list_agents', 'send_to_agent', 'cancel_agent', 'grant_steps',
-  'set_agent_effort', 'agent_info', 'restart_component', 'log_alert',
+  'set_agent_effort', 'agent_info', 'restart_component', 'log_alert', 'query_logs',
   'load_skill', 'list_capabilities', 'compress_session', 'recall_history',
 ]);
 

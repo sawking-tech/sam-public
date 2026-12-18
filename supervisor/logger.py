@@ -10,19 +10,17 @@ from __future__ import annotations
 import logging
 import os
 import sys
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from common.env import env_float
 from common.log_tail import LOGS_DIR, scrub_log_text
+from common.logging import DEFAULT_BACKUP_COUNT, DEFAULT_MAX_BYTES, LogConfig, configure_logging
 
 SUPERVISOR_LOG_NAME = "supervisor.log"
 SUPERVISOR_LOG_ENV = "SAM_SUPERVISOR_LOG"
-LOG_MAX_BYTES = 10 * 1024 * 1024  # 10 МБ на файл лога Супервизора
-LOG_BACKUP_COUNT = 3
+LOG_MAX_BYTES = DEFAULT_MAX_BYTES
+LOG_BACKUP_COUNT = DEFAULT_BACKUP_COUNT
 HEARTBEAT_LOG_S = env_float("SAM_SUPERVISOR_HEARTBEAT_LOG_S", 300.0)
-_LOG_FORMAT = "%(asctime)s [%(levelname)s] [supervisor] %(message)s"
-_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 
 def default_log_path(logs_dir: Path | None = None) -> Path:
@@ -51,34 +49,15 @@ def setup_supervisor_logger(
     name: str = "sam.supervisor",
     level: int = logging.INFO,
 ) -> logging.Logger:
-    """Настроить и вернуть logger Супервизора без дублирования хендлеров."""
+    """Настроить и вернуть logger Супервизора в едином формате без дублирования хендлеров."""
     target = default_log_path() if log_path is None else Path(log_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-
-    logger = logging.getLogger(name)
-    logger.setLevel(level)
-    logger.propagate = False
-
-    for handler in list(logger.handlers):
-        logger.removeHandler(handler)
-        try:
-            handler.close()
-        except Exception:
-            pass
-
-    formatter = logging.Formatter(_LOG_FORMAT, datefmt=_DATE_FORMAT)
-    file_handler = RotatingFileHandler(
-        target,
-        maxBytes=LOG_MAX_BYTES,
-        backupCount=LOG_BACKUP_COUNT,
-        encoding="utf-8",
+    cfg = LogConfig.from_env(
+        "supervisor",
+        log_file=target,
+        stream=stream,
+        level=level,
+        max_bytes=LOG_MAX_BYTES,
+        backup_count=LOG_BACKUP_COUNT,
+        logger_name=name,
     )
-    file_handler.setFormatter(formatter)
-    logger.addHandler(file_handler)
-
-    if stream:
-        stream_handler = logging.StreamHandler(sys.stdout)
-        stream_handler.setFormatter(formatter)
-        logger.addHandler(stream_handler)
-
-    return logger
+    return configure_logging(cfg, stream_target=sys.stdout if stream else None)

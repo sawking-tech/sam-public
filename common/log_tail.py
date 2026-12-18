@@ -23,7 +23,17 @@ LOG_ROTATE_MAX_BYTES = 20 * 1024 * 1024  # 20 МБ: порог ротации а
 LOG_STALE_DAYS = 7  # архивные .log.1 старше недели удаляются часовой уборкой
 SAFE_LOG_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _LINE_TS_RE = re.compile(
-    r"^(?:\[?(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?|\d{2}:\d{2}:\d{2})\]?\s+)"
+    r"^(?:\[?(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?|\d{2}:\d{2}:\d{2})\]?\s+(?:\d{2}:\d{2}:\d{2}\s+)?)"
+)
+_BRACKET_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)\]\s*")
+_DUP_HHMMSS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+\d{2}:\d{2}:\d{2}\s+")
+_REPEAT_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\brestart #\d+"), "restart #<N>"),
+    (re.compile(r"\brestart=\d+\b"), "restart=#N"),
+    (re.compile(r"#\d+"), "#<N>"),
+    (re.compile(r"(?i)\bpid[=:\s]+\d+\b"), "pid=<N>"),
+    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}:\d+\b"), "<HOST>:<PORT>"),
+    (re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|мс)\b"), "<MS>"),
 )
 
 # Маскировка секретов в логах перед отдачей в API или LLM (defense-in-depth).
@@ -106,6 +116,15 @@ def list_logs(logs_dir: Path = LOGS_DIR) -> list[str]:
     return sorted(names)
 
 
+def normalize_log_line(line: str) -> str:
+    """Привести строку лога к единому виду: снять \\r-прогрессбар, скобки у даты и дубль HH:MM:SS."""
+    if "\r" in line:
+        segs = [s for s in line.split("\r") if s.strip()]
+        line = segs[-1] if segs else line.replace("\r", "")
+    line = _BRACKET_TS_RE.sub(r"\1 ", line)
+    return _DUP_HHMMSS_RE.sub(r"\1 ", line)
+
+
 def _split_line_ts(line: str) -> tuple[str, str]:
     """Отделить префикс времени HH:MM:SS от тела строки для свёртки повторов."""
     m = _LINE_TS_RE.match(line)
@@ -116,27 +135,57 @@ def _split_line_ts(line: str) -> tuple[str, str]:
     return hhmmss, line[m.end():]
 
 
-def collapse_repeated_lines(lines: list[str]) -> list[str]:
-    """Свернуть подряд идущие одинаковые строки (без учёта префикса времени) в одну с бейджем [×N] и интервалом."""
+def repeat_signature(body: str) -> str:
+    """Схлопнуть тикающие номера/PID/порты в сигнатуре строки, сохраняя коды ошибок и статусы."""
+    sig = body
+    for rx, repl in _REPEAT_SUBS:
+        sig = rx.sub(repl, sig)
+    return sig
+
+
+_repeat_signature = repeat_signature
+
+
+def collapse_repeated_lines(lines: list[str], *, max_period: int = 6) -> list[str]:
+    """Свернуть подряд идущие повторы (1 строка или цикл до max_period строк) с бейджем [×N] и интервалом."""
     if not lines:
         return []
-    groups: list[list] = []  # [first_line, body, first_ts, last_ts, count]
-    for line in lines:
-        ts, body = _split_line_ts(line)
-        if groups and groups[-1][1] == body:
-            groups[-1][4] += 1
-            if ts:
-                groups[-1][3] = ts
-        else:
-            groups.append([line, body, ts, ts, 1])
+    norm = [normalize_log_line(line) for line in lines]
+    parsed = [_split_line_ts(line) for line in norm]
+    sigs = [norm[idx] if norm[idx].lstrip().startswith("{") else repeat_signature(body) for idx, (_ts, body) in enumerate(parsed)]
+    n = len(norm)
     out: list[str] = []
-    for first_line, _body, first_ts, last_ts, count in groups:
-        if count == 1:
-            out.append(first_line)
-        elif first_ts and last_ts and first_ts != last_ts:
-            out.append(f"{first_line}  [{first_ts}-{last_ts} · ×{count}]")
-        else:
-            out.append(f"{first_line}  [×{count}]")
+    i = 0
+    while i < n:
+        if norm[i].lstrip().startswith("{"):
+            out.append(norm[i])
+            i += 1
+            continue
+        limit = min(max_period, (n - i) // 2)
+        matched = False
+        for period in range(1, limit + 1):
+            pattern = sigs[i : i + period]
+            count = 1
+            while (
+                i + (count + 1) * period <= n
+                and sigs[i + count * period : i + (count + 1) * period] == pattern
+            ):
+                count += 1
+            if count < 2:
+                continue
+            first_ts = next((parsed[j][0] for j in range(i, i + period) if parsed[j][0]), "")
+            last_start = i + (count - 1) * period
+            last_ts = next((parsed[j][0] for j in range(last_start + period - 1, last_start - 1, -1) if parsed[j][0]), "")
+            span = f"{first_ts}-{last_ts} · ×{count}" if (first_ts and last_ts and first_ts != last_ts) else f"×{count}"
+            suffix = f"[{span}]" if period == 1 else f"[блок {period} стр. · {span}]"
+            out.extend(norm[i : i + period - 1])
+            out.append(f"{norm[i + period - 1]}  {suffix}")
+            i += count * period
+            matched = True
+            break
+        if not matched:
+            out.append(norm[i])
+            i += 1
     return out
 
 
@@ -189,7 +238,7 @@ def read_log_tail(
         nl = text.find("\n")
         if nl != -1:
             text = text[nl + 1:]
-    raw_lines = text.splitlines()
+    raw_lines = [normalize_log_line(line) for line in text.splitlines()]
     processed = collapse_repeated_lines(raw_lines) if collapse_repeats else raw_lines
     tail_lines = processed[-clamped_lines:]
     joined = "\n".join(tail_lines)

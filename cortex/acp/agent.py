@@ -21,6 +21,7 @@ from acp.schema import AgentCapabilities, Implementation, McpCapabilities, Permi
 
 from cortex.core import llm_client, provider_transform
 from cortex.core.agent_loop import AgentLoopDeps, run_agent_loop
+from cortex.core.log_tools import LogQueryToolbox
 from cortex.core.readonly_command import is_read_only
 from cortex.core.repo_tools import CompositeTools, RepoToolbox
 from cortex.core.tool_policy import ALLOW, ASK, DENY, SHELL_TOOLS, ToolPolicy, load_policy
@@ -96,6 +97,7 @@ class CortexAgent:
             RepoToolbox(repo_root, policy=self._rules, dangerous_patterns=self._dangerous)
             if repo_root is not None else None
         )
+        self._log_tools = LogQueryToolbox(Path(repo_root) / "logs") if repo_root is not None else None
         self._llm = llm
         self._pick_llm = pick_llm
         self._connect_tools = connect_tools
@@ -116,8 +118,7 @@ class CortexAgent:
     async def new_session(self, cwd: str, mcp_servers: list | None = None, **kwargs: Any) -> NewSessionResponse:
         stack = contextlib.AsyncExitStack()
         tools: Any = await self._connect_tools(mcp_servers or [], stack)
-        if self._repo_tools is not None:
-            tools = CompositeTools(tools, self._repo_tools)
+        tools = CompositeTools(tools, self._repo_tools, self._log_tools)
         rights = from_meta(kwargs)   # _meta сессии: создатель, выдача, метка (SAM-133)
         full = tools
         if rights.tools is not None:

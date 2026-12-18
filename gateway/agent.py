@@ -2106,28 +2106,54 @@ class SupervisorPluginTool(BaseTool):
 @register_tool("log_alert")
 class LogAlertTool(BaseTool):
     description = (
-        "Управление динамическими правилами-хелсчеками по логам (#74): "
-        "action='list' (показать правила), 'upsert' (создать/обновить правило: name, service, pattern, window_s, "
+        "Управление динамическими алертами по логам (#74): "
+        "action='list' (показать алерты), 'upsert' (создать/обновить: name, service, query [KQL], window_s, "
         "threshold, severity=warn|critical, reaction=status_only|investigate|alert_user, cooldown_s), "
         "'toggle' (id, enabled), 'delete' (id)."
     )
     parameters = [
         {"name": "action", "type": "string", "description": "list | upsert | toggle | delete", "required": True},
-        {"name": "id", "type": "string", "description": "slug правила (для upsert/toggle/delete)"},
-        {"name": "name", "type": "string", "description": "название правила (для upsert)"},
+        {"name": "id", "type": "string", "description": "slug алерта (для upsert/toggle/delete)"},
+        {"name": "name", "type": "string", "description": "название алерта (для upsert)"},
         {"name": "service", "type": "string", "description": "имя лога (gateway, mcp, ...) или * для всех"},
-        {"name": "pattern", "type": "string", "description": "regex или подстрока; пусто - любые строки"},
+        {"name": "query", "type": "string", "description": "KQL-запрос (напр. level:ERROR AND status:500..599); пусто - любые строки"},
         {"name": "window_s", "type": "integer", "description": "окно в секундах (по умолчанию 300)"},
         {"name": "threshold", "type": "integer", "description": "порог совпадений за окно"},
         {"name": "severity", "type": "string", "description": "warn | critical"},
         {"name": "reaction", "type": "string", "description": "status_only | investigate | alert_user"},
         {"name": "cooldown_s", "type": "integer", "description": "пауза между срабатываниями, сек"},
-        {"name": "enabled", "type": "boolean", "description": "включено ли правило"},
+        {"name": "enabled", "type": "boolean", "description": "включён ли алерт"},
     ]
     def call(self, params, **kwargs):
         from .tools import log_alerts as _la_tool
         p = params if isinstance(params, dict) else json.loads(params)
         return _la_tool.log_alert_impl(p)
+
+
+@register_tool("query_logs")
+class LogQueryTool(BaseTool):
+    description = (
+        "Поиск, произвольный диапазон времени и read-only DuckDB SQL/JOIN по JSONL-логам сервисов SAM "
+        "(таблица logs: ts, level, service, message, correlation_id, repeat_count, fields_json)."
+    )
+    parameters = [
+        {"name": "services", "type": "array", "description": "список логов (['gateway','mcp']) или '*'"},
+        {"name": "levels", "type": "array", "description": "уровни: INFO, WARNING, ERROR, CRITICAL"},
+        {"name": "since", "type": "string", "description": "нижняя граница: '15m', '2h', '06:30:00', ISO"},
+        {"name": "until", "type": "string", "description": "верхняя граница: 'now', '5m', '06:45:00', ISO"},
+        {"name": "q", "type": "string", "description": 'KQL-фильтр (level:ERROR AND status>=500, service!=voice, field:*, -term, raw:~"regex")'},
+        {"name": "contains", "type": "string", "description": "подстрока без учёта регистра"},
+        {"name": "regex", "type": "string", "description": "RE2-регулярка"},
+        {"name": "correlation_id", "type": "string", "description": "сквозной correlation_id по всем сервисам"},
+        {"name": "group_by", "type": "string", "description": "service | level | correlation_id | minute | message"},
+        {"name": "sql", "type": "string", "description": "read-only SELECT/WITH SQL к таблице logs (в т.ч. JOIN)"},
+        {"name": "limit", "type": "integer", "description": "лимит строк (по умолчанию 100, до 500)"},
+        {"name": "offset", "type": "integer", "description": "смещение (по умолчанию 0)"},
+    ]
+    def call(self, params, **kwargs):
+        from .tools import log_query as _lq_tool
+        p = params if isinstance(params, dict) else json.loads(params)
+        return _lq_tool.log_query_impl(p)
 
 
 def _memory_alive() -> bool:
@@ -2381,6 +2407,7 @@ MAIN_TOOL_NAMES = [
     "restart_component",
     # Динамические правила-хелсчеки по логам (#74) и плагины внешнего Супервизора (ADR-SUP-001)
     "log_alert",
+    "query_logs",
     "supervisor_plugin",
     # Рабочее место задачи: ветка от dev в своей папке (SAM-234, ADR-026)
     "workspace",
@@ -2487,6 +2514,7 @@ TOOL_IMPL: dict[str, callable] = {
     "list_capabilities": lambda p: _async_wrap(_impl_list_capabilities, p),
     "load_skill":       lambda p: _async_wrap(lambda x: _skills.load_skill_impl(x, _skills_index), p),
     "log_alert":        lambda p: _async_wrap(lambda x: __import__("gateway.tools.log_alerts", fromlist=["log_alert_impl"]).log_alert_impl(x), p),
+    "query_logs":       lambda p: _async_wrap(lambda x: __import__("gateway.tools.log_query", fromlist=["log_query_impl"]).log_query_impl(x), p),
     "supervisor_plugin": lambda p: _async_wrap(lambda x: __import__("gateway.tools.supervisor", fromlist=["supervisor_plugin_impl"]).supervisor_plugin_impl(x), p),
     "sync_skills":      lambda p: _async_wrap(sync_skills, p),
     "noop":              lambda p: _async_wrap(lambda x: f"OK noop: {x.get('reason','')[:100]}", p),
@@ -2543,7 +2571,7 @@ from .prompts import WORKER_SYSTEM as _WORKER_SYSTEM  # noqa: E402
 
 WORKER_TOOL_NAMES = ["list_memories", "search_web", "mcp_call", "claude_delegate", "sandbox_run", "sandbox_exec",
                      "app_make", "app_update", "app_list", "app_call", "app_stop",
-                     "list_capabilities", "load_skill", "report_status", "ask_creator",
+                     "list_capabilities", "load_skill", "query_logs", "report_status", "ask_creator",
                      "estimate_steps", "request_steps", "grant_steps", "restart_component", "supervisor_plugin", "workspace", "plan",
                      "list_agents", "set_agent_effort", "agent_info"]
 
@@ -3314,7 +3342,8 @@ def build_cortex_workers(*, spawn_process=None, permission=None, sleep=asyncio.s
                                        answerer=lambda short_id: _agent_route(_task_creator(short_id)),
                                        spawn=spawn, creator_of=_task_creator,
                                        children_running=_children_running, awaits_answer=_awaits_answer,
-                                       forward_up=_forward_orphan, peer_note=_peer_note, sleep=sleep, clock=clock))
+                                       forward_up=_forward_orphan, peer_note=_peer_note, sleep=sleep, clock=clock,
+                                       emit=event_bus.emit))
     holder["workers"] = workers
     return workers
 

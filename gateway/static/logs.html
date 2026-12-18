@@ -11,7 +11,7 @@
 <script src="/static/shell/boot.js"></script>
 <script src="/static/shell/shell.js" defer data-page="logs"></script>
 <style>
-  .mon-page { padding-block: 1.2rem 2.4rem; min-height: calc(100dvh - var(--barh)); display: flex; flex-direction: column; gap: 1.1rem; }
+  .mon-page { padding-block: 1.2rem 2.4rem; min-height: calc(100dvh - var(--barh)); display: flex; flex-direction: column; gap: 1rem; }
   .mon-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 0.8rem; }
   .mon-head p { margin: 0.25rem 0 0; color: var(--muted); font-size: 13.5px; }
 
@@ -19,7 +19,7 @@
   .side-nav { display: flex; flex-direction: column; gap: 4px; padding: 4px 0; }
   .side-nav-btn { display: flex; align-items: center; justify-content: space-between; width: 100%; text-align: left;
     padding: 8px 12px; border-radius: var(--radius-sam); border: 1px solid transparent; background: none;
-    color: var(--muted); font: inherit; font-size: 13.5px; cursor: pointer; transition: background .15s, color .15s, border-color .15s; }
+    color: var(--muted); font: inherit; font-size: 13.5px; cursor: pointer; transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out); }
   .side-nav-btn:hover { color: var(--text); background: var(--panel-2); }
   .side-nav-btn.active { color: var(--text); font-weight: 600; border-color: color-mix(in srgb, var(--ice) 50%, transparent);
     background: color-mix(in srgb, var(--ice) 12%, var(--panel)); }
@@ -28,27 +28,139 @@
   .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 0.9rem; }
   .file-pills, .seg-group { display: inline-flex; flex-wrap: wrap; gap: 4px; }
   .file-pill, .seg-btn { padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: none;
-    color: var(--muted); font: inherit; font-size: 12.5px; cursor: pointer; }
+    color: var(--muted); font: inherit; font-size: 12.5px; cursor: pointer; transition: border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out); }
+  .file-pill:hover, .seg-btn:hover { color: var(--text); border-color: color-mix(in srgb, var(--ice) 45%, var(--line)); }
   .file-pill.active, .seg-btn.active { color: var(--text); border-color: var(--ice); background: color-mix(in srgb, var(--ice) 12%, transparent); font-weight: 600; }
-  .filter-inp, .filter-sel { padding: 5px 10px; border-radius: var(--radius-sam);
-    border: 1px solid var(--line); background: var(--panel); color: var(--text); font: inherit; font-size: 13px; }
-  .filter-inp { flex: 1; min-width: 180px; max-width: 320px; }
-  .dedup-lbl { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); cursor: pointer; user-select: none; }
 
+  .filter-inp, .filter-sel { height: 36px; min-width: 0; box-sizing: border-box; padding: 0 10px; border-radius: var(--radius-sam);
+    border: 1px solid var(--field-line); background: var(--ground); color: var(--text); font: 400 13.5px/1.4 var(--font-sam);
+    transition: border-color var(--dur-fast) var(--ease-out); }
+  .filter-sel:hover, .filter-inp:hover { border-color: color-mix(in srgb, var(--ice) 45%, var(--line)); }
+  .filter-sel:focus-visible, .filter-inp:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .mono-inp { font-family: var(--font-num); font-variant-numeric: tabular-nums; }
+
+  /* Панель инструментов вкладки Логов */
+  .log-toolbar { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; margin-bottom: 0.9rem;
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sam); }
+  .log-sources-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
+  .log-sources-right { display: inline-flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-left: auto; }
+  .log-meta { font-family: var(--font-num); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--muted); }
+
+  .kql-bar { display: flex; align-items: stretch; gap: 8px; }
+  .kql-input-wrap { position: relative; flex: 1; min-width: 0; display: flex; align-items: center;
+    background: var(--ground); border: 1px solid var(--field-line); border-radius: var(--radius-sam);
+    transition: border-color var(--dur-fast) var(--ease-out); }
+  .kql-input-wrap:hover { border-color: color-mix(in srgb, var(--ice) 45%, var(--line)); }
+  .kql-input-wrap:focus-within { outline: 2px solid var(--focus); outline-offset: 1px; border-color: transparent; }
+  .kql-input-wrap[data-invalid="true"] { border-color: var(--alarm); }
+  .kql-badge { flex: none; margin-left: 8px; padding: 2px 6px; border-radius: 3px; font: 600 11px/1.2 var(--font-num);
+    letter-spacing: 0.04em; color: var(--ice); background: color-mix(in srgb, var(--ice) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--ice) 30%, transparent); user-select: none; }
+  .kql-clear-btn { flex: none; display: inline-flex; align-items: center; justify-content: center;
+    width: 26px; height: 26px; margin-right: 4px; border: 0; border-radius: var(--radius-sam); background: none;
+    color: var(--muted); font: inherit; font-size: 13px; cursor: pointer; }
+  .kql-clear-btn[hidden] { display: none; }
+  .kql-clear-btn:hover { color: var(--text); background: var(--panel-2); }
+
+  .kql-presets { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+  .kql-presets-lbl { font-size: 11.5px; color: var(--muted); margin-right: 2px; }
+  .kql-preset { padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); background: none;
+    color: var(--muted); font: 400 12px/1.3 var(--font-sam); cursor: pointer; }
+  .kql-preset:hover { color: var(--text); border-color: color-mix(in srgb, var(--ice) 45%, var(--line)); }
+  .kql-preset.active { color: var(--text); border-color: var(--ice); background: color-mix(in srgb, var(--ice) 12%, transparent); font-weight: 500; }
+  .kql-err-bar { font-size: 12.5px; color: var(--alarm); margin: 0; }
+  .kql-err-bar[hidden] { display: none; }
+
+  /* Редактор KQL с живой подсветкой синтаксиса и автодополнением */
+  .kql-editor { position: relative; width: 100%; min-width: 0; }
+  .kql-editor-multi { border: 1px solid var(--field-line); border-radius: var(--radius-sam); background: var(--ground);
+    transition: border-color var(--dur-fast) var(--ease-out); }
+  .kql-editor-multi:hover { border-color: color-mix(in srgb, var(--ice) 45%, var(--line)); }
+  .kql-editor-multi:focus-within { outline: 2px solid var(--focus); outline-offset: 1px; border-color: transparent; }
+  .kql-editor-multi[data-invalid="true"] { border-color: var(--alarm); }
+  .kql-editor-single { flex: 1; min-width: 0; }
+
+  .kql-hl-layer, .kql-ta {
+    font-family: var(--font-num); font-size: 13px; font-weight: 400; line-height: 1.55;
+    letter-spacing: 0; font-variant-ligatures: none; tab-size: 2; box-sizing: border-box;
+    width: 100%; margin: 0; border: 0; background: transparent;
+  }
+  .kql-editor-multi .kql-hl-layer, .kql-editor-multi .kql-ta {
+    padding: 8px 11px; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
+    min-height: 58px; max-height: 136px;
+  }
+  .kql-editor-single .kql-hl-layer, .kql-editor-single .kql-ta {
+    padding: 6px 8px; white-space: pre; height: 34px; overflow-y: hidden;
+  }
+  .kql-hl-layer {
+    position: absolute; inset: 0; pointer-events: none; overflow: hidden; color: var(--text); z-index: 1;
+  }
+  .kql-ta {
+    position: relative; z-index: 2; display: block; resize: none; outline: none;
+    color: transparent; -webkit-text-fill-color: transparent; caret-color: var(--text);
+  }
+  .kql-editor-multi .kql-ta { overflow-y: auto; overflow-x: hidden; }
+  .kql-editor-single .kql-ta { overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+  .kql-editor-single .kql-ta::-webkit-scrollbar { display: none; }
+  .kql-ta::placeholder { color: var(--muted); -webkit-text-fill-color: var(--muted); opacity: 0.72; }
+  .kql-ta::selection { background: color-mix(in srgb, var(--ice) 28%, transparent); }
+
+  /* Токены подсветки KQL (и в редакторе, и в таблице алертов) */
+  .kql-field { color: var(--ice); font-weight: 500; }
+  .kql-op { color: var(--amber); }
+  .kql-kw { color: var(--lilac); font-weight: 600; }
+  .kql-str { color: color-mix(in srgb, var(--amber) 82%, var(--text)); }
+  .kql-num { color: var(--ice); }
+  .kql-val { color: var(--text); }
+  .kql-paren { color: var(--muted); }
+  .kql-err { color: var(--alarm); text-decoration: wavy underline var(--alarm); text-underline-offset: 2px; }
+
+  /* Выпадающий список автодополнения KQL */
+  .kql-ac { position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 45;
+    background: var(--panel); border: 1px solid var(--ice); border-radius: var(--radius-sam);
+    box-shadow: 0 12px 30px color-mix(in srgb, var(--ground) 85%, transparent); overflow: hidden; }
+  .kql-ac[hidden] { display: none; }
+  .kql-ac-list { max-height: 230px; overflow-y: auto; padding: 4px; display: flex; flex-direction: column; gap: 2px; }
+  .kql-ac-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 6px 8px;
+    border: 0; border-radius: 3px; background: none; color: var(--text); text-align: left; cursor: pointer; font: inherit; }
+  .kql-ac-item:hover, .kql-ac-item.active { background: color-mix(in srgb, var(--ice) 14%, var(--panel-2)); }
+  .kql-ac-kind { flex: none; min-width: 48px; text-align: center; padding: 1px 5px; border-radius: 3px;
+    font: 500 10.5px/1.3 var(--font-num); border: 1px solid var(--line); color: var(--muted); }
+  .kql-ac-kind.kind-field { color: var(--ice); border-color: color-mix(in srgb, var(--ice) 40%, transparent); }
+  .kql-ac-kind.kind-op { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 40%, transparent); }
+  .kql-ac-kind.kind-kw { color: var(--lilac); border-color: color-mix(in srgb, var(--lilac) 40%, transparent); }
+  .kql-ac-kind.kind-val { color: var(--text); }
+  .kql-ac-label { flex: none; font-family: var(--font-num); font-size: 12.5px; color: var(--text); }
+  .kql-ac-desc { flex: 1; min-width: 0; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .kql-ac-foot { padding: 5px 10px; border-top: 1px solid var(--line); background: var(--panel-2);
+    font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; }
+
+  /* Единая табличная лента строк логов */
   .log-box { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sam);
-    padding: 12px 14px; font-family: var(--font-num); font-size: 12.5px; line-height: 1.5;
-    max-height: 66dvh; overflow: auto; white-space: pre-wrap; word-break: break-word; }
-  .log-ts { color: var(--muted); opacity: 0.65; margin-right: 6px; }
-  .log-tag { color: var(--ice); font-weight: 600; }
-  .log-lvl-info { color: var(--ice); font-weight: 600; }
-  .log-lvl-warn { color: var(--amber); font-weight: 600; }
-  .log-lvl-err { color: var(--alarm); font-weight: 600; }
-  .log-err { color: var(--alarm); }
-  .log-warn { color: var(--amber); }
-  .log-bus { color: var(--ice); }
-  .log-dup { display: inline-block; margin-left: 8px; padding: 0 7px; border-radius: 999px;
+    padding: 6px 0; font-family: var(--font-num); font-size: 12.5px; line-height: 1.5;
+    max-height: 64dvh; overflow: auto; }
+  .log-empty { padding: 18px 14px; color: var(--muted); font-family: var(--font-sam); font-size: 13px; }
+  .log-row { display: grid; grid-template-columns: 64px 56px minmax(82px, 114px) minmax(0, 1fr);
+    align-items: baseline; gap: 8px; padding: 3px 12px; border-left: 2px solid transparent; }
+  .log-row:hover { background: color-mix(in srgb, var(--panel-2) 65%, transparent); }
+  .log-row.is-warn { border-left-color: var(--amber); background: color-mix(in srgb, var(--amber) 5%, transparent); }
+  .log-row.is-err { border-left-color: var(--alarm); background: color-mix(in srgb, var(--alarm) 8%, transparent); }
+  .log-col-ts { color: var(--muted); opacity: 0.78; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .log-col-lvl { font-size: 11px; font-weight: 600; letter-spacing: 0.02em; text-align: center; padding: 1px 5px;
+    border-radius: 3px; border: 1px solid transparent; white-space: nowrap; }
+  .log-col-lvl.lvl-debug { color: var(--muted); border-color: var(--line); }
+  .log-col-lvl.lvl-info { color: var(--ice); background: color-mix(in srgb, var(--ice) 10%, transparent); border-color: color-mix(in srgb, var(--ice) 30%, transparent); }
+  .log-col-lvl.lvl-warn { color: var(--amber); background: color-mix(in srgb, var(--amber) 12%, transparent); border-color: color-mix(in srgb, var(--amber) 40%, transparent); }
+  .log-col-lvl.lvl-err { color: var(--alarm); background: color-mix(in srgb, var(--alarm) 14%, transparent); border-color: color-mix(in srgb, var(--alarm) 45%, transparent); }
+  .log-col-svc { color: var(--ice); opacity: 0.9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .log-col-msg { min-width: 0; white-space: pre-wrap; word-break: break-word; color: var(--text); }
+  .log-row.is-err .log-col-msg { color: color-mix(in srgb, var(--alarm) 30%, var(--text)); }
+  .log-kv { color: var(--muted); font-size: 11.5px; margin-left: 8px; }
+  .log-dup { display: inline-block; margin-left: 8px; padding: 0 7px; border-radius: 999px; vertical-align: baseline;
     font-size: 11px; border: 1px solid var(--amber); color: var(--amber); background: color-mix(in srgb, var(--amber) 10%, transparent); }
+  .log-err { color: var(--alarm); }
 
+  /* KPI и графики */
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px; margin-bottom: 1rem; }
   .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sam); padding: 12px 14px; }
   .kpi-lbl { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
@@ -69,10 +181,11 @@
   .sec-title { font-size: 13px; font-weight: 600; color: var(--muted); margin: 0.9rem 0 0.45rem; }
   .tbl-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-sam); background: var(--panel); }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent); vertical-align: top; }
   th { font-weight: 600; color: var(--muted); font-size: 12px; white-space: nowrap; }
   td.num { font-family: var(--font-num); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
   tr:last-child td { border-bottom: 0; }
+  tr.is-editing { background: color-mix(in srgb, var(--ice) 8%, transparent); }
   .bar-bg { display: inline-block; width: 52px; height: 6px; border-radius: 999px; background: var(--line); vertical-align: middle; margin-right: 6px; overflow: hidden; }
   .bar-fill { display: block; height: 100%; background: var(--ice); }
 
@@ -90,26 +203,92 @@
   .badge.warn::before { background: var(--amber); }
   .badge.dim { color: var(--muted); background: transparent; }
 
-  .mon-head-actions { display: inline-flex; align-items: center; gap: 6px; }
-  .pat-clip { display: inline-block; max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
-  .alert-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px;
-    padding: 12px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sam); margin-bottom: 1rem; }
-  .alert-form label { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--muted); }
-  .alert-form-actions { display: flex; align-items: end; gap: 8px; }
+  /* Форма создания / редактирования алерта */
+  .alert-form { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px; background: var(--panel);
+    border: 1px solid var(--line); border-radius: var(--radius-sam); margin-bottom: 1rem;
+    transition: border-color var(--dur-fast) var(--ease-out); }
+  .alert-form.is-editing { border-color: var(--ice); box-shadow: inset 3px 0 0 var(--ice); }
+  .alert-form-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+  .alert-form-title-wrap { display: inline-flex; align-items: center; gap: 8px; }
+  .alert-form-title { font-size: 14px; font-weight: 600; color: var(--text); }
+  .af-edit-pill { font-family: var(--font-num); font-size: 11.5px; padding: 1px 7px; border-radius: 3px;
+    border: 1px solid color-mix(in srgb, var(--ice) 45%, transparent); color: var(--ice);
+    background: color-mix(in srgb, var(--ice) 10%, transparent); }
+  .af-edit-pill[hidden] { display: none; }
+  .kql-mini-hint { font-size: 11.5px; color: var(--muted); display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+  .kql-mini-hint kbd { font-family: var(--font-num); font-size: 11px; padding: 1px 5px; border: 1px solid var(--line);
+    border-radius: 3px; background: var(--ground); color: var(--text); }
+
+  .alert-meta-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 10px 12px; }
+  .af-col-name { grid-column: span 4; }
+  .af-col-svc { grid-column: span 2; }
+  .af-col-thr { grid-column: span 2; }
+  .af-col-win { grid-column: span 2; }
+  .af-col-sev { grid-column: span 2; }
+  .af-field { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--muted); min-width: 0; }
+  .af-field input, .af-field select { width: 100%; }
+
+  .alert-query-row { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .alert-query-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .alert-query-head label { font-size: 11.5px; color: var(--muted); font-weight: 500; }
+  .alert-query-sub { font-size: 11.5px; color: var(--muted); }
+
+  .alert-form-foot { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: 10px 14px; }
+  .alert-form-foot-left { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 10px 14px; flex: 1; min-width: 0; }
+  .af-action-field { min-width: 175px; }
+  .alert-form-msg { font-size: 12.5px; color: var(--alarm); align-self: center; }
+  .alert-form-ok { font-size: 12.5px; color: var(--ice); align-self: center; }
+  .alert-form-msg[hidden], .alert-form-ok[hidden] { display: none; }
+  .alert-form-actions { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
+
+  /* Ячейка KQL-запроса и быстрые кнопки в таблице алертов */
+  .alert-query-cell { display: flex; flex-direction: column; gap: 6px; min-width: 220px; max-width: 460px; }
+  .alert-query-top { display: flex; align-items: flex-start; gap: 6px; flex-wrap: wrap; }
+  .svc-tag { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 3px; font: 500 11.5px/1.35 var(--font-num);
+    border: 1px solid var(--line); color: var(--ice); background: color-mix(in srgb, var(--ice) 8%, var(--ground)); white-space: nowrap; }
+  .kql-code-box { flex: 1; min-width: 150px; padding: 3px 7px; border-radius: 3px; border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+    background: var(--ground); font-family: var(--font-num); font-size: 12px; line-height: 1.45;
+    white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
+  .q-actions { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .q-icon-btn { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; height: 24px;
+    border-radius: var(--radius-sam); border: 1px solid var(--line); background: var(--ground);
+    color: var(--muted); font: 400 11.5px/1 var(--font-sam); cursor: pointer; }
+  .q-icon-btn:hover { border-color: var(--ice); color: var(--text); }
+  .q-icon-btn.copied { border-color: var(--ice); color: var(--ice); background: color-mix(in srgb, var(--ice) 12%, var(--ground)); }
+  .q-icon-btn svg { width: 13px; height: 13px; flex: none; }
+
   .mini-btn { padding: 3px 9px; border-radius: var(--radius-sam); border: 1px solid var(--line); background: none;
     color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
   .mini-btn:hover { border-color: var(--ice); color: var(--text); }
   .mini-btn.danger:hover { border-color: var(--alarm); color: var(--alarm); }
+  .row-actions { white-space: nowrap; display: flex; gap: 4px; flex-wrap: nowrap; }
+
+  @media (max-width: 960px) {
+    .alert-meta-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+    .af-col-name { grid-column: span 4; }
+    .af-col-svc { grid-column: span 2; }
+    .af-col-thr, .af-col-win, .af-col-sev { grid-column: span 2; }
+    .kql-mini-hint { display: none; }
+  }
 
   @media (max-width: 640px) {
     .mon-page { padding-block: 0.85rem 1.8rem; gap: 0.8rem; }
     .controls { gap: 6px; }
     .file-pills, .seg-group { max-width: 100%; overflow-x: auto; flex-wrap: nowrap; padding-bottom: 2px; }
     .file-pill, .seg-btn { flex: none; white-space: nowrap; }
-    .filter-inp, .filter-sel { min-width: 0; max-width: none; width: 100%; }
+    .filter-inp, .filter-sel { min-width: 0; max-width: none; width: 100%; min-height: 44px; }
     .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-    .alert-form { grid-template-columns: 1fr; }
-    .log-box { font-size: 11.5px; padding: 10px; max-height: 60dvh; }
+    .alert-meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .af-col-name, .af-col-svc { grid-column: span 2; }
+    .af-col-thr, .af-col-win, .af-col-sev { grid-column: span 1; }
+    .alert-form-foot { flex-direction: column; align-items: stretch; }
+    .alert-form-actions { width: 100%; justify-content: flex-end; margin-left: 0; }
+    .kql-bar { flex-direction: column; }
+    .kql-editor-single .kql-ta, .kql-editor-single .kql-hl-layer { height: 42px; padding-top: 10px; }
+    .log-box { font-size: 11.5px; max-height: 60dvh; }
+    .log-row { grid-template-columns: 58px 50px minmax(0, 1fr); gap: 4px 6px; padding: 5px 10px; }
+    .log-col-svc { grid-column: 1 / -1; font-size: 11px; opacity: 0.82; }
+    .log-col-msg { grid-column: 1 / -1; }
     th, td { padding: 6px 8px; font-size: 12px; }
     .pager { flex-wrap: wrap; }
   }
@@ -119,7 +298,7 @@
 </style>
 </head>
 <body>
-<!-- Разделы Монитора: переносятся в боковую панель SAMShell -->
+<!-- Разделы Монитора: переносятся в боковую панель каркаса SAMShell -->
 <div hidden>
   <div id="mon-side-nav" class="side-nav" role="navigation" aria-label="Разделы Монитора">
     <button type="button" class="side-nav-btn" data-tab="tokens">Токены и кэш</button>
@@ -138,12 +317,37 @@
   </div>
 
   <section class="pane" id="pane-services" hidden>
-    <div class="controls">
-      <div class="file-pills" id="log-files"></div>
-      <input type="search" class="filter-inp" id="log-filter" placeholder="Фильтр строк (ERROR, Bus, Tool…)">
-      <label class="dedup-lbl"><input type="checkbox" id="log-dedup" checked> Сворачивать повторы</label>
+    <div class="log-toolbar">
+      <div class="log-sources-row">
+        <div class="file-pills" id="log-files"></div>
+        <div class="log-sources-right">
+          <span class="log-meta" id="log-meta"></span>
+        </div>
+      </div>
+      <div class="kql-bar">
+        <div class="kql-input-wrap" id="log-kql-wrap">
+          <span class="kql-badge">KQL</span>
+          <div class="kql-editor kql-editor-single" id="log-filter-editor">
+            <div class="kql-hl-layer" aria-hidden="true"></div>
+            <textarea class="kql-ta" id="log-filter" rows="1" spellcheck="false" autocomplete="off"
+              aria-label="Фильтр логов (KQL)" placeholder="level:ERROR AND message=~&quot;timeout&quot; (Enter — применить)"></textarea>
+            <div class="kql-ac" role="listbox" hidden></div>
+          </div>
+          <button type="button" class="kql-clear-btn" id="log-filter-clear" title="Очистить фильтр" aria-label="Очистить фильтр" hidden>✕</button>
+        </div>
+        <button type="button" class="sam-btn" id="btn-log-to-alert" title="Создать алерт из текущего KQL-фильтра">+ Алерт</button>
+      </div>
+      <div class="kql-presets" id="log-kql-presets">
+        <span class="kql-presets-lbl">Быстро:</span>
+        <button type="button" class="kql-preset" data-kql="">Все</button>
+        <button type="button" class="kql-preset" data-kql="level:ERROR OR level:CRITICAL">ERROR+</button>
+        <button type="button" class="kql-preset" data-kql="level:WARNING OR level:ERROR OR level:CRITICAL">WARN+</button>
+        <button type="button" class="kql-preset" data-kql="status>=500">5xx</button>
+        <button type="button" class="kql-preset" data-kql="timeout">Таймаут</button>
+      </div>
+      <div class="kql-err-bar" id="log-filter-err" role="alert" hidden></div>
     </div>
-    <div class="log-box" id="log-content">Загрузка…</div>
+    <div class="log-box" id="log-content"><div class="log-empty">Загрузка…</div></div>
   </section>
 
   <section class="pane" id="pane-tokens">
@@ -198,22 +402,54 @@
   <section class="pane" id="pane-alerts" hidden>
     <div class="cards" id="alerts-kpis"></div>
     <form class="alert-form" id="alert-form">
-      <label>Название<input class="filter-sel" id="af-name" required placeholder="Всплеск ошибок MCP"></label>
-      <label>Сервис<input class="filter-sel" id="af-service" list="af-services-list" value="*" placeholder="* или имя лога"><datalist id="af-services-list"><option value="*"></option></datalist></label>
-      <label>Шаблон (regex)<input class="filter-sel" id="af-pattern" placeholder="ERROR|Traceback (пусто = все)"></label>
-      <label>Окно, сек<input class="filter-sel" id="af-window" type="number" min="10" max="86400" value="300"></label>
-      <label>Порог<input class="filter-sel" id="af-threshold" type="number" min="1" value="20"></label>
-      <label>Уровень<select class="filter-sel" id="af-severity"><option value="warn">Внимание</option><option value="critical">Критично</option></select></label>
-      <label>Реакция<select class="filter-sel" id="af-action"><option value="investigate">Разбор SAM</option><option value="alert_user">Сообщить</option><option value="status_only">Только статус</option></select></label>
-      <div class="alert-form-actions">
-        <button type="submit" class="sam-btn primary">Добавить алерт</button>
+      <div class="alert-form-head">
+        <div class="alert-form-title-wrap">
+          <span class="alert-form-title" id="af-title">Новый алерт</span>
+          <code class="af-edit-pill" id="af-edit-id" hidden></code>
+        </div>
+        <div class="kql-mini-hint">
+          <span>KQL:</span>
+          <code class="sam-code">level:ERROR</code>
+          <code class="sam-code">status>=500</code>
+          <code class="sam-code">msg=~"timeout"</code>
+          <span><kbd>Tab</kbd> подсказка</span>
+        </div>
+      </div>
+      <div class="alert-meta-grid">
+        <label class="af-field af-col-name">Название<input class="filter-sel" id="af-name" required placeholder="Всплеск ошибок MCP"></label>
+        <label class="af-field af-col-svc">Сервис<input class="filter-sel mono-inp" id="af-service" list="af-services-list" value="*" placeholder="* или имя лога"><datalist id="af-services-list"><option value="*"></option></datalist></label>
+        <label class="af-field af-col-thr">Порог, шт<input class="filter-sel mono-inp" id="af-threshold" type="number" min="1" value="20"></label>
+        <label class="af-field af-col-win">Окно, сек<input class="filter-sel mono-inp" id="af-window" type="number" min="10" max="86400" value="300"></label>
+        <label class="af-field af-col-sev">Уровень<select class="filter-sel" id="af-severity"><option value="warn">Внимание</option><option value="critical">Критично</option></select></label>
+      </div>
+      <div class="alert-query-row">
+        <div class="alert-query-head">
+          <label for="af-query">Запрос (KQL)</label>
+          <span class="alert-query-sub">пусто = считать все строки · <kbd style="font-family:var(--font-num);font-size:11px">Ctrl+Space</kbd> автодополнение</span>
+        </div>
+        <div class="kql-editor kql-editor-multi" id="af-query-editor">
+          <div class="kql-hl-layer" aria-hidden="true"></div>
+          <textarea class="kql-ta" id="af-query" rows="2" spellcheck="false" autocomplete="off"
+            placeholder="level:ERROR AND status>=500 OR message=~&quot;timeout&quot; (пусто = все строки)"></textarea>
+          <div class="kql-ac" role="listbox" hidden></div>
+        </div>
+      </div>
+      <div class="alert-form-foot">
+        <div class="alert-form-foot-left">
+          <label class="af-field af-action-field">Реакция<select class="filter-sel" id="af-action"><option value="investigate">Разбор SAM</option><option value="alert_user">Сообщить</option><option value="status_only">Только статус</option></select></label>
+          <span class="alert-form-msg" id="alert-form-msg" role="alert" hidden></span>
+          <span class="alert-form-ok" id="alert-form-ok" hidden></span>
+        </div>
+        <div class="alert-form-actions">
+          <button type="button" class="sam-btn" id="af-cancel" hidden>Отмена</button>
+          <button type="submit" class="sam-btn primary" id="af-submit">Добавить алерт</button>
+        </div>
       </div>
     </form>
-    <div id="alert-form-msg" style="font-size:12.5px;color:var(--alarm);margin:-0.5rem 0 0.8rem" hidden></div>
     <div class="tbl-wrap">
       <table>
         <thead>
-          <tr><th>Статус</th><th>Алерт</th><th>Сервис / шаблон</th><th class="num">Порог</th><th>Уровень</th><th>Реакция / автор</th><th>Действия</th></tr>
+          <tr><th>Статус</th><th>Алерт</th><th>Сервис / запрос (KQL)</th><th class="num">Порог</th><th>Уровень</th><th>Реакция / автор</th><th>Действия</th></tr>
         </thead>
         <tbody id="alerts-rows"></tbody>
       </table>
@@ -236,13 +472,382 @@
 </main>
 
 <script>
+// --- KQL_AND_LOG_PURE_BEGIN ---
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+const DUP_SUFFIX_RE = /\s+\[((?:(?:повтор|блок\s+\d+\s+стр\.)\s+·\s+)?(?:\d{2}:\d{2}:\d{2}-\d{2}:\d{2}:\d{2}\s+·\s+)?×\d+(?:\s+·\s+[\d.]+\/[sm])?)\]$/;
+const LOG_TS_HEAD_RE = /^\[?(?:(\d{4}-\d{2}-\d{2})[ T])?(\d{2}:\d{2}:\d{2})(?:\.\d+)?\]?\s+(?:\[\d{2}\/\d{2}\/\d{2}\s+\d{2}:\d{2}:\d{2}\]\s+|\d{2}:\d{2}:\d{2}\s+)?/;
+const JSON_CORE_KEYS = new Set(['ts', 'level', 'service', 'message', 'msg', 'repeat_count', 'repeat_first_ts', 'repeat_last_ts', 'repeat_rate_s']);
+
+function shortLogLevel(lvl) {
+  const up = String(lvl || 'INFO').toUpperCase();
+  if (up === 'INF') return 'INFO';
+  if (up === 'WARNING' || up === 'WRN') return 'WARN';
+  if (up === 'ERR') return 'ERROR';
+  if (up === 'CRITICAL' || up === 'FATAL' || up === 'CRIT') return 'CRIT';
+  if (up === 'DEBUG' || up === 'INFO' || up === 'WARN' || up === 'ERROR' || up === 'CRIT') return up;
+  return 'INFO';
+}
+
+function formatRepeatBadgeFromDoc(doc) {
+  const repCount = Number(doc.repeat_count || 0);
+  if (repCount < 2) return '';
+  const bp = ['повтор'];
+  if (doc.repeat_first_ts && doc.repeat_last_ts) bp.push(`${doc.repeat_first_ts}-${doc.repeat_last_ts}`);
+  bp.push(`×${repCount}`);
+  const rate = Number(doc.repeat_rate_s || 0);
+  if (rate >= 10) bp.push(`${Math.round(rate)}/s`);
+  else if (rate >= 1) bp.push(`${rate.toFixed(1)}/s`);
+  else if (rate > 0) bp.push(`${(rate * 60).toFixed(1)}/m`);
+  return bp.join(' · ');
+}
+
+function formatTsShort(rawTs) {
+  const s = String(rawTs || '').trim();
+  if (!s) return '';
+  const m = s.match(/(?:^|\s|T)(\d{2}:\d{2}:\d{2})/);
+  return m ? m[1] : s.slice(0, 19);
+}
+
+function inferTextLevel(body) {
+  const cleaned = String(body || '').replace(/\bhelpless=(?:нет|false|no|0|none)\b/gi, '');
+  if (/\b(?:critical|fatal)\b|\[(?:crit|critical|fatal)\]/i.test(cleaned)) return 'CRIT';
+  if (/\b(?:error|exception|traceback|fail(?:ed|ure)?)\b|\[(?:err|error)\]|no module named|stopped \(exit [1-9]|exit(?: code)?\s*[1-9]\d*|->\s*down\b|"\s*5\d\d\s|ошибка|сбой|упал|не найден|\bhelpless\b/i.test(cleaned)) {
+    return 'ERROR';
+  }
+  if (/\bwarn(?:ing)?\b|\[(?:wrn|warn|warning)\]|timeout|halted|waiting_dep|degraded|restart #\d+|остановлен/i.test(cleaned)) {
+    return 'WARN';
+  }
+  return 'INFO';
+}
+
+function parseLogEntry(rawLine, defaultService = 'sam') {
+  const trimmed = String(rawLine || '').trim();
+  const defSvc = String(defaultService || 'sam').toLowerCase();
+  if (trimmed.startsWith('{')) {
+    try {
+      const doc = JSON.parse(trimmed);
+      if (doc && typeof doc === 'object' && ('message' in doc || 'msg' in doc)) {
+        const kv = [];
+        for (const [k, v] of Object.entries(doc)) {
+          if (JSON_CORE_KEYS.has(k) || v === undefined || v === null || v === '') continue;
+          kv.push(`${k}=${typeof v === 'string' && /\s/.test(v) ? `"${v}"` : String(v)}`);
+        }
+        const rawMsg = String(doc.message ?? doc.msg ?? '');
+        const cleanMsg = rawMsg.replace(/^(?:\[\d{2}\/\d{2}\/\d{2}\s+\d{2}:\d{2}:\d{2}\]\s+)?(?:\[(?:DEBUG|INFO|INF|WARNING|WARN|WRN|ERROR|ERR|CRITICAL|CRIT|FATAL)\]\s*|(?:DEBUG|INFO|INF|WARNING|WARN|WRN|ERROR|ERR|CRITICAL|CRIT|FATAL):\s+)/i, '');
+        return {
+          ts: formatTsShort(doc.ts || ''),
+          level: shortLogLevel(doc.level || 'INFO'),
+          service: String(doc.service || defSvc).toLowerCase(),
+          message: cleanMsg || rawMsg,
+          kv: kv.join(' '),
+          badge: formatRepeatBadgeFromDoc(doc),
+        };
+      }
+    } catch { /* fallback to text parser */ }
+  }
+
+  let rest = String(rawLine || '').trim();
+  let badge = '';
+  const mDup = rest.match(DUP_SUFFIX_RE);
+  if (mDup) {
+    badge = mDup[1];
+    rest = rest.slice(0, mDup.index).trimEnd();
+  }
+
+  let ts = '';
+  const mTs = rest.match(LOG_TS_HEAD_RE);
+  if (mTs) {
+    ts = mTs[2];
+    rest = rest.slice(mTs[0].length);
+  }
+
+  let level = '';
+  let service = '';
+
+  const mCanon = rest.match(/^\[(DEBUG|INFO|INF|WARNING|WARN|WRN|ERROR|ERR|CRITICAL|CRIT|FATAL)\]\s+\[([A-Za-z0-9_.-]+)\]\s*(.*)$/i);
+  if (mCanon) {
+    level = shortLogLevel(mCanon[1]);
+    service = mCanon[2].toLowerCase();
+    rest = mCanon[3];
+  } else {
+    const mLvl = rest.match(/^(?:\[(DEBUG|INFO|INF|WARNING|WARN|WRN|ERROR|ERR|CRITICAL|CRIT|FATAL)\]|(DEBUG|INFO|WARNING|WARN|ERROR|ERR|CRITICAL|CRIT|FATAL):?)\s+/i);
+    if (mLvl) {
+      level = shortLogLevel(mLvl[1] || mLvl[2]);
+      rest = rest.slice(mLvl[0].length);
+    }
+    const mSvcTag = rest.match(/^\[([A-Za-z0-9_.-]{2,28})\]\s+(.*)$/);
+    if (mSvcTag) {
+      const tagLower = mSvcTag[1].toLowerCase();
+      if (tagLower === 'clientagent' || tagLower === 'chrome') service = 'client';
+      else service = tagLower;
+      rest = mSvcTag[2];
+    }
+  }
+
+  if (!level) level = inferTextLevel(rest);
+  if (!service) service = defSvc;
+  return { ts, level, service, message: rest, kv: '', badge };
+}
+
+const KQL_FIELDS = [
+  { name: 'level', kind: 'field', insert: 'level:', desc: 'Уровень (INFO, WARNING, ERROR, CRITICAL)' },
+  { name: 'service', kind: 'field', insert: 'service:', desc: 'Сервис-источник или *' },
+  { name: 'message', kind: 'field', insert: 'message:', desc: 'Текст сообщения (подстрока или regex)' },
+  { name: 'msg', kind: 'field', insert: 'msg:', desc: 'Короткий алиас message' },
+  { name: 'status', kind: 'field', insert: 'status>=', desc: 'Код HTTP или числовое JSON-поле' },
+  { name: 'correlation_id', kind: 'field', insert: 'correlation_id:', desc: 'ID корреляции / трассировки' },
+  { name: 'repeat_count', kind: 'field', insert: 'repeat_count>=', desc: 'Число свёрнутых повторов' },
+  { name: 'repeat_rate_s', kind: 'field', insert: 'repeat_rate_s>=', desc: 'Частота повторов, событий/с' },
+  { name: 'raw', kind: 'field', insert: 'raw:', desc: 'Исходная строка лога целиком' },
+];
+const KQL_FIELD_SET = new Set(KQL_FIELDS.map((f) => f.name).concat(['corr', 'trace_id', 'task_id', 'count', 'rate', 'raw_line']));
+const KQL_NUMERIC_FIELDS = new Set(['status', 'repeat_count', 'count', 'repeat_rate_s', 'rate']);
+const KQL_OPS = [
+  { name: ':', desc: 'Содержит / равно (маска * ?)' },
+  { name: '=', desc: 'Точное равенство' },
+  { name: '!=', desc: 'Не равно' },
+  { name: '=~', desc: 'Совпадение с regex (RE2)' },
+  { name: '!~', desc: 'Не совпадает с regex' },
+  { name: '>=', desc: 'Больше или равно' },
+  { name: '<=', desc: 'Меньше или равно' },
+  { name: '>', desc: 'Строго больше' },
+  { name: '<', desc: 'Строго меньше' },
+];
+const KQL_LEVELS = ['ERROR', 'WARNING', 'INFO', 'CRITICAL', 'DEBUG'];
+const KQL_STARTERS = [
+  { label: 'level:ERROR', insert: 'level:ERROR', kind: 'val', desc: 'Только ошибки уровня ERROR' },
+  { label: 'level:ERROR AND status>=500', insert: 'level:ERROR AND status>=500', kind: 'val', desc: 'Ошибки с кодом 5xx' },
+  { label: 'level:(ERROR OR CRITICAL)', insert: 'level:(ERROR OR CRITICAL)', kind: 'val', desc: 'Все критические и ошибки' },
+  { label: 'NOT level:INFO', insert: 'NOT level:INFO', kind: 'kw', desc: 'Скрыть обычные INFO-события' },
+];
+
+function tokenizeKql(src) {
+  const s = String(src ?? '');
+  const n = s.length;
+  const raw = [];
+  let i = 0;
+
+  while (i < n) {
+    const ch = s[i];
+    if (/\s/.test(ch)) {
+      const start = i;
+      while (i < n && /\s/.test(s[i])) i += 1;
+      raw.push({ type: 'ws', text: s.slice(start, i), start, end: i });
+      continue;
+    }
+    if (ch === '(' || ch === ')') {
+      raw.push({ type: 'paren', text: ch, start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    const two = s.slice(i, i + 2);
+    if (two === ':~' || two === '=~' || two === '!~' || two === '!=' || two === '>=' || two === '<=') {
+      raw.push({ type: 'op', text: two, start: i, end: i + 2 });
+      i += 2;
+      continue;
+    }
+    if (ch === ':' || ch === '=' || ch === '>' || ch === '<') {
+      raw.push({ type: 'op', text: ch, start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      const start = i;
+      i += 1;
+      let closed = false;
+      while (i < n) {
+        if (s[i] === '\\' && i + 1 < n) { i += 2; continue; }
+        if (s[i] === quote) { i += 1; closed = true; break; }
+        i += 1;
+      }
+      raw.push({ type: closed ? 'str' : 'err', text: s.slice(start, i), start, end: i });
+      continue;
+    }
+    const prevNonWs = [...raw].reverse().find((t) => t.type !== 'ws');
+    const prevIsOp = Boolean(prevNonWs && prevNonWs.type === 'op');
+    if (ch === '-' && !prevIsOp && i + 1 < n && !/\s/.test(s[i + 1])) {
+      raw.push({ type: 'kw', text: '-', start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    const start = i;
+    while (i < n && !/\s/.test(s[i]) && !'()"\':><='.includes(s[i]) && !s.startsWith('!=', i) && !s.startsWith('!~', i)) {
+      if (s[i] === '\\' && i + 1 < n) { i += 2; continue; }
+      i += 1;
+    }
+    const text = s.slice(start, i);
+    const up = text.toUpperCase();
+    if (up === 'AND' || up === 'OR' || up === 'NOT') {
+      raw.push({ type: 'kw', text, start, end: i });
+    } else if (/^[+-]?\d+(?:\.\d+)?(?:\.\.[+-]?\d+(?:\.\d+)?)?$/.test(text)) {
+      raw.push({ type: 'num', text, start, end: i });
+    } else {
+      raw.push({ type: 'word', text, start, end: i });
+    }
+  }
+
+  // Разметить поля (слово перед оператором) и несбалансированные скобки
+  const openStack = [];
+  for (let idx = 0; idx < raw.length; idx += 1) {
+    const tok = raw[idx];
+    if (tok.type === 'paren') {
+      if (tok.text === '(') {
+        openStack.push(idx);
+      } else if (openStack.length) {
+        openStack.pop();
+      } else {
+        tok.type = 'err';
+      }
+      continue;
+    }
+    if (tok.type === 'word') {
+      let j = idx + 1;
+      while (j < raw.length && raw[j].type === 'ws') j += 1;
+      if (j < raw.length && raw[j].type === 'op') {
+        tok.type = 'field';
+      } else {
+        tok.type = 'val';
+      }
+    }
+  }
+  for (const unclosedIdx of openStack) {
+    raw[unclosedIdx].type = 'err';
+  }
+  return raw;
+}
+
+function highlightKqlHtml(src) {
+  const s = String(src ?? '');
+  if (!s) return '';
+  return tokenizeKql(s).map((t) => {
+    const safe = esc(t.text);
+    if (t.type === 'ws') return safe;
+    return `<span class="kql-${t.type}">${safe}</span>`;
+  }).join('');
+}
+
+function getKqlCompletionContext(src, caretPos, servicesList = []) {
+  const text = String(src ?? '');
+  const pos = Math.max(0, Math.min(Number(caretPos ?? text.length), text.length));
+  const before = text.slice(0, pos);
+  const services = Array.from(new Set(['*'].concat((servicesList || []).filter(Boolean))));
+
+  // 1. Значение после field<op>partial
+  const mVal = before.match(/([A-Za-z_][A-Za-z0-9_.]*)(!=|=~|!~|:~|>=|<=|[:=><])([^\s()]*)$/);
+  if (mVal) {
+    const field = mVal[1].toLowerCase();
+    const partial = mVal[3].replace(/^['"]/, '').toLowerCase();
+    const replaceStart = pos - mVal[3].length;
+    let candidates = [];
+    if (field === 'level') {
+      candidates = KQL_LEVELS.map((lv) => ({ label: lv, insert: lv, kind: 'val', desc: `Уровень логирования ${lv}` }));
+    } else if (field === 'service') {
+      candidates = services.map((sv) => ({ label: sv, insert: sv, kind: 'val', desc: sv === '*' ? 'Все сервисы' : `Лог ${sv}.log` }));
+    } else if (field === 'status') {
+      candidates = [
+        { label: '500', insert: '500', kind: 'val', desc: 'Ошибка сервера 500' },
+        { label: '500..599', insert: '500..599', kind: 'val', desc: 'Диапазон 5xx' },
+        { label: '503', insert: '503', kind: 'val', desc: 'Service Unavailable' },
+        { label: '404', insert: '404', kind: 'val', desc: 'Not Found' },
+        { label: '400..499', insert: '400..499', kind: 'val', desc: 'Диапазон 4xx' },
+      ];
+    } else if (field === 'repeat_count' || field === 'count') {
+      candidates = ['2', '5', '10', '25', '50'].map((n) => ({ label: n, insert: n, kind: 'val', desc: `Не меньше ${n} повторов` }));
+    } else if (field === 'message' || field === 'msg' || field === 'raw' || field === 'raw_line') {
+      candidates = [
+        { label: '"timeout"', insert: '"timeout"', kind: 'val', desc: 'Таймаут' },
+        { label: '"Traceback"', insert: '"Traceback"', kind: 'val', desc: 'Стектрейс Python' },
+        { label: '"failed"', insert: '"failed"', kind: 'val', desc: 'Сбой операции' },
+        { label: '"Connection refused"', insert: '"Connection refused"', kind: 'val', desc: 'Порт недоступен' },
+      ];
+    }
+    const items = candidates.filter((c) => !partial || c.label.toLowerCase().includes(partial));
+    return { replaceStart, replaceEnd: pos, items: items.slice(0, 8) };
+  }
+
+  // 2. Слово на конце курсора (имя поля или AND/OR/NOT)
+  const mWord = before.match(/([A-Za-z_][A-Za-z0-9_.]*)$/);
+  if (mWord) {
+    const word = mWord[1];
+    const wordLow = word.toLowerCase();
+    const wordStart = pos - word.length;
+    if (KQL_FIELD_SET.has(wordLow) && !text.slice(pos).match(/^\s*[:=><!~]/)) {
+      const opsOrder = KQL_NUMERIC_FIELDS.has(wordLow)
+        ? ['>=', '<=', '=', '!=', '>', '<', ':']
+        : [':', '=', '!=', '=~', '!~'];
+      const items = opsOrder
+        .map((op) => KQL_OPS.find((o) => o.name === op))
+        .filter(Boolean)
+        .map((o) => ({ label: `${word}${o.name}`, insert: o.name, kind: 'op', desc: o.desc }));
+      return { replaceStart: pos, replaceEnd: pos, items };
+    }
+    const beforeWord = before.slice(0, wordStart).trimEnd();
+    const afterTerm = Boolean(
+      beforeWord &&
+      !/\b(?:AND|OR|NOT)$/i.test(beforeWord) &&
+      !beforeWord.endsWith('(') &&
+      !beforeWord.endsWith('-')
+    );
+    const items = [];
+    if (afterTerm) {
+      for (const kw of [
+        { name: 'AND', insert: 'AND ', desc: 'Оба условия' },
+        { name: 'OR', insert: 'OR ', desc: 'Любое из условий' },
+        { name: 'NOT', insert: 'NOT ', desc: 'Исключить условие' },
+      ]) {
+        if (kw.name.toLowerCase().startsWith(wordLow)) {
+          items.push({ label: kw.name, insert: kw.insert, kind: 'kw', desc: kw.desc });
+        }
+      }
+    }
+    for (const f of KQL_FIELDS) {
+      if (f.name.startsWith(wordLow)) {
+        items.push({ label: f.name, insert: f.insert, kind: 'field', desc: f.desc });
+      }
+    }
+    if (!afterTerm && 'not'.startsWith(wordLow)) {
+      items.push({ label: 'NOT', insert: 'NOT ', kind: 'kw', desc: 'Отрицание условия' });
+    }
+    return { replaceStart: wordStart, replaceEnd: pos, items: items.slice(0, 8) };
+  }
+
+  // 3. Пусто, пробел или '('
+  const trimmed = before.trimEnd();
+  const expectCombinator = Boolean(
+    trimmed &&
+    !/\b(?:AND|OR|NOT)$/i.test(trimmed) &&
+    !trimmed.endsWith('(') &&
+    !trimmed.endsWith('-') &&
+    !/[:=><!~]$/.test(trimmed)
+  );
+  if (expectCombinator) {
+    const items = [
+      { label: 'AND', insert: 'AND ', kind: 'kw', desc: 'Добавить условие через И' },
+      { label: 'OR', insert: 'OR ', desc: 'Добавить альтернативу через ИЛИ' },
+      { label: 'NOT', insert: 'NOT ', desc: 'Исключить следующее условие' },
+      ...KQL_FIELDS.slice(0, 4).map((f) => ({ label: f.name, insert: f.insert, kind: 'field', desc: f.desc })),
+    ];
+    return { replaceStart: pos, replaceEnd: pos, items };
+  }
+
+  const starters = !text.trim() ? KQL_STARTERS : [];
+  const fieldItems = KQL_FIELDS.map((f) => ({ label: f.name, insert: f.insert, kind: 'field', desc: f.desc }));
+  return {
+    replaceStart: pos,
+    replaceEnd: pos,
+    items: [...starters, ...fieldItems].slice(0, 8),
+  };
+}
+// --- KQL_AND_LOG_PURE_END ---
+
 const VALID_TABS = ['tokens', 'recovery', 'alerts', 'services'];
 const TAB_META = {
   tokens: ['Монитор · Токены и кэш', 'Группировка по моделям, медианы задержки, тренд KV-кэша и пагинация.'],
   recovery: ['Монитор · Супервизор', 'Состояние внешнего Супервизора, сервисы в helpless и лента событий.'],
-  alerts: ['Монитор · Алерты', 'Триггеры по логам (из панели или от SAM) через шину событий.'],
-  services: ['Монитор · Логи', 'Логи сервисов со свёрткой повторов на сервере.'],
+  alerts: ['Монитор · Алерты', 'Триггеры по логам (KQL), редактирование порогов и быстрый переход в журнал.'],
+  services: ['Монитор · Логи', 'Единый формат логов со свёрткой повторов и фильтрацией на KQL.'],
 };
 
 const ROLE_LABELS = {
@@ -265,14 +870,25 @@ const EVENT_META = {
 const statusBadge = (label, tone, raw = '') =>
   `<span class="badge ${tone}"${raw ? ` title="${esc(raw)}"` : ''}>${esc(label)}</span>`;
 
-let state = { tab: 'tokens', log: '', period: '7d', role: '', model: '', page: 1, totalPages: 1 };
+const COPY_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="1.5"/><path d="M11 3H3.5A1.5 1.5 0 0 0 2 4.5V11"/></svg>';
+const LOG_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h10M3 8h6M3 12h4"/><circle cx="11.5" cy="10.5" r="2.5"/><path d="M13.5 12.5 15 14"/></svg>';
+
+let state = { tab: 'tokens', log: '', q: '', period: '7d', role: '', model: '', page: 1, totalPages: 1 };
 let rawLogLines = [];
+let knownServices = [];
+let alertsById = new Map();
+let editingAlertId = null;
+let logReqSeq = 0;
+let logQueryBad = false;
+let kqlDebounce = null;
+const kqlEditors = new Map();
 
 function readUrlState() {
   const sp = new URLSearchParams(location.search);
   const tab = sp.get('tab');
   state.tab = VALID_TABS.includes(tab) ? tab : (sp.get('log') ? 'services' : 'tokens');
   state.log = sp.get('log') || '';
+  state.q = sp.get('q') || '';
   const p = sp.get('period');
   if (['today', '24h', '7d', '30d'].includes(p)) state.period = p;
   state.role = sp.get('role') || '';
@@ -283,7 +899,13 @@ function readUrlState() {
 function syncUrl(push = false) {
   const sp = new URLSearchParams(location.search);
   sp.set('tab', state.tab);
-  if (state.tab === 'services' && state.log) sp.set('log', state.log); else sp.delete('log');
+  if (state.tab === 'services') {
+    if (state.log) sp.set('log', state.log); else sp.delete('log');
+    if (state.q && state.q.trim()) sp.set('q', state.q); else sp.delete('q');
+  } else {
+    sp.delete('log');
+    sp.delete('q');
+  }
   if (state.tab === 'tokens') {
     sp.set('period', state.period);
     if (state.role) sp.set('role', state.role); else sp.delete('role');
@@ -314,72 +936,251 @@ function switchTab(tab, push = true) {
   refreshActive();
 }
 
-const DUP_SUFFIX_RE = /\s+\[((?:\d{2}:\d{2}:\d{2}-\d{2}:\d{2}:\d{2}\s+·\s+)?×\d+)\]$/;
-const LOG_TS_HEAD_RE = /^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})\s+(?:\d{2}:\d{2}:\d{2}\s+)?/;
+function attachKqlEditor(wrapperId, textareaId, { multiline = false, onSubmit = null, onInputChange = null } = {}) {
+  const wrap = document.getElementById(wrapperId);
+  const ta = document.getElementById(textareaId);
+  const hl = wrap.querySelector('.kql-hl-layer');
+  const ac = wrap.querySelector('.kql-ac');
+  let acState = { open: false, items: [], index: 0, replaceStart: 0, replaceEnd: 0 };
 
-function formatLogLine(line) {
-  const mDup = line.match(DUP_SUFFIX_RE);
-  let rest = mDup ? line.slice(0, mDup.index) : line;
-  const badge = mDup ? `<span class="log-dup">${esc(mDup[1])}</span>` : '';
+  const syncHighlight = () => {
+    const val = ta.value || '';
+    hl.innerHTML = highlightKqlHtml(val) + (multiline && val.endsWith('\n') ? '\n ' : '');
+    if (multiline) {
+      ta.style.height = 'auto';
+      const nextH = Math.max(58, Math.min(136, ta.scrollHeight));
+      ta.style.height = `${nextH}px`;
+      hl.style.height = `${nextH}px`;
+    }
+    hl.scrollTop = ta.scrollTop;
+    hl.scrollLeft = ta.scrollLeft;
+  };
 
-  let tsHtml = '';
-  const mTs = rest.match(LOG_TS_HEAD_RE);
-  if (mTs) {
-    tsHtml = `<span class="log-ts">${esc(mTs[1].slice(11))}</span>`;
-    rest = rest.slice(mTs[0].length);
-  }
+  const closeAc = () => {
+    acState.open = false;
+    ac.hidden = true;
+  };
 
-  let bodyHtml = esc(rest);
-  if (/error|exception|traceback|fail|critical/i.test(rest)) {
-    bodyHtml = `<span class="log-err">${bodyHtml}</span>`;
-  } else if (/\[wrn\]|\bwarn(?:ing)?\b|timeout|halted|остановлен/i.test(rest)) {
-    bodyHtml = `<span class="log-warn">${bodyHtml}</span>`;
-  } else {
-    bodyHtml = bodyHtml
-      .replace(/^(\[[^\]]{1,24}\])/, '<span class="log-tag">$1</span>')
-      .replace(/^(INFO:)/, '<span class="log-lvl-info">$1</span>');
-  }
-  return tsHtml + bodyHtml + badge;
+  const renderAc = (forceOpen = false) => {
+    const caret = ta.selectionStart ?? ta.value.length;
+    const ctx = getKqlCompletionContext(ta.value, caret, knownServices);
+    if (!ctx.items.length || (!forceOpen && document.activeElement !== ta)) {
+      closeAc();
+      return;
+    }
+    acState = {
+      open: true,
+      items: ctx.items,
+      index: Math.min(acState.index, ctx.items.length - 1),
+      replaceStart: ctx.replaceStart,
+      replaceEnd: ctx.replaceEnd,
+    };
+    const kindLabels = { field: 'поле', op: 'опер.', kw: 'логика', val: 'знач.' };
+    ac.innerHTML = `<div class="kql-ac-list">${ctx.items.map((it, idx) => `
+      <button type="button" role="option" class="kql-ac-item${idx === acState.index ? ' active' : ''}" data-ac-idx="${idx}" aria-selected="${idx === acState.index}">
+        <span class="kql-ac-kind kind-${esc(it.kind)}">${esc(kindLabels[it.kind] || it.kind)}</span>
+        <span class="kql-ac-label">${esc(it.label)}</span>
+        <span class="kql-ac-desc">${esc(it.desc)}</span>
+      </button>`).join('')}</div>
+      <div class="kql-ac-foot">
+        <span>↑↓ выбор · Tab / Enter вставить · Esc скрыть</span>
+        <span>: = != =~ !~ >= <= · AND OR NOT</span>
+      </div>`;
+    ac.hidden = false;
+    ac.querySelectorAll('[data-ac-idx]').forEach((btn) => {
+      btn.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        applyAc(Number(btn.dataset.acIdx));
+      });
+    });
+  };
+
+  const applyAc = (idx = acState.index) => {
+    const item = acState.items[idx];
+    if (!item) return;
+    const val = ta.value;
+    const next = val.slice(0, acState.replaceStart) + item.insert + val.slice(acState.replaceEnd);
+    const nextCaret = acState.replaceStart + item.insert.length;
+    ta.value = next;
+    ta.setSelectionRange(nextCaret, nextCaret);
+    acState.index = 0;
+    syncHighlight();
+    if (onInputChange) onInputChange(ta.value);
+    if (item.kind === 'field' || item.kind === 'op' || item.kind === 'kw') {
+      renderAc(true);
+    } else {
+      closeAc();
+    }
+  };
+
+  ta.addEventListener('input', () => {
+    if (!multiline && /[\r\n]/.test(ta.value)) {
+      const cleaned = ta.value.replace(/[\r\n]+/g, ' ');
+      ta.value = cleaned;
+    }
+    acState.index = 0;
+    syncHighlight();
+    renderAc(true);
+    if (onInputChange) onInputChange(ta.value);
+  });
+
+  ta.addEventListener('scroll', () => {
+    hl.scrollTop = ta.scrollTop;
+    hl.scrollLeft = ta.scrollLeft;
+  });
+
+  ta.addEventListener('focus', () => renderAc(true));
+  ta.addEventListener('blur', () => { setTimeout(() => { if (document.activeElement !== ta) closeAc(); }, 120); });
+
+  ta.addEventListener('keydown', (e) => {
+    if (e.ctrlKey && e.code === 'Space') {
+      e.preventDefault();
+      renderAc(true);
+      return;
+    }
+    if (acState.open) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        acState.index = (acState.index + 1) % acState.items.length;
+        renderAc(true);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        acState.index = (acState.index - 1 + acState.items.length) % acState.items.length;
+        renderAc(true);
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        e.preventDefault();
+        applyAc(acState.index);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeAc();
+        return;
+      }
+    }
+    if (!multiline && e.key === 'Enter') {
+      e.preventDefault();
+      if (onSubmit) onSubmit(ta.value);
+    } else if (!multiline && e.key === 'Escape' && ta.value) {
+      e.preventDefault();
+      ta.value = '';
+      syncHighlight();
+      if (onInputChange) onInputChange('');
+      if (onSubmit) onSubmit('');
+    }
+  });
+
+  const api = {
+    setValue(v) {
+      ta.value = String(v ?? '');
+      syncHighlight();
+    },
+    syncHighlight,
+    closeAc,
+    setInvalid(bad) {
+      wrap.setAttribute('data-invalid', bad ? 'true' : 'false');
+      ta.setAttribute('aria-invalid', bad ? 'true' : 'false');
+    },
+  };
+  kqlEditors.set(textareaId, api);
+  syncHighlight();
+  return api;
 }
 
-function renderLogLines() {
-  const q = document.getElementById('log-filter').value.trim().toLowerCase();
+function formatLogRow(line) {
+  const entry = parseLogEntry(line, state.log || 'sam');
+  const lvlTone = entry.level === 'CRIT' || entry.level === 'ERROR'
+    ? 'err'
+    : (entry.level === 'WARN' ? 'warn' : (entry.level === 'DEBUG' ? 'debug' : 'info'));
+  const rowTone = lvlTone === 'err' ? ' is-err' : (lvlTone === 'warn' ? ' is-warn' : '');
+  const kvHtml = entry.kv ? `<span class="log-kv">${esc(entry.kv)}</span>` : '';
+  const badgeHtml = entry.badge ? `<span class="log-dup">${esc(entry.badge)}</span>` : '';
+  return `<div class="log-row${rowTone}">`
+    + `<span class="log-col-ts">${esc(entry.ts || '—')}</span>`
+    + `<span class="log-col-lvl lvl-${lvlTone}">${esc(entry.level)}</span>`
+    + `<span class="log-col-svc" title="${esc(entry.service)}">${esc(entry.service)}</span>`
+    + `<span class="log-col-msg">${esc(entry.message)}${kvHtml}${badgeHtml}</span>`
+    + `</div>`;
+}
+
+function updateLogFilterChrome(val, metaInfo = null) {
+  const clearBtn = document.getElementById('log-filter-clear');
+  if (clearBtn) clearBtn.hidden = !String(val || '').length;
+  const trimmed = String(val || '').trim();
+  document.querySelectorAll('#log-kql-presets .kql-preset').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.kql === trimmed);
+  });
+  const metaEl = document.getElementById('log-meta');
+  if (metaEl && metaInfo) metaEl.textContent = metaInfo;
+}
+
+function renderLogLines(metaInfo = null) {
   const box = document.getElementById('log-content');
-  const filtered = q ? rawLogLines.filter((l) => l.toLowerCase().includes(q)) : rawLogLines;
-  if (!filtered.length) { box.textContent = 'Нет строк.'; return; }
-  box.innerHTML = filtered.map(formatLogLine).join('\n');
+  updateLogFilterChrome(state.q, metaInfo);
+  if (!rawLogLines.length) {
+    box.innerHTML = `<div class="log-empty">${state.q.trim() ? 'Нет строк по этому KQL-запросу.' : 'Нет строк.'}</div>`;
+    return;
+  }
+  box.innerHTML = rawLogLines.map(formatLogRow).join('');
   box.scrollTop = box.scrollHeight;
 }
 
 async function loadLogFile(name, updateUrl = false) {
+  if (!name) return;
   state.log = name;
   if (updateUrl) syncUrl(false);
   document.querySelectorAll('.file-pill').forEach((b) => b.classList.toggle('active', b.dataset.name === name));
-  const dedup = document.getElementById('log-dedup').checked ? 1 : 0;
   const box = document.getElementById('log-content');
+  const errEl = document.getElementById('log-filter-err');
+  const editor = kqlEditors.get('log-filter');
+  const seq = ++logReqSeq;
   try {
-    const r = await fetch(`/sam/stand/logs/${encodeURIComponent(name)}?lines=180&dedup=${dedup}`);
-    const d = await r.json();
+    const qs = new URLSearchParams({ lines: '180' });
+    if (state.q && state.q.trim()) qs.set('q', state.q.trim());
+    const r = await fetch(`/sam/stand/logs/${encodeURIComponent(name)}?${qs.toString()}`);
+    const d = await r.json().catch(() => ({}));
+    if (seq !== logReqSeq) return;
+    if (!r.ok) {
+      logQueryBad = true;
+      if (editor) editor.setInvalid(true);
+      if (errEl) {
+        errEl.textContent = d.detail || `Ошибка фильтрации (${r.status})`;
+        errEl.hidden = false;
+      }
+      return;
+    }
+    logQueryBad = false;
+    if (editor) editor.setInvalid(false);
+    if (errEl) errEl.hidden = true;
     rawLogLines = String(d.content || d.tail || '').split(/\r?\n/).filter(Boolean);
-    renderLogLines();
+    const metaInfo = d.query
+      ? `строк: ${d.matched_rows ?? rawLogLines.length} · событий: ${d.total_events ?? rawLogLines.length}`
+      : `строк в хвосте: ${rawLogLines.length}`;
+    renderLogLines(metaInfo);
   } catch (e) {
-    box.textContent = 'Не удалось прочитать лог: ' + e;
+    if (seq !== logReqSeq) return;
+    box.innerHTML = `<div class="log-empty log-err">Не удалось прочитать лог: ${esc(e)}</div>`;
   }
 }
 
-async function loadLogsList() {
+async function loadLogsList({ skipTail = false } = {}) {
   const wrap = document.getElementById('log-files');
   try {
     const r = await fetch('/sam/stand/logs');
     const d = await r.json();
     const names = (d.logs || d.files || []).map((x) => (typeof x === 'string' ? x : x.name)).filter(Boolean);
+    knownServices = names;
     if (!names.length) { wrap.textContent = 'Логов пока нет'; return; }
     if (!state.log || !names.includes(state.log)) state.log = names.includes('gateway') ? 'gateway' : names[0];
     wrap.innerHTML = names.map((n) => `<button type="button" class="file-pill${n === state.log ? ' active' : ''}" data-name="${esc(n)}">${esc(n)}</button>`).join('');
     wrap.querySelectorAll('.file-pill').forEach((b) => b.addEventListener('click', () => loadLogFile(b.dataset.name, true)));
-    await loadLogFile(state.log, false);
+    if (!skipTail) await loadLogFile(state.log, false);
   } catch (e) {
-    document.getElementById('log-content').textContent = 'Ошибка загрузки списка логов: ' + e;
+    document.getElementById('log-content').innerHTML = `<div class="log-empty log-err">Ошибка загрузки списка логов: ${esc(e)}</div>`;
   }
 }
 
@@ -576,12 +1377,116 @@ async function loadRecovery() {
   }
 }
 
+async function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch { /* fallback */ }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  document.body.removeChild(ta);
+  return ok;
+}
+
+function setAlertFeedback(type, text) {
+  const errEl = document.getElementById('alert-form-msg');
+  const okEl = document.getElementById('alert-form-ok');
+  errEl.hidden = true;
+  okEl.hidden = true;
+  if (!text) return;
+  if (type === 'ok') {
+    okEl.textContent = text;
+    okEl.hidden = false;
+    setTimeout(() => { okEl.hidden = true; }, 2800);
+  } else {
+    errEl.textContent = text;
+    errEl.hidden = false;
+  }
+}
+
+function exitAlertEditMode({ reset = true } = {}) {
+  editingAlertId = null;
+  document.getElementById('alert-form').classList.remove('is-editing');
+  document.getElementById('af-title').textContent = 'Новый алерт';
+  const pill = document.getElementById('af-edit-id');
+  pill.hidden = true;
+  pill.textContent = '';
+  document.getElementById('af-submit').textContent = 'Добавить алерт';
+  document.getElementById('af-cancel').hidden = true;
+  document.querySelectorAll('#alerts-rows tr.is-editing').forEach((tr) => tr.classList.remove('is-editing'));
+  const ed = kqlEditors.get('af-query');
+  if (ed) ed.setInvalid(false);
+  if (reset) {
+    document.getElementById('af-name').value = '';
+    document.getElementById('af-service').value = '*';
+    document.getElementById('af-threshold').value = '20';
+    document.getElementById('af-window').value = '300';
+    document.getElementById('af-severity').value = 'warn';
+    document.getElementById('af-action').value = 'investigate';
+    if (ed) ed.setValue('');
+  }
+}
+
+function enterAlertEditMode(ru) {
+  if (!ru) return;
+  editingAlertId = ru.id;
+  document.getElementById('alert-form').classList.add('is-editing');
+  document.getElementById('af-title').textContent = 'Редактирование алерта';
+  const pill = document.getElementById('af-edit-id');
+  pill.textContent = ru.id;
+  pill.hidden = false;
+  document.getElementById('af-submit').textContent = 'Сохранить';
+  document.getElementById('af-cancel').hidden = false;
+  document.getElementById('af-name').value = ru.name || '';
+  document.getElementById('af-service').value = ru.service || '*';
+  document.getElementById('af-threshold').value = String(ru.threshold ?? 20);
+  document.getElementById('af-window').value = String(ru.window_s ?? 300);
+  document.getElementById('af-severity').value = ru.severity || 'warn';
+  document.getElementById('af-action').value = ru.action || 'investigate';
+  const ed = kqlEditors.get('af-query');
+  if (ed) {
+    ed.setInvalid(false);
+    ed.setValue(ru.query || ru.pattern || '');
+  }
+  setAlertFeedback('', '');
+  document.querySelectorAll('#alerts-rows tr').forEach((tr) => tr.classList.toggle('is-editing', tr.dataset.ruleId === ru.id));
+  document.getElementById('alert-form').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  document.getElementById('af-name').focus();
+}
+
+function openQueryInLogs(svc, qText) {
+  state.tab = 'services';
+  if (svc) state.log = svc;
+  state.q = String(qText || '');
+  const ed = kqlEditors.get('log-filter');
+  if (ed) {
+    ed.setInvalid(false);
+    ed.setValue(state.q);
+    ed.closeAc();
+  }
+  const errEl = document.getElementById('log-filter-err');
+  if (errEl) errEl.hidden = true;
+  applyTabUi();
+  syncUrl(true);
+  loadLogsList({ skipTail: false });
+}
+
 async function loadAlerts() {
   try {
     const [r, rLogs] = await Promise.all([fetch('/sam/stand/alerts'), fetch('/sam/stand/logs')]);
     const d = await r.json();
     const dLogs = await rLogs.json().catch(() => ({}));
     const svcNames = (dLogs.logs || dLogs.files || []).map((x) => (typeof x === 'string' ? x : x.name)).filter(Boolean);
+    knownServices = svcNames;
     const svcList = document.getElementById('af-services-list');
     if (svcList) {
       svcList.innerHTML = ['<option value="*">Все сервисы</option>']
@@ -596,6 +1501,7 @@ async function loadAlerts() {
       <div class="kpi"><div class="kpi-lbl">Создано SAM</div><div class="kpi-val">${s.by_sam || 0}</div></div>`;
     const tbody = document.getElementById('alerts-rows');
     const rules = d.rules || [];
+    alertsById = new Map(rules.map((ru) => [ru.id, ru]));
     if (!rules.length) { tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted)">Алертов пока нет</td></tr>'; return; }
     tbody.innerHTML = rules.map((ru) => {
       const hitsBySvc = (ru.matched_services || []).join(' · ');
@@ -605,20 +1511,60 @@ async function loadAlerts() {
           ? statusBadge('Выключен', 'dim')
           : statusBadge(ru.matches ? `Норма (${ru.matches})` : 'Норма', 'ok');
       const [sevLbl, sevTone] = ALERT_SEV_META[ru.severity] || [ru.severity, 'dim'];
-      const pat = ru.pattern ? `<code class="pat-clip" title="${esc(ru.pattern)}">${esc(ru.pattern)}</code>` : '<span style="color:var(--muted)">любые строки</span>';
-      return `<tr>
+      const qText = String(ru.query || ru.pattern || '');
+      const queryHtml = qText
+        ? `<code class="kql-code-box" title="${esc(qText)}">${highlightKqlHtml(qText)}</code>`
+        : '<span style="color:var(--muted);font-size:12px;align-self:center">любые строки</span>';
+      const firstMatchedSvc = (ru.matched_services && ru.matched_services.length)
+        ? String(ru.matched_services[0]).split(':')[0]
+        : '';
+      const targetSvc = ru.service && ru.service !== '*' ? ru.service : firstMatchedSvc;
+      const copyBtn = qText
+        ? `<button type="button" class="q-icon-btn" data-copy-query="${esc(qText)}" title="Скопировать KQL" aria-label="Скопировать KQL">${COPY_SVG}<span>Копия</span></button>`
+        : '';
+      const isEditing = editingAlertId === ru.id;
+      return `<tr data-rule-id="${esc(ru.id)}" class="${isEditing ? 'is-editing' : ''}">
         <td>${stBadge}</td>
         <td><strong>${esc(ru.name)}</strong><div style="font-size:11px;color:var(--muted)">${esc(ru.id)}</div></td>
-        <td>${esc(ru.service)} · ${pat}</td>
+        <td>
+          <div class="alert-query-cell">
+            <div class="alert-query-top"><span class="svc-tag">${esc(ru.service)}</span>${queryHtml}</div>
+            <div class="q-actions">
+              ${copyBtn}
+              <button type="button" class="q-icon-btn q-open-btn" data-open-log-svc="${esc(targetSvc)}" data-open-log-query="${esc(qText)}" title="Посмотреть в логах" aria-label="Посмотреть в логах">${LOG_SVG}<span>Логи</span></button>
+            </div>
+          </div>
+        </td>
         <td class="num">≥ ${ru.threshold} / ${ru.window_s}с</td>
         <td>${statusBadge(sevLbl, sevTone)}</td>
         <td>${esc(ALERT_ACTION_LABELS[ru.action] || ru.action)} · <span style="color:var(--muted)">${esc(ALERT_CREATOR_LABELS[ru.created_by] || ru.created_by)}</span></td>
-        <td style="white-space:nowrap">
+        <td><div class="row-actions">
+          <button type="button" class="mini-btn" data-edit-id="${esc(ru.id)}">Изм.</button>
           <button type="button" class="mini-btn" data-toggle-id="${esc(ru.id)}" data-next="${ru.enabled ? '0' : '1'}">${ru.enabled ? 'Выкл' : 'Вкл'}</button>
           <button type="button" class="mini-btn danger" data-del-id="${esc(ru.id)}">Удалить</button>
-        </td>
+        </div></td>
       </tr>`;
     }).join('');
+
+    tbody.querySelectorAll('[data-copy-query]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const ok = await copyText(btn.dataset.copyQuery || '');
+        if (!ok) return;
+        const lbl = btn.querySelector('span');
+        btn.classList.add('copied');
+        if (lbl) lbl.textContent = '✓ Скопировано';
+        setTimeout(() => {
+          btn.classList.remove('copied');
+          if (lbl) lbl.textContent = 'Копия';
+        }, 1500);
+      });
+    });
+    tbody.querySelectorAll('[data-open-log-query]').forEach((btn) => {
+      btn.addEventListener('click', () => openQueryInLogs(btn.dataset.openLogSvc || '', btn.dataset.openLogQuery || ''));
+    });
+    tbody.querySelectorAll('[data-edit-id]').forEach((btn) => {
+      btn.addEventListener('click', () => enterAlertEditMode(alertsById.get(btn.dataset.editId)));
+    });
     tbody.querySelectorAll('[data-toggle-id]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         await fetch(`/sam/stand/alerts/${encodeURIComponent(btn.dataset.toggleId)}`, {
@@ -630,44 +1576,84 @@ async function loadAlerts() {
     });
     tbody.querySelectorAll('[data-del-id]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        await fetch(`/sam/stand/alerts/${encodeURIComponent(btn.dataset.delId)}`, { method: 'DELETE' });
+        const rid = btn.dataset.delId;
+        await fetch(`/sam/stand/alerts/${encodeURIComponent(rid)}`, { method: 'DELETE' });
+        if (editingAlertId === rid) exitAlertEditMode({ reset: true });
         loadAlerts();
       });
     });
   } catch (e) {
-    document.getElementById('alerts-rows').innerHTML = `<tr><td colspan="8" class="log-err">${esc(e)}</td></tr>`;
+    document.getElementById('alerts-rows').innerHTML = `<tr><td colspan="7" class="log-err">${esc(e)}</td></tr>`;
   }
 }
 
+document.getElementById('af-cancel').addEventListener('click', () => {
+  exitAlertEditMode({ reset: true });
+  setAlertFeedback('', '');
+});
+
 document.getElementById('alert-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const msg = document.getElementById('alert-form-msg');
-  msg.hidden = true;
+  setAlertFeedback('', '');
+  const submitBtn = document.getElementById('af-submit');
+  const prevBtnText = submitBtn.textContent;
+  const queryEd = kqlEditors.get('af-query');
+  if (queryEd) queryEd.setInvalid(false);
+
   const payload = {
     name: document.getElementById('af-name').value.trim(),
     service: document.getElementById('af-service').value.trim() || '*',
-    pattern: document.getElementById('af-pattern').value,
+    query: document.getElementById('af-query').value.trim(),
     window_s: parseInt(document.getElementById('af-window').value, 10) || 300,
     threshold: parseInt(document.getElementById('af-threshold').value, 10) || 20,
     severity: document.getElementById('af-severity').value,
     action: document.getElementById('af-action').value,
   };
-  const r = await fetch('/sam/stand/alerts', {
-    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
-  });
-  if (!r.ok) {
-    const err = await r.json().catch(() => ({}));
-    msg.textContent = err.detail || 'Не удалось сохранить алерт';
-    msg.hidden = false;
-    return;
+
+  submitBtn.disabled = true;
+  submitBtn.textContent = 'Сохранение…';
+  try {
+    const isEdit = Boolean(editingAlertId);
+    const url = isEdit ? `/sam/stand/alerts/${encodeURIComponent(editingAlertId)}` : '/sam/stand/alerts';
+    const method = isEdit ? 'PATCH' : 'POST';
+    const r = await fetch(url, {
+      method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
+    });
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({}));
+      const detail = err.detail || 'Не удалось сохранить алерт';
+      if (queryEd && /kql|regex|регуляр|незакрыт|скоб/i.test(detail)) queryEd.setInvalid(true);
+      setAlertFeedback('err', detail);
+      return;
+    }
+    exitAlertEditMode({ reset: true });
+    setAlertFeedback('ok', isEdit ? 'Алерт обновлён' : 'Алерт добавлен');
+    await loadAlerts();
+  } catch (err) {
+    setAlertFeedback('err', String(err));
+  } finally {
+    submitBtn.disabled = false;
+    if (editingAlertId) submitBtn.textContent = 'Сохранить';
+    else if (submitBtn.textContent === 'Сохранение…') submitBtn.textContent = prevBtnText;
   }
-  document.getElementById('af-name').value = '';
-  document.getElementById('af-pattern').value = '';
-  loadAlerts();
 });
 
+function triggerLogKqlSearch(immediate = false) {
+  clearTimeout(kqlDebounce);
+  const run = () => {
+    syncUrl(false);
+    if (state.log) loadLogFile(state.log, false);
+  };
+  if (immediate) run();
+  else kqlDebounce = setTimeout(run, 250);
+}
+
 function refreshActive() {
-  if (state.tab === 'services') loadLogsList();
+  if (state.tab === 'services') {
+    const ta = document.getElementById('log-filter');
+    const isTyping = document.activeElement === ta;
+    loadLogsList({ skipTail: isTyping || logQueryBad });
+  }
   else if (state.tab === 'tokens') loadTokens();
   else if (state.tab === 'alerts') loadAlerts();
   else if (state.tab === 'recovery') loadRecovery();
@@ -683,16 +1669,69 @@ document.getElementById('tok-role').addEventListener('change', (e) => { state.ro
 document.getElementById('tok-model').addEventListener('change', (e) => { state.model = e.target.value; state.page = 1; syncUrl(false); loadTokens(); });
 document.getElementById('page-prev').addEventListener('click', () => { if (state.page > 1) { state.page -= 1; syncUrl(false); loadTokens(); } });
 document.getElementById('page-next').addEventListener('click', () => { if (state.page < state.totalPages) { state.page += 1; syncUrl(false); loadTokens(); } });
-document.getElementById('log-filter').addEventListener('input', renderLogLines);
-document.getElementById('log-dedup').addEventListener('change', () => { if (state.log) loadLogFile(state.log, false); });
-addEventListener('popstate', () => { readUrlState(); applyTabUi(); refreshActive(); });
+
+document.getElementById('log-filter-clear').addEventListener('click', () => {
+  state.q = '';
+  const ed = kqlEditors.get('log-filter');
+  if (ed) { ed.setValue(''); ed.setInvalid(false); }
+  const errEl = document.getElementById('log-filter-err');
+  if (errEl) errEl.hidden = true;
+  triggerLogKqlSearch(true);
+  document.getElementById('log-filter').focus();
+});
+
+document.querySelectorAll('#log-kql-presets .kql-preset').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    state.q = btn.dataset.kql || '';
+    const ed = kqlEditors.get('log-filter');
+    if (ed) { ed.setValue(state.q); ed.setInvalid(false); ed.closeAc(); }
+    triggerLogKqlSearch(true);
+  });
+});
+
+document.getElementById('btn-log-to-alert').addEventListener('click', () => {
+  exitAlertEditMode({ reset: false });
+  document.getElementById('af-service').value = state.log || '*';
+  const afEd = kqlEditors.get('af-query');
+  if (afEd) {
+    afEd.setValue(state.q || '');
+    afEd.setInvalid(false);
+  }
+  switchTab('alerts', true);
+  setTimeout(() => document.getElementById('af-name').focus(), 40);
+});
+
+addEventListener('popstate', () => {
+  readUrlState();
+  const ed = kqlEditors.get('log-filter');
+  if (ed) ed.setValue(state.q);
+  applyTabUi();
+  refreshActive();
+});
 
 addEventListener('DOMContentLoaded', () => {
+  attachKqlEditor('log-kql-wrap', 'log-filter', {
+    multiline: false,
+    onInputChange(val) {
+      state.q = val;
+      updateLogFilterChrome(val);
+      triggerLogKqlSearch(false);
+    },
+    onSubmit(val) {
+      state.q = val;
+      triggerLogKqlSearch(true);
+    },
+  });
+  attachKqlEditor('af-query-editor', 'af-query', { multiline: true });
+
   const navNode = document.getElementById('mon-side-nav');
   if (window.SAMShell && SAMShell.enabled && navNode) {
     SAMShell.setDefaultPanel('Монитор', navNode);
   }
   readUrlState();
+  const logEd = kqlEditors.get('log-filter');
+  if (logEd) logEd.setValue(state.q);
+  updateLogFilterChrome(state.q);
   applyTabUi();
   syncUrl(false);
   refreshActive();

@@ -75,7 +75,6 @@
 /* Колонка шире образца (920): лента монитора с телеметрией времени слева; длину строки реплики (80 знаков)
    ограничивает сама реплика. 1120 на 1440 оставляет колонке поле и при открытой панели (сдвиг 112 px) */
 :root { --maxw: 1120px; }
-@media (min-width: 1600px) { :root { --maxw: 1200px; } }
 
 /* рамка строится скриптом после разбора страницы: до неё контент страницы не показывается, как и сама рамка */
 .unlaid body > :not(#main) { visibility: hidden; }
@@ -120,7 +119,13 @@ body:not(.wide) #side-back { display: none; }
 /* Широкое окно: контент держит ту же колонку, что полоса (--maxw с отступом --cl). Без этого он занимал весь лист с
    полем, и лента монитора на 1920 была 1518 px вместо 1200, а при правой панели заходила под неё (shell.css - копия
    DotNetSolutionKit, правка - здесь). .wrap внутри контента второй раз не сдвигается */
-body.wide #sam-content { width: var(--maxw); max-width: none; margin-left: var(--cl, 0px); margin-right: 0; box-sizing: border-box; }
+body.wide #sam-content, body.wide .bar {
+  width: min(var(--maxw), calc(var(--bw, 100%) - var(--cl, 0px)));
+  max-width: none;
+  margin-left: var(--cl, 0px);
+  margin-right: 0;
+  box-sizing: border-box;
+}
 body.wide #sam-content .wrap { width: auto; margin-left: 0; }
 /* panel.js округляет ширину листа и дальнее поле до ближайшего: при левой панели их сумма выходит за окно на пиксель
    и даёт горизонтальную прокрутку (1920 px); вбок страница не прокручивается */

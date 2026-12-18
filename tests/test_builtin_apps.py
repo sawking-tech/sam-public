@@ -123,7 +123,7 @@ def test_loopback_address_follows_the_host_of_the_request(url, host, expected):
 
 def test_start_and_stop_commands_of_the_builtins():
     monitor, radar = builtin("monitor"), builtin("radar")
-    assert builtin_apps.command(monitor, "start", {}, True)[1].startswith("Монитор - часть шлюза")
+    assert builtin_apps.command(monitor, "start", {}, True)[1].startswith("Рабочее окно - часть шлюза")
     on = {"SAM_RADAR": "1"}                     # при выключенном радара нет и среди компонентов стенда
     start, _ = builtin_apps.command(radar, "start", on, True)          # по умолчанию - скрипт стенда
     stop, _ = builtin_apps.command(radar, "stop", on, True)
@@ -171,8 +171,8 @@ def test_app_list_shows_builtins_first_with_radar_tools(tmp_path):
                        FakeDocker())
     lines = tool.app_list_impl({}, tmp_path, health=lambda url: "8099" in url, http=RadarHttp()).splitlines()
     assert lines[0] == "apps Приложения - встроенное, не отвечает, /apps"            # адрес страницы на шлюзе
-    assert lines[1] == "logs Логи - встроенное, не отвечает, /logs"
-    assert lines[2] == "monitor Монитор - встроенное, не отвечает, /monitor"
+    assert lines[1] == "logs Монитор - встроенное, не отвечает, /logs"
+    assert lines[2] == "monitor Рабочее окно - встроенное, не отвечает, /monitor"
     assert lines[3].startswith("radar Радар - встроенное, работает, /apps/radar/; ручки app_call: where(person) - ")
     assert "; history(person, at) - " in lines[3] and "; tell(person, place, pose) - " in lines[3]
     assert lines[4].startswith("grafik ")

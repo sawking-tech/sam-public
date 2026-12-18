@@ -50,6 +50,7 @@ import sys
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common.access import auth_headers  # noqa: E402
 from common.env import env_float, env_int  # noqa: E402
+from common.logging import DeduplicatingHandler, LogConfig, SamLogFormatter  # noqa: E402
 from gateway.stt_dedup import INPUT_HEADER, SPEECH_INPUT  # noqa: E402
 AUTH_HEADERS = auth_headers()
 try:
@@ -67,50 +68,40 @@ except ImportError:
 
 # ─── Логирование ──────────────────────────────────────────────────────────────
 
-class _DedupeFilter(logging.Filter):
-    """Подавляет одинаковые сообщения после MAX повторений подряд."""
-    MAX = 5
-
-    def __init__(self):
-        super().__init__()
-        self._last_msg  = None
-        self._count     = 0
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        msg = record.getMessage()
-        if msg == self._last_msg:
-            self._count += 1
-            if self._count == self.MAX:
-                record.msg = record.msg + "  (повторы скрыты...)"
-                record.args = ()
-                return True
-            return self._count < self.MAX
-        self._last_msg = msg
-        self._count    = 1
-        return True
-
-
 class _CleanHandler(logging.StreamHandler):
-    """Перед каждой строкой лога очищает текущую строку (спиннер/live waveform)."""
+    """Перед каждой строкой лога в интерактивном TTY очищает текущую строку (спиннер/live waveform)."""
     _CLEAR = "\r" + " " * 80 + "\r"
 
     def emit(self, record: logging.LogRecord) -> None:
-        try:
-            self.stream.write(self._CLEAR)
-            self.stream.flush()
-        except Exception:
-            pass
+        if getattr(self.stream, "isatty", lambda: False)():
+            try:
+                self.stream.write(self._CLEAR)
+                self.stream.flush()
+            except Exception:
+                pass
         super().emit(record)
 
 
-_handler = _CleanHandler()
-_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S"))
+_voice_log_cfg = LogConfig.from_env("voice", stream=True, logger_name="sam.voice")
+_handler = _CleanHandler(sys.stdout)
+_handler.setFormatter(SamLogFormatter(_voice_log_cfg.service, fmt=_voice_log_cfg.fmt, scrub_secrets=_voice_log_cfg.scrub_secrets))
+_root_handler: logging.Handler = (
+    DeduplicatingHandler(
+        [_handler],
+        service=_voice_log_cfg.service,
+        max_keys=_voice_log_cfg.dedup_max_keys,
+        flush_s=_voice_log_cfg.dedup_flush_s,
+        idle_s=_voice_log_cfg.dedup_idle_s,
+    )
+    if _voice_log_cfg.dedup
+    else _handler
+)
 
-logging.root.setLevel(logging.INFO)
-logging.root.addHandler(_handler)
+logging.root.setLevel(getattr(logging, _voice_log_cfg.level, logging.INFO))
+logging.root.handlers.clear()
+logging.root.addHandler(_root_handler)
 
 log = logging.getLogger("sam.voice")
-log.addFilter(_DedupeFilter())
 
 # Заглушить спам от faster-whisper и Wyoming
 logging.getLogger("faster_whisper").setLevel(logging.WARNING)

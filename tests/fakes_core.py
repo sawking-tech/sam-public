@@ -282,6 +282,7 @@ def app_client(monkeypatch, mongo_db, tmp_path):
     archive = ArchiveRepo(mongo_db)
     for mod in (agent, main):
         monkeypatch.setattr(mod, "_db", mongo_db)
+        monkeypatch.setattr(mod, "_mongo_ok", True)
         monkeypatch.setattr(mod, "session_repo", sessions)
         monkeypatch.setattr(mod, "archive_repo", archive)
     monkeypatch.setattr(event_bus, "_db", mongo_db)

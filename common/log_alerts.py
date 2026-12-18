@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable
 
-from common import log_tail
+from common import log_dsl, log_query, log_tail
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_RULES_FILE = REPO_ROOT / "data" / "log_alerts.json"
@@ -31,6 +31,11 @@ MAX_EVAL_BYTES = 131072  # 128 КБ хвоста на лог для оценки
 _TS_PREFIX_RE = re.compile(
     r"^(?:\[?(?:(\d{4}-\d{2}-\d{2})[ T])?(\d{2}:\d{2}:\d{2})(?:\.\d+)?\]?\s+)"
 )
+_REPEAT_SUFFIX_RE = re.compile(
+    r"\s+\[(?:(?:повтор|блок\s+\d+\s+стр\.)\s+·\s+)?"
+    r"(?:(\d{2}:\d{2}:\d{2})-(\d{2}:\d{2}:\d{2})\s+·\s+)?"
+    r"×(\d+)(?:\s+·\s+[\d.]+\/[sm])?\]$"
+)
 
 
 @dataclass(frozen=True)
@@ -38,7 +43,7 @@ class LogAlertRule:
     id: str
     name: str
     service: str = "*"              # имя лога без .log или "*" для всех
-    pattern: str = ""               # regex/подстрока; пусто = считать любые строки
+    query: str = ""                 # KQL-запрос (пусто = считать любые строки)
     window_s: int = 300             # окно оценки в секундах
     threshold: int = 50             # порог совпадений за окно (>= threshold -> firing)
     severity: str = "warn"          # warn | critical
@@ -56,7 +61,7 @@ DEFAULT_RULES: tuple[LogAlertRule, ...] = (
         id="log-storm",
         name="Шторм строк в логах",
         service="*",
-        pattern="",
+        query="",
         window_s=300,
         threshold=500,
         severity="warn",
@@ -69,7 +74,7 @@ DEFAULT_RULES: tuple[LogAlertRule, ...] = (
         id="error-spike",
         name="Всплеск ошибок и рестартов",
         service="*",
-        pattern=r"(?i)ERROR|Traceback|Exception|stopped \(exit",
+        query='level:(ERROR OR CRITICAL) OR Traceback OR Exception OR "stopped (exit" OR process_stopped',
         window_s=300,
         threshold=5,
         severity="critical",
@@ -82,7 +87,7 @@ DEFAULT_RULES: tuple[LogAlertRule, ...] = (
         id="http-5xx",
         name="Ошибки 5xx на шлюзе",
         service="gateway",
-        pattern=r'" 5\d\d ',
+        query=r'status:500..599 OR raw:~"\" 5\d\d "',
         window_s=300,
         threshold=2,
         severity="critical",
@@ -95,7 +100,7 @@ DEFAULT_RULES: tuple[LogAlertRule, ...] = (
         id="mcp-tool-fail",
         name="Сбои инструментов MCP",
         service="mcp",
-        pattern=r"(?i)Tool '[^']+' failed|Error executing tool",
+        query='level:(ERROR OR CRITICAL) OR "Error executing tool" OR tool_failed OR raw:~"Tool \'[^\']+\' failed"',
         window_s=600,
         threshold=2,
         severity="warn",
@@ -106,9 +111,9 @@ DEFAULT_RULES: tuple[LogAlertRule, ...] = (
     ),
     LogAlertRule(
         id="supervisor-halt",
-        name="Блокировка или сбой надзора",
-        service="cortexsup",
-        pattern=r"(?i)HALTED|Остановлен до ручного сброса|упал:",
+        name="Сбой или helpless Супервизора",
+        service="supervisor",
+        query=r'level:(ERROR OR CRITICAL) OR HALTED OR perimeter_anomaly OR "-> helpless" OR raw:~"helpless=(?:да|yes|true)"',
         window_s=600,
         threshold=1,
         severity="critical",
@@ -118,6 +123,17 @@ DEFAULT_RULES: tuple[LogAlertRule, ...] = (
         created_by="system",
     ),
 )
+
+_DEFAULT_RULES_BY_ID: dict[str, LogAlertRule] = {r.id: r for r in DEFAULT_RULES}
+
+
+def _legacy_pattern_to_kql(pattern: str) -> str:
+    """Преобразовать устаревший regex `pattern` в безопасный KQL `raw:~"..."`."""
+    if not pattern:
+        return ""
+    log_dsl.validate_re2_pattern(pattern)
+    escaped = pattern.replace("\\", "\\\\").replace('"', '\\"')
+    return f'raw:~"{escaped}"'
 
 
 def rules_file_path() -> Path:
@@ -147,12 +163,20 @@ def validate_rule(raw: dict, *, default_creator: str = "user") -> LogAlertRule:
     if service != "*":
         service = log_tail.sanitize_log_name(service)
 
-    pattern = str(raw.get("pattern") or "")
-    if pattern:
+    if "query" in raw and raw.get("query") is not None:
+        query = str(raw.get("query") or "").strip()
+        if query:
+            log_dsl.validate_kql(query)
+    elif raw.get("pattern"):
+        pat = str(raw.get("pattern") or "")
         try:
-            re.compile(pattern)
+            re.compile(pat)
         except re.error as exc:
             raise ValueError(f"некорректный regex в pattern: {exc}") from exc
+        query = _legacy_pattern_to_kql(pat)
+        log_dsl.validate_kql(query)
+    else:
+        query = ""
 
     try:
         window_s = int(raw.get("window_s", 300))
@@ -185,7 +209,7 @@ def validate_rule(raw: dict, *, default_creator: str = "user") -> LogAlertRule:
         id=rule_id,
         name=name,
         service=service,
-        pattern=pattern,
+        query=query,
         window_s=window_s,
         threshold=threshold,
         severity=severity,
@@ -224,6 +248,13 @@ class LogAlertStore:
             )
             out: list[LogAlertRule] = []
             for item in raw_list:
+                if isinstance(item, dict) and "query" not in item:
+                    migrated = dict(item)
+                    rid = str(migrated.get("id") or "").strip().lower()
+                    creator = str(migrated.get("created_by") or "").strip().lower()
+                    if rid in _DEFAULT_RULES_BY_ID and creator == "system":
+                        migrated["query"] = _DEFAULT_RULES_BY_ID[rid].query
+                    item = migrated
                 try:
                     out.append(validate_rule(item))
                 except ValueError:
@@ -271,15 +302,41 @@ class LogAlertStore:
         return rule
 
     def toggle_rule(self, rule_id: str, enabled: bool) -> LogAlertRule | None:
+        return self.update_rule(rule_id, {"enabled": bool(enabled)})
+
+    def update_rule(self, rule_id: str, patch: dict) -> LogAlertRule | None:
+        """Обновить поля существующего правила по id с валидацией KQL и порогов."""
+        if not isinstance(patch, dict):
+            raise ValueError("параметры обновления правила должны быть объектом")
         loaded = self._read_raw()
-        deleted = loaded[1] if loaded is not None else []
+        deleted = list(loaded[1]) if loaded is not None else []
         rules = self.list_rules()
+        allowed_fields = (
+            "name",
+            "service",
+            "query",
+            "pattern",
+            "window_s",
+            "threshold",
+            "cooldown_s",
+            "severity",
+            "action",
+            "enabled",
+        )
         for i, existing in enumerate(rules):
-            if existing.id == rule_id:
-                updated = LogAlertRule(**{**existing.to_dict(), "enabled": bool(enabled)})
-                rules[i] = updated
-                self._save(rules, deleted)
-                return updated
+            if existing.id != rule_id:
+                continue
+            merged = existing.to_dict()
+            for field in allowed_fields:
+                if field in patch:
+                    merged[field] = patch[field]
+            merged["id"] = existing.id
+            merged["created_by"] = existing.created_by
+            updated = validate_rule(merged, default_creator=existing.created_by)
+            rules[i] = updated
+            deleted = [d for d in deleted if d != updated.id]
+            self._save(rules, deleted)
+            return updated
         return None
 
     def delete_rule(self, rule_id: str) -> bool:
@@ -296,7 +353,20 @@ class LogAlertStore:
 
 
 def _line_epoch(line: str, now_ts: float) -> float | None:
-    """Извлечь локальную эпоху из префикса времени строки, если он есть."""
+    """Извлечь локальную эпоху из JSON `ts` или текстового префикса времени строки."""
+    stripped = line.lstrip()
+    if stripped.startswith("{"):
+        try:
+            doc = json.loads(stripped)
+            ts_val = str(doc.get("ts") or "").strip() if isinstance(doc, dict) else ""
+            if ts_val:
+                norm = ts_val[:-1] + "+00:00" if ts_val.endswith("Z") else ts_val
+                dt = datetime.fromisoformat(norm)
+                if dt.tzinfo is not None:
+                    return dt.timestamp()
+                return dt.timestamp()
+        except ValueError:
+            pass
     m = _TS_PREFIX_RE.match(line)
     if not m:
         return None
@@ -314,6 +384,72 @@ def _line_epoch(line: str, now_ts: float) -> float | None:
         return dt.timestamp()
     except ValueError:
         return None
+
+
+def _hhmmss_epoch(hhmmss: str, anchor_ts: float) -> float | None:
+    try:
+        t = datetime.strptime(hhmmss.strip(), "%H:%M:%S")
+    except ValueError:
+        return None
+    ref = datetime.fromtimestamp(anchor_ts)
+    return ref.replace(hour=t.hour, minute=t.minute, second=t.second, microsecond=0).timestamp()
+
+
+def line_window_weight(
+    line: str,
+    cutoff: float,
+    now_ts: float,
+    *,
+    pattern_matched: bool,
+) -> int:
+    """Вернуть реальный вес строки в окне `[cutoff, now_ts]` с учётом агрегации повторов."""
+    if not pattern_matched:
+        return 0
+    line_ts = _line_epoch(line, now_ts)
+    if line_ts is not None and line_ts < cutoff:
+        return 0
+
+    count = 1
+    first_hhmmss = ""
+    last_hhmmss = ""
+    stripped = (line or "").lstrip()
+    if stripped.startswith("{"):
+        try:
+            doc = json.loads(stripped)
+        except ValueError:
+            doc = None
+        if isinstance(doc, dict):
+            raw_cnt = doc.get("repeat_count")
+            if isinstance(raw_cnt, (int, float)) and raw_cnt >= 1:
+                count = int(raw_cnt)
+            first_hhmmss = str(doc.get("repeat_first_ts") or "").strip()
+            last_hhmmss = str(doc.get("repeat_last_ts") or "").strip()
+    if not first_hhmmss and not last_hhmmss and count == 1:
+        m_rep = _REPEAT_SUFFIX_RE.search(line or "")
+        if m_rep:
+            first_hhmmss = m_rep.group(1) or ""
+            last_hhmmss = m_rep.group(2) or ""
+            count = max(1, int(m_rep.group(3)))
+
+    base = max(1, count)
+    if not first_hhmmss or not last_hhmmss or base <= 1:
+        return base
+
+    anchor = line_ts if line_ts is not None else now_ts
+    first_ts = _hhmmss_epoch(first_hhmmss, anchor)
+    last_ts = _hhmmss_epoch(last_hhmmss, anchor)
+    if first_ts is None or last_ts is None:
+        return base
+    if first_ts > last_ts:
+        first_ts -= 86400.0
+    if last_ts > now_ts + 3600.0:
+        first_ts -= 86400.0
+        last_ts -= 86400.0
+    if last_ts < cutoff:
+        return 0
+    if first_ts >= cutoff or last_ts <= first_ts:
+        return base
+    return max(1, round(base * (last_ts - cutoff) / (last_ts - first_ts)))
 
 
 def _read_recent_lines(path: Path, max_bytes: int = MAX_EVAL_BYTES) -> list[str]:
@@ -341,7 +477,7 @@ def evaluate_rules(
     state: dict[str, float] | None = None,
     now: float | None = None,
 ) -> tuple[list[dict], list[dict]]:
-    """Оценить правила по текущим логам.
+    """Оценить правила по текущим логам через DuckDB.
 
     Возвращает `(statuses, newly_fired)`:
     - `statuses`: статус каждого правила для UI и `/health`;
@@ -349,86 +485,104 @@ def evaluate_rules(
     """
     ts_now = time.time() if now is None else now
     cooldown_map = state if state is not None else {}
+    rules_list = list(rules)
     all_services = log_tail.list_logs(logs_dir)
-    lines_cache: dict[str, tuple[float, list[str]]] = {}
+    enabled_rules = [r for r in rules_list if r.enabled]
 
-    def _service_lines(svc: str) -> tuple[float, list[str]]:
-        if svc not in lines_cache:
-            p = logs_dir / f"{svc}.log"
-            try:
-                mtime = p.stat().st_mtime
-            except OSError:
-                mtime = 0.0
-            lines_cache[svc] = (mtime, _read_recent_lines(p))
-        return lines_cache[svc]
+    active_services: list[str] = []
+    for svc in all_services:
+        targeting = [r for r in enabled_rules if r.service == "*" or r.service == svc]
+        if not targeting:
+            continue
+        svc_cutoff = min(ts_now - r.window_s for r in targeting)
+        try:
+            mtime = (logs_dir / f"{svc}.log").stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        if mtime >= svc_cutoff:
+            active_services.append(svc)
 
     statuses: list[dict] = []
     newly_fired: list[dict] = []
 
-    for rule in rules:
-        if not rule.enabled:
+    con = (
+        log_query.open_logs_db(
+            logs_dir,
+            services=active_services,
+            max_bytes_per_file=MAX_EVAL_BYTES,
+            now_ts=ts_now,
+            lock_external_access=True,
+        )
+        if active_services
+        else None
+    )
+
+    try:
+        for rule in rules_list:
+            if not rule.enabled:
+                statuses.append({
+                    **rule.to_dict(),
+                    "status": "disabled",
+                    "matches": 0,
+                    "matched_services": [],
+                    "sample": "",
+                    "last_fired_at": cooldown_map.get(rule.id),
+                })
+                continue
+
+            targets = (
+                list(active_services)
+                if rule.service == "*"
+                else ([rule.service] if rule.service in active_services else [])
+            )
+            cutoff = ts_now - rule.window_s
+            total_matches = 0
+            matched_services: list[str] = []
+            sample = ""
+
+            if con is not None and targets:
+                try:
+                    total_matches, matched_services, sample = log_query.evaluate_rule_hits_duckdb(
+                        con,
+                        services=targets,
+                        query=rule.query,
+                        cutoff_epoch=cutoff,
+                        now_ts=ts_now,
+                    )
+                except ValueError:
+                    total_matches, matched_services, sample = 0, [], ""
+
+            firing = total_matches >= rule.threshold
+            clean_sample = log_tail.scrub_log_text(sample)[:240] if sample else ""
+            last_fired = cooldown_map.get(rule.id)
+
+            if firing and rule.action != "status_only":
+                if last_fired is None or (ts_now - last_fired) >= rule.cooldown_s:
+                    cooldown_map[rule.id] = ts_now
+                    last_fired = ts_now
+                    newly_fired.append({
+                        "rule_id": rule.id,
+                        "name": rule.name,
+                        "service": rule.service,
+                        "severity": rule.severity,
+                        "action": rule.action,
+                        "matches": total_matches,
+                        "threshold": rule.threshold,
+                        "window_s": rule.window_s,
+                        "matched_services": matched_services,
+                        "sample": clean_sample,
+                    })
+
             statuses.append({
                 **rule.to_dict(),
-                "status": "disabled",
-                "matches": 0,
-                "matched_services": [],
-                "sample": "",
-                "last_fired_at": cooldown_map.get(rule.id),
+                "status": "firing" if firing else "ok",
+                "matches": total_matches,
+                "matched_services": matched_services,
+                "sample": clean_sample,
+                "last_fired_at": last_fired,
             })
-            continue
-
-        targets = all_services if rule.service == "*" else ([rule.service] if rule.service in all_services else [])
-        rx = re.compile(rule.pattern) if rule.pattern else None
-        cutoff = ts_now - rule.window_s
-
-        total_matches = 0
-        matched_services: list[str] = []
-        sample = ""
-
-        for svc in targets:
-            mtime, lines = _service_lines(svc)
-            if mtime < cutoff:
-                continue
-            svc_hits = 0
-            for ln in lines:
-                line_ts = _line_epoch(ln, ts_now)
-                if line_ts is not None and line_ts < cutoff:
-                    continue
-                if rx is None or rx.search(ln):
-                    svc_hits += 1
-                    sample = ln
-            if svc_hits:
-                total_matches += svc_hits
-                matched_services.append(f"{svc}:{svc_hits}")
-
-        firing = total_matches >= rule.threshold
-        clean_sample = log_tail.scrub_log_text(sample)[:240] if sample else ""
-        last_fired = cooldown_map.get(rule.id)
-
-        if firing and rule.action != "status_only":
-            if last_fired is None or (ts_now - last_fired) >= rule.cooldown_s:
-                cooldown_map[rule.id] = ts_now
-                last_fired = ts_now
-                newly_fired.append({
-                    "rule_id": rule.id,
-                    "name": rule.name,
-                    "service": rule.service,
-                    "severity": rule.severity,
-                    "action": rule.action,
-                    "matches": total_matches,
-                    "threshold": rule.threshold,
-                    "window_s": rule.window_s,
-                    "matched_services": matched_services,
-                    "sample": clean_sample,
-                })
-
-        statuses.append({
-            **rule.to_dict(),
-            "status": "firing" if firing else "ok",
-            "matches": total_matches,
-            "matched_services": matched_services,
-            "sample": clean_sample,
-            "last_fired_at": last_fired,
-        })
+    finally:
+        if con is not None:
+            con.close()
 
     return statuses, newly_fired

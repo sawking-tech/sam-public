@@ -22,3 +22,4 @@ anyascii==0.3.3               # транслит имени приложения
 filelock>=3.12               # замок Супервизора стенда в одном экземпляре (supervisor/keeper.py, SAM-195)
 json-repair==0.47.7           # заметки разговора из битого или обрезанного JSON модели (gateway/tools/dialogue_notes.py, SAM-218)
 soundfile>=0.12           # qwen_agent импортирует его при загрузке, в зависимостях пакета не объявлен
+duckdb>=1.1.0             # SQL-поиск, JOIN по correlation_id и алертинг по JSONL-логам (common/log_query.py)

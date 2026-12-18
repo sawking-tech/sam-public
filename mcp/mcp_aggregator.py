@@ -40,11 +40,14 @@ try:
 except ImportError:
     pass
 
-class _MCPFormatter(logging.Formatter):
-    _CLEAR = "\r" + " " * 100 + "\r"
-    def format(self, record: logging.LogRecord) -> str:
-        time = self.formatTime(record, "%H:%M:%S")
-        return f"{self._CLEAR}{time} [MCP] {record.getMessage()}"
+# Доступ по ключу и единое логирование - общие модули в common/ (корень репозитория в пути: агрегатор
+# запускают как mcp/mcp_aggregator.py). Пакет mcp из pip не затеняется: локальная папка mcp/ без __init__.py.
+sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from common.access import AccessMiddleware, startup_warning  # noqa: E402
+from common.env import env_float, env_int  # noqa: E402
+from common.logging import LogConfig, configure_logging  # noqa: E402
+from gateway import radar_switch  # noqa: E402
+from supervisor import keeper as supervisor_keeper  # noqa: E402
 
 
 class _NoJsonrpcSpam(logging.Filter):
@@ -53,24 +56,12 @@ class _NoJsonrpcSpam(logging.Filter):
         return "Failed to parse JSONRPC" not in record.getMessage()
 
 
-_handler = logging.StreamHandler()
-_handler.setFormatter(_MCPFormatter())
-_handler.addFilter(_NoJsonrpcSpam())
-
-logging.root.setLevel(logging.INFO)
-logging.root.handlers.clear()
-logging.root.addHandler(_handler)
-logging.root.addFilter(_NoJsonrpcSpam())
-
-log = logging.getLogger(__name__)
-
-# Доступ по ключу - тот же модуль, что у gateway (корень репозитория в пути: агрегатор запускают
-# как mcp/mcp_aggregator.py). Пакет mcp из pip не затеняется: локальная папка mcp/ без __init__.py.
-sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from common.access import AccessMiddleware, startup_warning  # noqa: E402
-from common.env import env_float, env_int  # noqa: E402
-from gateway import radar_switch  # noqa: E402
-from supervisor import keeper as supervisor_keeper  # noqa: E402
+log = configure_logging(
+    LogConfig.from_env("mcp", stream=True, logger_name="sam.mcp"),
+    filters=(_NoJsonrpcSpam(),),
+    attach_root=True,
+    capture_loggers=("uvicorn", "uvicorn.error", "uvicorn.access"),
+)
 
 # Срок выполнения одного вызова инструмента (30 с) и отдельный срок ожидания очереди
 # к серверу: сервер выполняет один вызов за раз, и вызов за долгим не должен отвечать

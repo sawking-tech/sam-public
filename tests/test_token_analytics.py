@@ -101,3 +101,50 @@ def test_sweep_logs_rotates_oversized_and_removes_stale_backup(tmp_path):
     assert "old.log.1" in res["removed"]
     assert not stale.exists()
     assert (tmp_path / "gateway.log.1").is_file()
+
+
+def test_collapse_repeated_multiline_crash_loop_and_distinct_exit_codes():
+    loop_lines = []
+    for idx in range(5):
+        sec = 45 + idx * 3
+        loop_lines.append(f"2026-12-18 06:17:{sec:02d} C:\\Python312\\python.exe: No module named cortex.supervisor")
+        loop_lines.append(
+            f"2026-12-18 06:17:{sec:02d} [SAM] SAM: CortexSup stopped (exit 1), restart #{1141 + idx} in 3 s"
+        )
+    collapsed = log_tail.collapse_repeated_lines(loop_lines)
+    assert len(collapsed) == 2
+    assert "No module named cortex.supervisor" in collapsed[0]
+    assert "[блок 2 стр. · 06:17:45-06:17:57 · ×5]" in collapsed[1]
+
+    mixed = [
+        "2026-12-18 06:17:45 [SAM] svc stopped (exit 1), restart #1 in 3 s",
+        "2026-12-18 06:17:48 [SAM] svc stopped (exit 0), restart #2 in 3 s",
+    ]
+    assert len(log_tail.collapse_repeated_lines(mixed)) == 2
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("2026-12-18 05:51:18 05:51:18 [MCP] Ready: 6 tools", "2026-12-18 05:51:18 [MCP] Ready: 6 tools"),
+    ("[2026-12-18 05:51:18] [INFO] ok", "2026-12-18 05:51:18 [INFO] ok"),
+    ("2026-12-18 05:51:18 Loading:  10%\rLoading: 100%", "Loading: 100%"),
+])
+def test_normalize_log_line(raw, expected):
+    assert log_tail.normalize_log_line(raw) == expected
+
+
+def test_collapse_repeated_lines_leaves_jsonl_untouched():
+    import json
+
+    jsonl_lines = [
+        json.dumps({"ts": "2026-12-18 07:53:07", "level": "INFO", "service": "gateway", "message": "hb"}),
+        json.dumps({"ts": "2026-12-18 07:53:48", "level": "INFO", "service": "gateway", "message": "hb"}),
+    ]
+    assert log_tail.collapse_repeated_lines(jsonl_lines) == jsonl_lines
+
+    legacy_lines = [
+        "2026-12-18 07:53:07 [WRN] timeout",
+        "2026-12-18 07:53:08 [WRN] timeout",
+    ]
+    collapsed_legacy = log_tail.collapse_repeated_lines(legacy_lines)
+    assert len(collapsed_legacy) == 1
+    assert "×2" in collapsed_legacy[0]

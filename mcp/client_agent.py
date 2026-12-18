@@ -15,6 +15,7 @@ SAM Client Agent — запускается на каждом ПК при ста
 import os
 import sys
 import json
+import logging
 import time
 import socket
 import signal
@@ -30,6 +31,9 @@ from datetime import datetime
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common.access import auth_headers  # noqa: E402
 from common.env import env_int  # noqa: E402
+from common.logging import LogConfig, configure_logging  # noqa: E402
+
+log = logging.getLogger("sam.client")
 
 # ─── Конфиг ──────────────────────────────────────────────────────────────────
 
@@ -163,7 +167,7 @@ def post_json(url: str, data: dict) -> bool:
         with urllib.request.urlopen(req, timeout=10):
             return True
     except Exception as e:
-        print(f"[ClientAgent] POST {url} failed: {e}")
+        log.warning("POST %s failed: %s", url, e)
         return False
 
 
@@ -179,7 +183,7 @@ def start_chrome_cdp() -> bool:
     import urllib.request
     try:
         urllib.request.urlopen(f"http://localhost:{CHROME_CDP_PORT}/json/version", timeout=2)
-        print(f"[Chrome] Already running with CDP on port {CHROME_CDP_PORT}")
+        log.info("Chrome already running with CDP on port %s", CHROME_CDP_PORT)
         return True
     except Exception:
         pass  # не запущен, стартуем
@@ -202,10 +206,7 @@ def start_chrome_cdp() -> bool:
                 chrome = p
                 break
     if not chrome:
-        print("[Chrome] Chrome not found — skipping CDP")
-        return False
-    if not chrome:
-        print("[Chrome] Chrome not found — skipping CDP")
+        log.warning("Chrome not found - skipping CDP")
         return False
 
     subprocess.Popen([
@@ -217,7 +218,7 @@ def start_chrome_cdp() -> bool:
         "--no-default-browser-check",
     ])
     time.sleep(2)
-    print(f"[Chrome] Started with CDP on port {CHROME_CDP_PORT}")
+    log.info("Chrome started with CDP on port %s", CHROME_CDP_PORT)
     return True
 
 
@@ -232,11 +233,11 @@ def start_mcp_proxy() -> subprocess.Popen | None:
     config = os.path.join(os.path.dirname(__file__), "configs", "local.json")
 
     if not os.path.exists(config):
-        print(f"[MCP] configs/local.json not found — skipping aggregator")
+        log.warning("MCP configs/local.json not found - skipping aggregator")
         return None
 
     cmd = [sys.executable, aggregator, "--port", str(MCP_PORT)]
-    print(f"[MCP] Starting aggregator: {' '.join(cmd)}")
+    log.info("Starting MCP aggregator: %s", " ".join(cmd))
     try:
         proc = subprocess.Popen(
             cmd,
@@ -247,72 +248,81 @@ def start_mcp_proxy() -> subprocess.Popen | None:
         time.sleep(3)  # дать время стартануть всем серверам
         if proc.poll() is not None:
             out, _ = proc.communicate()
-            print(f"[MCP] Aggregator died. Output: {out[:500]}")
+            log.error("MCP aggregator died. Output: %s", (out or "")[:500])
             return None
-        print(f"[MCP] Aggregator running on port {MCP_PORT} (pid={proc.pid})")
+        log.info("MCP aggregator running on port %s (pid=%s)", MCP_PORT, proc.pid)
         return proc
     except Exception as e:
-        print(f"[MCP] Failed to start aggregator: {e}")
+        log.error("Failed to start MCP aggregator: %s", e)
         return None
 
 
 # ─── Main loop ────────────────────────────────────────────────────────────────
 
 def main():
+    global log
+    log = configure_logging(LogConfig.from_env("client"))
     parser = argparse.ArgumentParser(description="SAM Client Agent")
     parser.add_argument("--server", default=DEFAULT_SERVER, help="SAM Gateway URL")
     parser.add_argument("--name", default=DEFAULT_NAME, help="Device name")
     parser.add_argument("--no-mcp", action="store_true", help="Don't start mcp-proxy")
     args = parser.parse_args()
 
-    print(f"[ClientAgent] Starting on '{args.name}' -> {args.server}")
-
-    # Собрать инфу о системе
-    info = collect_system_info(args.name, args.server)
-    print(f"[ClientAgent] IP={info['ip']} GPU={info['gpu']} caps={info['capabilities']}")
-
-
-    # Запустить mcp-proxy
     mcp_proc = None
-    if not args.no_mcp:
-        mcp_proc = start_mcp_proxy()
+    try:
+        log.info("Starting ClientAgent on '%s' -> %s", args.name, args.server)
 
-    # Зарегистрироваться
-    ok = post_json(f"{args.server}/sam/client/register", info)
-    if ok:
-        print(f"[ClientAgent] Registered successfully")
-    else:
-        print(f"[ClientAgent] Registration failed — will retry in heartbeats")
+        # Собрать инфу о системе
+        info = collect_system_info(args.name, args.server)
+        log.info("ClientAgent info ip=%s gpu=%s caps=%s", info["ip"], info["gpu"], info["capabilities"])
 
-    # Graceful shutdown
-    running = True
-    def shutdown(sig, frame):
-        nonlocal running
-        running = False
+        # Запустить mcp-proxy
+        if not args.no_mcp:
+            mcp_proc = start_mcp_proxy()
 
-    signal.signal(signal.SIGINT, shutdown)
-    signal.signal(signal.SIGTERM, shutdown)
+        # Зарегистрироваться
+        ok = post_json(f"{args.server}/sam/client/register", info)
+        if ok:
+            log.info("ClientAgent registered successfully")
+        else:
+            log.warning("ClientAgent registration failed - will retry in heartbeats")
 
-    # Heartbeat loop
-    while running:
-        time.sleep(HEARTBEAT_SEC)
-        if not running:
-            break
-        score = get_presence_score()
-        ok = post_json(f"{args.server}/sam/client/heartbeat", {
-            "name": args.name,
-            "presence_score": score,
-        })
-        if not ok:
-            # Попробовать перерегистрироваться
-            post_json(f"{args.server}/sam/client/register", info)
+        # Graceful shutdown
+        running = True
 
-    # Уведомить сервер об офлайн
-    post_json(f"{args.server}/sam/client/offline", {"name": args.name})
-    print(f"[ClientAgent] Offline signal sent. Bye.")
+        def shutdown(sig, frame):
+            nonlocal running
+            running = False
 
-    if mcp_proc and mcp_proc.poll() is None:
-        mcp_proc.terminate()
+        signal.signal(signal.SIGINT, shutdown)
+        signal.signal(signal.SIGTERM, shutdown)
+
+        # Heartbeat loop
+        while running:
+            time.sleep(HEARTBEAT_SEC)
+            if not running:
+                break
+            score = get_presence_score()
+            ok = post_json(f"{args.server}/sam/client/heartbeat", {
+                "name": args.name,
+                "presence_score": score,
+            })
+            if not ok:
+                # Попробовать перерегистрироваться
+                post_json(f"{args.server}/sam/client/register", info)
+
+        # Уведомить сервер об офлайн
+        post_json(f"{args.server}/sam/client/offline", {"name": args.name})
+        log.info("ClientAgent offline signal sent")
+    finally:
+        if mcp_proc and mcp_proc.poll() is None:
+            mcp_proc.terminate()
+        for h in list(log.handlers):
+            try:
+                h.flush()
+                h.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

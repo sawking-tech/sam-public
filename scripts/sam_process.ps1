@@ -21,9 +21,15 @@ function Get-ComponentLogName([string]$Title) {
 function New-ComponentScript([string]$Root, [string]$Title, [string]$Command, [string]$StopFlag,
                              [int]$RestartPause = 3, [string]$LogFile = '') {
     $tmp = [System.IO.Path]::GetTempFileName() -replace '\.tmp$', '.ps1'
-    # Единый формат лога всех компонентов: YYYY-MM-DD HH:MM:SS <строка> (без обёртки PowerShell RemoteException на stderr)
+    $svc = (Get-ComponentLogName $Title) -replace '\.log$', ''
+    $useText = ($env:SAM_LOG_FILE_FORMAT -eq 'text') -or ((-not $env:SAM_LOG_FILE_FORMAT) -and ($env:SAM_LOG_FORMAT -eq 'text'))
+    # Единый формат лога всех компонентов: JSONL по умолчанию (для DuckDB) или text при SAM_LOG_FORMAT=text
     $run = if ($LogFile) {
-        "& { $Command } 2>&1 | ForEach-Object { `$m = if (`$_ -is [System.Management.Automation.ErrorRecord]) { `$_.Exception.Message } else { `"`$_`" }; if (`$m -and `$m.Trim()) { if (`$m -match '^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}') { `$m } else { `"`$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') `$m`" } } } | Out-File -FilePath '$LogFile' -Append -Encoding utf8"
+        if ($useText) {
+            "& { $Command } 2>&1 | ForEach-Object { `$m = if (`$_ -is [System.Management.Automation.ErrorRecord]) { `$_.Exception.Message } else { `"`$_`" }; if (`$m -and `$m.Trim()) { if (`$m -match '^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}' -or `$m -match '^\{\`"ts\`":') { `$m } elseif (`$m -match '^\d{2}:\d{2}:\d{2}\s+(.*)$') { `"`$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [INFO] [$svc] `$(`$Matches[1])`" } else { `"`$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [INFO] [$svc] `$m`" } } } | Out-File -FilePath '$LogFile' -Append -Encoding utf8"
+        } else {
+            "& { $Command } 2>&1 | ForEach-Object { `$m = if (`$_ -is [System.Management.Automation.ErrorRecord]) { `$_.Exception.Message } else { `"`$_`" }; if (`$m -and `$m.Trim()) { if (`$m -match '^\{\`"ts\`":') { `$m } else { ([ordered]@{ ts = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); level = 'INFO'; service = '$svc'; message = `$m.Trim() } | ConvertTo-Json -Compress) } } } | Out-File -FilePath '$LogFile' -Append -Encoding utf8"
+        }
     } else { $Command }
     $say = if ($LogFile) { "Out-File -FilePath '$LogFile' -Append -Encoding utf8 -InputObject" } else { "Write-Host -ForegroundColor Yellow" }
     $rotate = if ($LogFile) { @"
@@ -31,10 +37,22 @@ function New-ComponentScript([string]$Root, [string]$Title, [string]$Command, [s
         Move-Item -Force '$LogFile' '$LogFile.1'
     }
 "@ } else { '' }
+    $crashMsg = if ($useText) {
+        "`"`$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [ERROR] [$svc] process_stopped title=`"$Title`" exit_code=`$LASTEXITCODE restart=`$restarts delay_s=$RestartPause`""
+    } else {
+        "([ordered]@{ ts = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); level = 'ERROR'; service = '$svc'; message = 'process_stopped'; title = '$Title'; exit_code = `$LASTEXITCODE; restart = `$restarts; delay_s = $RestartPause } | ConvertTo-Json -Compress)"
+    }
+    $extraEnv = ''
+    if ($LogFile) {
+        $extraEnv += "`n`$env:SAM_STDOUT_CAPTURED = '1'"
+        if (-not $useText -and -not $env:SAM_LOG_FORMAT) {
+            $extraEnv += "`n`$env:SAM_LOG_FORMAT = 'json'"
+        }
+    }
     Set-Content -Path $tmp -Encoding UTF8 -Value @"
 Set-Location '$Root'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-`$env:PYTHONUNBUFFERED = '1'
+`$env:PYTHONUNBUFFERED = '1'$extraEnv
 `$Host.UI.RawUI.WindowTitle = '$Title'
 `$restarts = 0
 $rotate
@@ -42,7 +60,7 @@ while (-not (Test-Path '$StopFlag')) {
     $run
     if (Test-Path '$StopFlag') { break }
     `$restarts++
-    $say "`$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [SAM] $Title stopped (exit `$LASTEXITCODE), restart #`$restarts in $RestartPause s"
+    $say $crashMsg
     Start-Sleep $RestartPause
 }
 exit 0

@@ -18,7 +18,7 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any, Optional
@@ -77,8 +77,18 @@ log = logging.getLogger("sam.gateway")
 app = FastAPI(title="SAM Gateway", version="1.0.0")
 # Доступ по ключу SAM_API_KEY; без ключа - только с этой машины (SAM-79, gateway/access.py)
 from .access import AccessMiddleware, startup_warning  # noqa: E402
+from common.logging import correlation_context  # noqa: E402
 # Прокси живых приложений (SAM-182): тело страницы приложения идёт в его контейнер, POST с любым типом
 app.add_middleware(AccessMiddleware, any_body_prefixes=("/apps/",))
+
+
+@app.middleware("http")
+async def _attach_correlation_id(request: Request, call_next):
+    corr = (request.headers.get("x-correlation-id") or "").strip() or uuid.uuid4().hex[:12]
+    with correlation_context(corr):
+        response = await call_next(request)
+    response.headers["X-Correlation-ID"] = corr
+    return response
 if _warn := startup_warning():
     log.warning(_warn)
 
@@ -584,21 +594,107 @@ async def stand_logs_list():
     return JSONResponse({"logs": log_tail.list_logs()}, headers={"Cache-Control": "no-store"})
 
 
+_CORE_LOG_JSON_KEYS = frozenset({
+    "ts", "level", "service", "message", "msg", "correlation_id",
+    "repeat_count", "repeat_first_ts", "repeat_last_ts", "repeat_rate_s",
+})
+
+
+def _row_hhmmss(ts_val: str | None) -> str:
+    s = str(ts_val or "").strip()
+    if len(s) >= 19:
+        return s[11:19]
+    if len(s) >= 8 and s[2] == ":" and s[5] == ":":
+        return s[:8]
+    return ""
+
+
+def _serialize_query_row_jsonl(row: dict[str, Any], scrub_fn) -> str:
+    payload: dict[str, Any] = {}
+    if row.get("ts"):
+        payload["ts"] = str(row["ts"])
+    payload["level"] = str(row.get("level") or "INFO")
+    payload["service"] = str(row.get("service") or "sam")
+    payload["message"] = scrub_fn(str(row.get("message") or ""))
+    if row.get("correlation_id"):
+        payload["correlation_id"] = scrub_fn(str(row["correlation_id"]))
+    rep = int(row.get("repeat_count") or 1)
+    if rep >= 2:
+        payload["repeat_count"] = rep
+        if row.get("repeat_first_ts"):
+            payload["repeat_first_ts"] = str(row["repeat_first_ts"])
+        if row.get("repeat_last_ts"):
+            payload["repeat_last_ts"] = str(row["repeat_last_ts"])
+        if row.get("repeat_rate_s") is not None:
+            payload["repeat_rate_s"] = row["repeat_rate_s"]
+    raw_fields = row.get("fields_json")
+    if isinstance(raw_fields, str) and raw_fields.strip().startswith("{"):
+        try:
+            extra = json.loads(raw_fields)
+            if isinstance(extra, dict):
+                for k, v in extra.items():
+                    if k not in _CORE_LOG_JSON_KEYS and v is not None:
+                        payload[k] = scrub_fn(v) if isinstance(v, str) else v
+        except ValueError:
+            pass
+    return json.dumps(payload, ensure_ascii=False)
+
+
 @app.get("/sam/stand/logs/{name}")
-async def stand_logs_tail(name: str, lines: int = 80, dedup: int = 1):
-    """Хвост лога компонента с обязательной маскировкой секретов и свёрткой повторов (ADR-SUP-001, #73)."""
-    from common import log_tail
+async def stand_logs_tail(name: str, lines: int = 80, dedup: int = 1, q: str = ""):
+    """Хвост лога компонента с маскировкой секретов, свёрткой повторов и KQL-фильтром (ADR-SUP-001, #73)."""
+    from common import log_query, log_tail
+    q_clean = (q or "").strip()
     try:
         clean = log_tail.sanitize_log_name(name)
         clamped = max(1, min(int(lines), log_tail.MAX_TAIL_LINES))
-        extra = {"collapse_repeats": False} if not dedup else {}
-        content = log_tail.read_log_tail(clean, lines=clamped, mask_secrets=True, **extra)
+        if not q_clean:
+            extra = {"collapse_repeats": False} if not dedup else {}
+            content = log_tail.read_log_tail(clean, lines=clamped, mask_secrets=True, **extra)
+            if content is None:
+                raise HTTPException(status_code=404, detail=f"лог {clean!r} не найден")
+            return JSONResponse(
+                {"name": clean, "lines": clamped, "dedup": bool(dedup), "content": content},
+                headers={"Cache-Control": "no-store"},
+            )
+
+        base = log_tail.LOGS_DIR.resolve()
+        raw_target = base / f"{clean}.log"
+        if raw_target.is_symlink():
+            raise ValueError(f"симлинки в каталоге логов запрещены: {name!r}")
+        target = raw_target.resolve()
+        try:
+            target.relative_to(base)
+        except ValueError as e:
+            raise ValueError(f"выход за пределы каталога логов: {name!r}") from e
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail=f"лог {clean!r} не найден")
+
+        res = await asyncio.to_thread(
+            log_query.query_logs,
+            logs_dir=log_tail.LOGS_DIR,
+            services=[clean],
+            q=q_clean,
+            limit=clamped,
+            max_bytes_per_file=512 * 1024,
+        )
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    if content is None:
-        raise HTTPException(status_code=404, detail=f"лог {clean!r} не найден")
+
+    rows_chrono = list(reversed(res.get("rows") or []))
+    json_lines = [_serialize_query_row_jsonl(r, log_tail.scrub_log_text) for r in rows_chrono]
     return JSONResponse(
-        {"name": clean, "lines": clamped, "dedup": bool(dedup), "content": content},
+        {
+            "name": clean,
+            "lines": clamped,
+            "dedup": bool(dedup),
+            "query": q_clean,
+            "matched_rows": int(res.get("matched_rows") or 0),
+            "total_events": int(res.get("total_events") or 0),
+            "content": "\n".join(json_lines),
+        },
         headers={"Cache-Control": "no-store"},
     )
 
@@ -611,8 +707,22 @@ _POLL_NOISE_PATHS = (
     "/sam/stand/tokens",
     "/sam/stand/alerts",
     "/sam/stand/recovery",
+    "/sam/stand/watch",
     "/sam/client/heartbeat",
 )
+_ACCESS_CLIENT_PORT_RE = re.compile(r"^(\[[0-9a-fA-F:]+\]|(?:\d{1,3}\.){3}\d{1,3}):\d+$")
+
+
+class _StripAccessPortFilter(logging.Filter):
+    """Убирает эфемерный порт клиента (ip:port -> ip) в uvicorn.access для свёртки повторов."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and args and isinstance(args[0], str):
+            stripped = _ACCESS_CLIENT_PORT_RE.sub(r"\1", args[0])
+            if stripped != args[0]:
+                record.args = (stripped, *args[1:])
+        return True
 
 
 class _PollingAccessFilter(logging.Filter):
@@ -671,10 +781,13 @@ async def stand_alerts_upsert(body: dict):
 
 
 @app.patch("/sam/stand/alerts/{rule_id}")
-async def stand_alerts_toggle(rule_id: str, body: dict):
-    """Включить или выключить правило-хелсчек по логам (#74)."""
+async def stand_alerts_update(rule_id: str, body: dict):
+    """Обновить или переключить правило-хелсчек по логам (#74)."""
     from common import log_alerts as _la
-    updated = await asyncio.to_thread(_la.LogAlertStore().toggle_rule, rule_id, bool(body.get("enabled", True)))
+    try:
+        updated = await asyncio.to_thread(_la.LogAlertStore().update_rule, rule_id, body)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if updated is None:
         raise HTTPException(status_code=404, detail=f"правило {rule_id!r} не найдено")
     return JSONResponse({"ok": True, "rule": updated.to_dict()}, headers={"Cache-Control": "no-store"})
@@ -1706,8 +1819,31 @@ class MonitorPage:
     oldest_id: str | None = None
 
 
+def _iso_utc(dt: datetime) -> str:
+    """Формат ISO-8601 в UTC с суффиксом Z без дубля `+00:00Z`."""
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None).isoformat() + "Z"
+    return dt.isoformat() + "Z"
+
+
+_SQLITE_HEX_ID_RE = re.compile(r"[0-9a-fA-F]{32}")
+
+
+def _parse_before_id(before_id: str, is_sqlite: bool) -> Any:
+    """Проверить и разобрать before_id под текущий движок (32-hex UUID для SQLite или ObjectId для Mongo)."""
+    if not before_id:
+        return None
+    if is_sqlite:
+        if _SQLITE_HEX_ID_RE.fullmatch(before_id) or ObjectId.is_valid(before_id):
+            return str(before_id)
+        raise ValueError("before_id - _id записи, как oldest_id порции")
+    if not ObjectId.is_valid(before_id):
+        raise ValueError("before_id - _id записи, как oldest_id порции")
+    return ObjectId(before_id)
+
+
 def _build_mongo_snapshot(before: datetime | None = None, limit: int | None = None,
-                          session: str | None = None, before_id: ObjectId | None = None) -> MonitorPage:
+                          session: str | None = None, before_id: Any = None) -> MonitorPage:
     """
     Синхронный снимок текущего состояния из MongoDB; session - только эта сессия.
 
@@ -1720,7 +1856,7 @@ def _build_mongo_snapshot(before: datetime | None = None, limit: int | None = No
     events: list[str] = []
     now_utc = datetime.utcnow()
     ts_now = now_utc.strftime("%H:%M:%S")
-    ts_now_iso = now_utc.isoformat() + "Z"
+    ts_now_iso = _iso_utc(now_utc)
     all_docs = []
 
     try:
@@ -1738,7 +1874,7 @@ def _build_mongo_snapshot(before: datetime | None = None, limit: int | None = No
 
         for ts, sid, m in all_docs:
             ts_str = ts.strftime("%H:%M:%S") if ts else ts_now
-            ts_iso = (ts.isoformat() + "Z") if ts else ts_now_iso
+            ts_iso = _iso_utc(ts) if ts else ts_now_iso
             role    = m.get("role", "user")
             content = m.get("content", "")
 
@@ -1825,7 +1961,7 @@ def _build_mongo_snapshot(before: datetime | None = None, limit: int | None = No
         log.error("[snapshot] ошибка: %s", exc)
 
     # самая ранняя запись, а не событие: запись без события (тело скилла) не сдвигает следующую порцию вперёд
-    oldest = (all_docs[0][0].isoformat() + "Z") if all_docs else None
+    oldest = _iso_utc(all_docs[0][0]) if all_docs else None
     oldest_id = str(all_docs[0][2]["_id"]) if all_docs and all_docs[0][2].get("_id") else None
     return MonitorPage(events, oldest, sum(1 for *_, m in all_docs if not m.get(IGNORE)), oldest_id)
 
@@ -1909,12 +2045,35 @@ async def _sweep_sessions() -> None:
     asyncio.create_task(run(), name="session-sweep")
 
 
+def _configure_gateway_logging() -> logging.Logger:
+    """Настроить единый формат логов шлюза, RAG, локов и uvicorn без дублей."""
+    from common import log_tail
+    from common.logging import LogConfig, configure_logging
+
+    log_file = (
+        None
+        if env_bool("SAM_STDOUT_CAPTURED", False) or os.getenv("PYTEST_CURRENT_TEST")
+        else (log_tail.LOGS_DIR / "gateway.log")
+    )
+    cfg = LogConfig.from_env("gateway", stream=True, log_file=log_file, logger_name="sam.gateway")
+    return configure_logging(
+        cfg,
+        capture_loggers=("sam.rag", "sam.session_lock", "sam.worker_session", "uvicorn", "uvicorn.error", "uvicorn.access"),
+    )
+
+
 @app.on_event("startup")
 async def _watch_log_alerts() -> None:
     """Периодическая оценка правил по логам (#74): новые срабатывания уходят событием log_alert_fired в EventBus."""
+    _configure_gateway_logging()
     access_logger = logging.getLogger("uvicorn.access")
     if not any(isinstance(f, _PollingAccessFilter) for f in access_logger.filters):
         access_logger.addFilter(_PollingAccessFilter())
+    if not any(isinstance(f, _StripAccessPortFilter) for f in access_logger.filters):
+        access_logger.addFilter(_StripAccessPortFilter())
+    error_logger = logging.getLogger("uvicorn.error")
+    if not any(isinstance(f, _StripAccessPortFilter) for f in error_logger.filters):
+        error_logger.addFilter(_StripAccessPortFilter())
     if not env_bool("SAM_LOG_ALERTS_EVAL", True):
         return
 
@@ -2068,11 +2227,13 @@ async def monitor_history(before: str, limit: int = 0, session: str = "", before
         when = datetime.fromisoformat(before.removesuffix("Z"))
     except ValueError:
         raise HTTPException(status_code=400, detail="before - время ISO, как ts_iso события")
-    if before_id and not ObjectId.is_valid(before_id):
-        raise HTTPException(status_code=400, detail="before_id - _id записи, как oldest_id порции")
+    from .sqlite_store import SqliteStore
+    try:
+        parsed_before_id = _parse_before_id(before_id, isinstance(_db, SqliteStore))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     size = max(1, min(limit or MONITOR_PAGE_LIMIT, MONITOR_SNAPSHOT_LIMIT))
-    page = await asyncio.to_thread(_build_mongo_snapshot, when, size, session or None,
-                                   ObjectId(before_id) if before_id else None)
+    page = await asyncio.to_thread(_build_mongo_snapshot, when, size, session or None, parsed_before_id)
     return {"events": [json.loads(e) for e in page.events], "oldest": page.oldest, "oldest_id": page.oldest_id}
 
 
