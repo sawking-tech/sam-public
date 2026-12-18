@@ -25,7 +25,7 @@ import functools
 import contextvars
 import subprocess
 from datetime import datetime
-from typing import Union
+from typing import Any, Union
 
 from pymongo import MongoClient
 from qwen_agent.tools.base import BaseTool, register_tool, TOOL_REGISTRY
@@ -2075,8 +2075,12 @@ from . import skills as _skills  # noqa: E402
 _skills_index: list = _skills.load_all(allow=_skills.allow_list())
 
 
+def _skills_index_block() -> str:
+    return _skills.render_index(_skills_index)
+
+
 def _with_skills(prompt: str) -> str:
-    index = _skills.render_index(_skills_index)
+    index = _skills_index_block()
     return f"{prompt}\n\n{index}" if index else prompt
 
 
@@ -2557,24 +2561,32 @@ BACKGROUND_TOOLS = frozenset({"spawn_agent"})
 LINGER_TOOLS = frozenset(t.strip() for t in os.getenv("SAM_LINGER_TOOLS", "load_skill").split(",") if t.strip())
 from .prompts import identity as _identity  # noqa: E402
 from . import household as _household  # noqa: E402
-from .prompts.personal import personalize, set_household  # noqa: E402
+from .prompts.personal import personalize, personalize_parts, set_household  # noqa: E402
 
 household_block = _household.CachedBlock(lambda: _household.members(_db) if _db is not None else [])
 set_household(household_block)
 
 
+def _render_template_in_voice_gender(template: str | None = None, *, voice: bool = True) -> str:
+    from .self_config import get_instance
+    tmpl = system_prompt_template(voice=voice) if template is None else template
+    gender = get_instance().get("voice_gender", _identity.DEFAULT_GENDER)
+    try:
+        return _identity.render(tmpl, gender)
+    except ValueError as e:
+        print(f"[Identity] {e}; беру {_identity.DEFAULT_GENDER}")
+        return _identity.render(tmpl, _identity.DEFAULT_GENDER)
+
+
+def _system_prompt_parts(template: str | None = None, *, voice: bool = True) -> tuple[str, str]:
+    """Разделённый статический слой: `(1a_identity, 1c_household)` в роде голоса (SAM-78)."""
+    return personalize_parts(_render_template_in_voice_gender(template, voice=voice))
+
+
 def _system_prompt(template: str | None = None, *, voice: bool = True) -> str:
     """Промпт в роде голоса (SAM-78): self_config voice_gender; по умолчанию - главного агента, из текущего снимка
     души: правка раздела доходит до следующего хода."""
-    from .self_config import get_instance
-    template = system_prompt_template(voice=voice) if template is None else template
-    gender = get_instance().get("voice_gender", _identity.DEFAULT_GENDER)
-    try:
-        prompt = _identity.render(template, gender)
-    except ValueError as e:
-        print(f"[Identity] {e}; беру {_identity.DEFAULT_GENDER}")
-        prompt = _identity.render(template, _identity.DEFAULT_GENDER)
-    return personalize(prompt)   # имена и личные инструкции из data/SAM.md, как ~/.claude/CLAUDE.md
+    return personalize(_render_template_in_voice_gender(template, voice=voice))   # имена и личные инструкции из data/SAM.md, как ~/.claude/CLAUDE.md
 
 # SAM-40: WORKER_SYSTEM вынесен в gateway/prompts/worker.py
 from .prompts import WORKER_SYSTEM as _WORKER_SYSTEM  # noqa: E402
@@ -3435,6 +3447,54 @@ def _save_session_board(session_id: str, board) -> bool:
     return bool(board.save(_context_api.board_path_for(BOARDS_DIR, session_id)))
 
 
+def _live_static_prefix_for_session(session_id: str) -> dict[str, Any]:
+    from .prompts import GUARD_INLINE_RULES, GUARD_SECRET_RULES
+
+    identity_prompt, household_prompt = _system_prompt_parts(voice=_is_voice_session(session_id))
+    rules = [
+        GUARD_SECRET_RULES,
+        *([GUARD_INLINE_RULES] if _guard_module.guard_inline() else []),
+    ]
+    device_line = (
+        f"Устройство сессии (инициатор, дефолт для spawn_agent): {session_id}"
+        if session_id != "default" else ""
+    )
+    infra_prompt = "\n\n".join(x for x in (_skills_index_block().strip(), device_line) if x)
+    return {
+        "identity": identity_prompt,
+        "rules": rules,
+        "household": household_prompt,
+        "infra": infra_prompt,
+        "tools": _build_tools_schema(MAIN_TOOL_NAMES),
+    }
+
+
+def _resolve_session_static_prefix(
+    session_id: str, live_prefix: dict[str, Any], dry_run: bool = False
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    from memory import resolve_static_prefix
+
+    frozen = context_snapshot_store.get_frozen_prefix(session_id)
+    threshold = int(_self_cfg.get("context_prefix_refresh_kv_pct", 50))
+    kv_hit = context_snapshot_store.estimate_last_kv_hit_pct(session_id)
+    active, status, should_persist = resolve_static_prefix(
+        live_prefix,
+        frozen,
+        kv_hit_pct=kv_hit,
+        refresh_threshold_pct=threshold,
+        force_refresh=False,
+    )
+    if should_persist and not dry_run:
+        context_snapshot_store.set_frozen_prefix(session_id, active)
+    return active, status
+
+
+def _get_prefix_status_for_inspector(session_id: str) -> dict[str, Any]:
+    live_prefix = _live_static_prefix_for_session(session_id)
+    _, status = _resolve_session_static_prefix(session_id, live_prefix, dry_run=True)
+    return status
+
+
 def _build_context_input_for_inspector(session_id: str, board, thread_docs: list[dict]):
     """Dry-run сборка `ContextInput` для инспектора без вызова LLM и без мутации состояния."""
     return _runner_module.build_context_input(
@@ -3446,6 +3506,7 @@ def _build_context_input_for_inspector(session_id: str, board, thread_docs: list
         _current_llm or {},
         archive="",
         board=board,
+        dry_run=True,
     )
 
 
@@ -3469,6 +3530,7 @@ context_api_deps = _context_api.ContextApiDeps(
     build_context_input=_build_context_input_for_inspector,
     trigger_compress=_trigger_context_compress,
     live_buckets=_compression_module.live_bucket_matrix,
+    get_prefix_status=_get_prefix_status_for_inspector,
 )
 
 
@@ -3494,8 +3556,12 @@ def record_context_snapshot(
 
 def _on_context_bus_event(event_type: str, data: dict) -> None:
     if event_type == "context_compressed" and isinstance(data, dict) and data.get("session"):
+        sid = str(data["session"])
+        summaries = data.get("summaries") or []
+        if any(isinstance(s, dict) and int(s.get("level") or 0) >= 3 for s in summaries):
+            context_snapshot_store.clear_frozen_prefix(sid)
         record_context_snapshot(
-            str(data["session"]),
+            sid,
             actor="compressor",
             action="compress",
             summary=str(data.get("summary") or f"compressed total={data.get('total_msgs', '?')}"),
@@ -3512,6 +3578,7 @@ except Exception as _restore_err:
 
 
 def _get_runner_deps(session_id: str = "default") -> _runner_module.RunnerDeps:
+    identity_prompt, household_prompt = _system_prompt_parts(voice=_is_voice_session(session_id))
     return _runner_module.RunnerDeps(
         event_bus=event_bus,
         get_best_llm=lambda: get_best_llm(task="turn"),   # ADR-022: главный ход может вести ACP-агент
@@ -3520,7 +3587,11 @@ def _get_runner_deps(session_id: str = "default") -> _runner_module.RunnerDeps:
         get_archive_context=archive_context,
         guard_check=_guard_check,
         agent_loop=_agent_loop,
-        system_prompt=_with_skills(_system_prompt(voice=_is_voice_session(session_id))),
+        system_prompt=identity_prompt,
+        household_prompt=household_prompt,
+        infra_prompt=_skills_index_block(),
+        tools_schema=_build_tools_schema(MAIN_TOOL_NAMES),
+        resolve_prefix=_resolve_session_static_prefix,
         guard_inline=_guard_module.guard_inline(),
         main_tool_names=MAIN_TOOL_NAMES,
         speech_of=_transparent_speech,   # весь ответ без рассуждения и мета-блоков (ADR-003)
@@ -3595,6 +3666,7 @@ def _voice_runner_deps(who: str | None = None, session: str | None = None):
     # Свой промпт: «tool call в каждом ответе» общего на одном вызове глушил речь (prompts/voice.py)
     from .prompts.voice import voice_prompt_template
     return dataclasses.replace(_get_runner_deps(), system_prompt=_system_prompt(voice_prompt_template()),
+                               household_prompt="", infra_prompt="", resolve_prefix=None,
                                get_best_llm=lambda: get_best_llm(task=_voice_task(session)),
                                history_speech_only=False, history_speakers=True, get_rag_pair=_rag_pair)
 

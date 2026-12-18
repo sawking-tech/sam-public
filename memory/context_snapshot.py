@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import sqlite3
 import threading
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_TRAIL_DEPTH = 10
+DEFAULT_PREFIX_REFRESH_KV_PCT = 50
 BUSY_TIMEOUT_MS = 5000
 
 _SCHEMA = """
@@ -46,6 +48,11 @@ CREATE TABLE IF NOT EXISTS context_deltas (
     UNIQUE (session_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_context_deltas_sess_seq ON context_deltas (session_id, seq ASC);
+CREATE TABLE IF NOT EXISTS context_static_prefixes (
+    session_id         TEXT PRIMARY KEY,
+    frozen_prefix_json TEXT NOT NULL DEFAULT '',
+    updated_at         TEXT NOT NULL DEFAULT ''
+);
 """
 
 _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -65,6 +72,92 @@ _DELTA_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def compute_static_prefix_hash(prefix: dict[str, Any]) -> str:
+    """Стабильный 12-символьный хэш статического префикса (`1a..1e`)."""
+    canonical = {
+        "identity": str(prefix.get("identity") or ""),
+        "rules": [str(r) for r in (prefix.get("rules") or ())],
+        "household": str(prefix.get("household") or ""),
+        "infra": str(prefix.get("infra") or ""),
+        "tools": list(prefix.get("tools") or ()),
+    }
+    raw = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _prefix_match_pct(prev_text: str, curr_text: str) -> float | None:
+    if not prev_text or not curr_text:
+        return None
+    limit = min(len(prev_text), len(curr_text))
+    matched = limit
+    for i in range(limit):
+        if prev_text[i] != curr_text[i]:
+            matched = i
+            break
+    return round((matched / max(1, len(curr_text))) * 100.0, 1)
+
+
+def resolve_static_prefix(
+    live_prefix: dict[str, Any],
+    frozen_prefix: dict[str, Any] | None,
+    *,
+    kv_hit_pct: float | None = None,
+    refresh_threshold_pct: int = DEFAULT_PREFIX_REFRESH_KV_PCT,
+    force_refresh: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """Вернуть `(active_prefix, status_dict, should_persist)` по политике заморозки префикса (ADR-MEM-004)."""
+    threshold = max(0, min(100, int(refresh_threshold_pct)))
+    live_hash = compute_static_prefix_hash(live_prefix)
+    frozen_hash = str((frozen_prefix or {}).get("hash") or "")
+    if frozen_prefix is not None and not frozen_hash:
+        frozen_hash = compute_static_prefix_hash(frozen_prefix)
+
+    in_kv_reset_window = kv_hit_pct is not None and float(kv_hit_pct) <= float(threshold)
+    should_refresh = frozen_prefix is None or bool(force_refresh) or (
+        frozen_hash != live_hash and in_kv_reset_window
+    )
+    if should_refresh:
+        if force_refresh:
+            reason = "manual_refresh"
+        elif frozen_prefix is None:
+            reason = "initial_freeze"
+        else:
+            reason = "kv_reset_window"
+        active = {
+            "identity": str(live_prefix.get("identity") or ""),
+            "rules": [str(r) for r in (live_prefix.get("rules") or ())],
+            "household": str(live_prefix.get("household") or ""),
+            "infra": str(live_prefix.get("infra") or ""),
+            "tools": copy.deepcopy(list(live_prefix.get("tools") or ())),
+            "hash": live_hash,
+            "frozen_at": _now_iso(),
+        }
+        status = {
+            "state": "fresh",
+            "stale": False,
+            "frozen_hash": live_hash,
+            "live_hash": live_hash,
+            "frozen_at": active["frozen_at"],
+            "reason": reason,
+            "threshold_pct": threshold,
+            "kv_hit_pct": kv_hit_pct,
+        }
+        return active, status, (frozen_prefix is None or frozen_hash != live_hash or bool(force_refresh))
+
+    stale = frozen_hash != live_hash
+    status = {
+        "state": "frozen_pending_update" if stale else "frozen_synced",
+        "stale": stale,
+        "frozen_hash": frozen_hash,
+        "live_hash": live_hash,
+        "frozen_at": str((frozen_prefix or {}).get("frozen_at") or ""),
+        "reason": "kv_above_threshold" if stale else "unchanged",
+        "threshold_pct": threshold,
+        "kv_hit_pct": kv_hit_pct,
+    }
+    return dict(frozen_prefix or {}), status, False
 
 
 def _slot_map(slots: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -274,6 +367,7 @@ def _summarize_delta(action: str, delta: dict[str, Any]) -> str:
     return f"{action}: {tail}" if action else tail
 
 
+# TODO(kv-provider-usage-telemetry): store provider prompt_tokens/cached_tokens/model per snapshot for 1:1 KV-cache audit and cold-routing detection.
 class ContextSnapshotStore:
     """Хранилище базового снимка контекста + шлейфа до N дельт в SQLite."""
 
@@ -566,10 +660,60 @@ class ContextSnapshotStore:
             try:
                 self._conn.execute("DELETE FROM context_deltas WHERE session_id = ?", (sid,))
                 self._conn.execute("DELETE FROM context_snapshots WHERE session_id = ?", (sid,))
+                self._conn.execute("DELETE FROM context_static_prefixes WHERE session_id = ?", (sid,))
                 self._conn.execute("COMMIT")
             except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def get_frozen_prefix(self, session_id: str) -> dict[str, Any] | None:
+        """Вернуть замороженный статический префикс (`1a..1e`) сессии или `None`."""
+        sid = (session_id or "default").strip() or "default"
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT frozen_prefix_json FROM context_static_prefixes WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+        if row is None or not str(row["frozen_prefix_json"] or "").strip():
+            return None
+        try:
+            data = json.loads(row["frozen_prefix_json"])
+            return data if isinstance(data, dict) else None
+        except json.JSONDecodeError:
+            return None
+
+    def set_frozen_prefix(self, session_id: str, prefix: dict[str, Any]) -> None:
+        """Сохранить замороженный статический префикс (`1a..1e`) сессии."""
+        sid = (session_id or "default").strip() or "default"
+        payload = json.dumps(prefix, ensure_ascii=False, separators=(",", ":"))
+        now = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO context_static_prefixes (session_id, frozen_prefix_json, updated_at) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(session_id) DO UPDATE SET frozen_prefix_json = excluded.frozen_prefix_json, "
+                "updated_at = excluded.updated_at",
+                (sid, payload, now),
+            )
+
+    def clear_frozen_prefix(self, session_id: str) -> bool:
+        """Снять замороженный префикс сессии (окно обновления после `/clear`, `B3` или ручного сброса)."""
+        sid = (session_id or "default").strip() or "default"
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM context_static_prefixes WHERE session_id = ?", (sid,))
+            return cur.rowcount > 0
+
+    def estimate_last_kv_hit_pct(self, session_id: str) -> float | None:
+        """Оценить долю совпадения прошлого перехода `prev_prompt -> curr_prompt` (%)."""
+        sid = (session_id or "default").strip() or "default"
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT prev_prompt, curr_prompt FROM context_snapshots WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+        if row is None:
+            return None
+        return _prefix_match_pct(str(row["prev_prompt"] or ""), str(row["curr_prompt"] or ""))
 
     def get_kv_baseline(self, session_id: str, current_prompt_text: str) -> tuple[str | None, str, int]:
         """Вернуть (baseline_text, source, seq) для реального 1-в-1 сравнения KV-префикса."""

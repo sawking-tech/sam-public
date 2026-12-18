@@ -41,6 +41,7 @@ DEFAULTS: dict[str, Any] = {
     "context_b3_max": 5,                 # потолок архивных сводок B3
     "context_evict_pct": 60,             # доля сброса переполненного бакета (%)
     "context_trail_depth": 10,           # число хранимых дельт в шлейфе Base + N
+    "context_prefix_refresh_kv_pct": 50, # окно обновления замороженного статического префикса при падении KV (%)
 }
 
 # Ключи с перечнем допустимых значений
@@ -60,6 +61,7 @@ LIMITS: dict[str, tuple[float, float]] = {
     "context_b3_max": (1, 20),
     "context_evict_pct": (20, 90),
     "context_trail_depth": (1, 30),
+    "context_prefix_refresh_kv_pct": (0, 100),
 }
 
 INT_KEYS = {
@@ -70,6 +72,7 @@ INT_KEYS = {
     "context_b3_max",
     "context_evict_pct",
     "context_trail_depth",
+    "context_prefix_refresh_kv_pct",
 }
 BOOLEAN_KEYS = {"tts_enabled", "tts_announce_chat", "plan_critic_enabled", "response_critic_enabled", "debug_mode"}
 

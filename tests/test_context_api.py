@@ -160,7 +160,7 @@ def test_context_frame_dry_run_and_board_lifecycle_with_pin_markers(tmp_path: Pa
     assert f1["frame"]["board"]["pin_bottom"][0]["ttl_turns"] == 2
     assert f2["frame"]["board"]["pin_bottom"][0]["ttl_turns"] == 2
     assert [s["key"] for s in f2["frame"]["sections"]] == [
-        "1a_identity", "1b_rules", "1c_household", "1d_infra",
+        "1a_identity", "1b_rules", "1c_household", "1d_infra", "1e_tools",
         "2_pinned", "3_summaries", "4_thread",
         "5_board_blobs", "5b_tool_activity", "6_associations", "6b_pinned_bottom", "7_turn_context",
     ]
@@ -293,7 +293,7 @@ def test_context_api_dynamic_kv_break_and_scoped_text_slice(tmp_path: Path) -> N
     kv2 = r2.json()["frame"]["kv_diff"]
     assert kv2["mode"] == "break"
     assert kv2["break_section"] == "5_board_blobs"
-    assert "L1 WorkingBoard" in kv2["curr_line_preview"]
+    assert ("<working_board>" in kv2["curr_line_preview"] or "L1 WorkingBoard" in kv2["curr_line_preview"])
 
     # Редактируем PIN_TOP -> KV-BREAK прыгает наверх прямо в 2_pinned на строку заголовка/тела!
     r3 = client.post(
@@ -355,3 +355,66 @@ def test_context_compare_endpoint(
         assert data["has_changes"] is True
         assert "alpha line" in data["before_text"]
         assert "beta line" in data["after_text"]
+
+
+def test_context_prefix_refresh_endpoint_and_clear_resets_frozen_prefix(tmp_path: Path) -> None:
+    from memory import ContextInput, resolve_static_prefix
+
+    app, deps, _, _ = _build_isolated_inspector(tmp_path)
+    live_prefix = {"identity": "SAM v2", "rules": ["r1"], "household": "home", "infra": "skills", "tools": []}
+    frozen_v1 = {"identity": "SAM v1", "rules": ["r1"], "household": "home", "infra": "skills", "tools": [], "hash": "old123"}
+    deps.snapshot_store.set_frozen_prefix("pfx", frozen_v1)
+
+    deps.get_prefix_status = lambda sid: resolve_static_prefix(
+        live_prefix, deps.snapshot_store.get_frozen_prefix(sid), kv_hit_pct=85.0, refresh_threshold_pct=50
+    )[1]
+    client = TestClient(app)
+
+    f_before = client.get("/sam/context/frame?session=pfx").json()
+    assert f_before["frame"]["prefix_freeze"]["stale"] is True
+
+    r_ref = client.post("/sam/context/prefix/refresh", json={"session_id": "pfx"})
+    assert r_ref.status_code == 200
+    assert deps.snapshot_store.get_frozen_prefix("pfx") is None
+    assert r_ref.json()["frame"]["prefix_freeze"]["stale"] is False
+
+    deps.snapshot_store.set_frozen_prefix("pfx", frozen_v1)
+    assert client.post("/sam/context/clear", json={"session_id": "pfx", "mode": "thread"}).status_code == 200
+    assert deps.snapshot_store.get_frozen_prefix("pfx") is None
+
+
+@pytest.mark.parametrize("session_id", ["voice", "default"])
+def test_agent_live_static_prefix_matches_runner_and_inspector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_id: str,
+) -> None:
+    from gateway import agent as agent_mod, runner as runner_mod
+    from memory import ContextSnapshotStore, compute_static_prefix_hash
+
+    iso_store = ContextSnapshotStore(tmp_path / f"{session_id}.db")
+    monkeypatch.setattr(agent_mod, "context_snapshot_store", iso_store)
+
+    live = agent_mod._live_static_prefix_for_session(session_id)
+    assert live["identity"]
+    assert live["rules"]
+    assert live["infra"]
+    assert live["tools"]
+
+    status = agent_mod._get_prefix_status_for_inspector(session_id)
+    assert status["state"] == "fresh"
+    assert status["stale"] is False
+    assert status["live_hash"] == status["frozen_hash"]
+
+    deps = agent_mod._get_runner_deps(session_id)
+    parts = runner_mod.prompt_parts(deps, session_id, "hi", [], "", {}, own_work=True)
+    runner_prefix = {
+        "identity": parts.system_prompt,
+        "rules": list(parts.rules),
+        "household": parts.household,
+        "infra": parts.infra,
+        "tools": list(parts.tools),
+    }
+    assert compute_static_prefix_hash(live) == compute_static_prefix_hash(runner_prefix)
+
+
+# TODO(context-semantic-chunks-group-ops): cover group pin/ignore by stable chunk slug (<msg>.k / <slot>.k).
+# TODO(kv-provider-usage-telemetry): cover 1:1 provider cached_tokens comparison and cold-routing alert.

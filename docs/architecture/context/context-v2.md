@@ -159,8 +159,8 @@
 | Канон `PIN_TOP`/`PIN_BOTTOM`/`unpin` в голову `blobs` | `[x]` готово | `cortex/core/working_board.py`, `#86` |
 | База + до 10 дельт в SQLite и `/clear` (4 режима) | `[x]` готово | `memory/context_snapshot.py`, `#86` |
 | Dry-run инспектор `/context`, API и UI на CM6 (включая `tool_calls`) | `[x]` готово | `gateway/context_api.py`, `gateway/static/context/`, `#86` |
-| Разделение `1a..1d`, русский `1b`, XML-теги, `tools=[...]`, заморозка статики | `[ ]` в работе | `split-static-1a-1d-and-native-tools` |
-| Прямое RO-чтение файлов у главной SAM без спавна воркера | `[ ]` в очереди | `main-agent-readonly-file-tools` |
+| Разделение `1a..1d`, русский `1b`, XML-теги, `tools=[...]`, заморозка статики | `[x]` готово | `split-static-1a-1d-and-native-tools` |
+| Прямое RO-чтение файлов у главной SAM без спавна воркера | `[ ]` в работе | `main-agent-readonly-file-tools` |
 | Сводки вне `LIMIT 30`, анти-лавина в `B3`, без `ВАЖНО:`, `#slug`-теги и диапазон в архиве | `[ ]` в очереди | `compression-burst-guard` |
 | Короткий `[4]` vs авто-blob в `[5]`, `5b_tool_activity`, `ORDER BY ts, rowid`, сжатый `own_work` | `[ ]` в очереди | `thread-tool-activity-split` |
 | Инструмент `context_board` для LLM + инструкция механики в `SAM.md` | `[ ]` в очереди | `context-llm-tools-and-prompt` |

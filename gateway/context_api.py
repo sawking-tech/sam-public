@@ -43,6 +43,7 @@ SETTINGS_KEYS: tuple[str, ...] = (
     "context_b3_max",
     "context_evict_pct",
     "context_trail_depth",
+    "context_prefix_refresh_kv_pct",
 )
 
 _WS_WATCHED_EVENTS = frozenset({
@@ -83,6 +84,7 @@ class ContextApiDeps:
     build_context_input: Callable[[str, WorkingBoard | None, list[dict]], ContextInput]
     trigger_compress: Callable[[str, bool], Awaitable[str]]
     live_buckets: Callable[[], list[dict[str, Any]]] | None = None
+    get_prefix_status: Callable[[str], dict[str, Any]] | None = None
     ws_limit: int = 20
 
 
@@ -116,6 +118,10 @@ class ThreadActionBody(BaseModel):
 class ClearContextBody(BaseModel):
     session_id: str = "default"
     mode: str = "soft"
+
+
+class PrefixRefreshBody(BaseModel):
+    session_id: str = "default"
 
 
 class SettingsUpdateBody(BaseModel):
@@ -226,6 +232,17 @@ def build_dry_run_frame(deps: ContextApiDeps, session_id: str) -> dict[str, Any]
         baseline_seq=base_seq,
     )
     frame["ghost_blocks"] = _build_ghost_blocks(deps, sid, frame)
+    frame["prefix_freeze"] = (
+        deps.get_prefix_status(sid)
+        if deps.get_prefix_status is not None
+        else {
+            "state": "fresh",
+            "stale": False,
+            "frozen_hash": (frame.get("totals") or {}).get("prefix_hash", ""),
+            "live_hash": (frame.get("totals") or {}).get("prefix_hash", ""),
+            "threshold_pct": settings["context_prefix_refresh_kv_pct"],
+        }
+    )
     trail = deps.snapshot_store.list_trail(sid)
     return {
         "ok": True,
@@ -750,6 +767,8 @@ def make_router(deps: ContextApiDeps) -> APIRouter:
                 deps.save_board(sid, board)
                 deps.snapshot_store.clear_session(sid, drop_all=True)
 
+            if mode in ("thread", "soft", "all"):
+                deps.snapshot_store.clear_frozen_prefix(sid)
             if mode != "all":
                 record_session_snapshot(deps, sid, actor="human", action=f"clear.{mode}", summary=f"/clear {mode}")
             after = build_dry_run_frame(deps, sid)
@@ -757,6 +776,20 @@ def make_router(deps: ContextApiDeps) -> APIRouter:
 
         res = await asyncio.to_thread(_apply)
         _emit_context_updated(deps, sid, f"clear.{mode}")
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+    @router.post("/sam/context/prefix/refresh")
+    async def context_prefix_refresh(body: PrefixRefreshBody):
+        sid = safe_session_id(body.session_id)
+
+        def _apply() -> dict[str, Any]:
+            deps.snapshot_store.clear_frozen_prefix(sid)
+            record_session_snapshot(deps, sid, actor="human", action="prefix.refresh", summary="обновлён статический префикс")
+            after = build_dry_run_frame(deps, sid)
+            return {**after, "action": "prefix.refresh"}
+
+        res = await asyncio.to_thread(_apply)
+        _emit_context_updated(deps, sid, "prefix.refresh")
         return JSONResponse(res, headers={"Cache-Control": "no-store"})
 
     @router.get("/sam/context/settings")

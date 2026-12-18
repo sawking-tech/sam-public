@@ -28,6 +28,7 @@
       </span>
       <span id="restored-badge" class="ctx-pill ctx-pill-ice" hidden title="Контекст восстановлен из SQLite-снимка прошлого запуска">снимок</span>
       <span id="kv-status-badge" class="ctx-pill ctx-pill-mono" title="Точное 1-в-1 совпадение с прошлым запросом/снимком">KV: —</span>
+      <button id="btn-prefix-refresh" class="ctx-btn ctx-btn-xs ctx-btn-amber" type="button" hidden title="Статика 1a..1e изменена, но заморожена до падения KV или ручного обновления" aria-label="Обновить замороженный статический префикс"><span class="ctx-btn-ico" aria-hidden="true">🔒</span><span class="ctx-btn-lbl">префикс заморожен · обновить</span></button>
       <div class="ctx-meter" title="Оценка заполнения окна контекста">
       <span id="tokens-text" class="mono">0 / 32 000 ток</span>
       <div class="ctx-mini-bar"><div id="tokens-fill" class="ctx-bar-fill"></div></div>

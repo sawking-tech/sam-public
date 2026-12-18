@@ -25,10 +25,10 @@ SECTION_BREAK = "\n\n"
 SPEECH_PART = "SPEECH"   # речь и тон раздельно: промпт ведущего (prompts/lead.py) берёт тон, а говорит командой say
 
 MAIN_ORDER = ("IDENTITY", "DOING", "CHARACTER", SPEECH_PART, "HEARING", "TIME_RULES", "NO_LIES", "NO_INVENTED_CONTENT",
-              "TOOLS", "WHEN_WHAT", "TASK_NAMING", "ORAL_SPEECH")
+              "WHEN_WHAT", "TASK_NAMING", "ORAL_SPEECH")
 # Текстовый чат (workpc, монитор, API): без голосовых порогов длины и транслитерации в кириллицу
 TEXT_ORDER = ("IDENTITY", "DOING", "CHARACTER", "TONE", "TEXT_CHAT", "TIME_RULES", "NO_LIES", "NO_INVENTED_CONTENT",
-              "TOOLS", "WHEN_WHAT", "TASK_NAMING")
+              "WHEN_WHAT", "TASK_NAMING")
 # Разделы, которые модуль отдавал константами
 _SECTIONS = frozenset({"IDENTITY", "DOING", "CHARACTER", "HEARD", "TONE", "HEARING", "TIME_RULES", "NO_LIES",
                        "NO_INVENTED_CONTENT", "TOOLS", "WHEN_WHAT", "TASK_NAMING", "ORAL_SPEECH", "TEXT_CHAT"})

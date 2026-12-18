@@ -116,9 +116,11 @@ def test_skill_index_goes_to_main_and_worker_not_voice(monkeypatch, tmp_path):
     from gateway import agent
     _write(tmp_path, "text-edit", TEXT_EDIT)
     monkeypatch.setattr(agent, "_skills_index", skills.load_index(tmp_path))
-    assert "text-edit" in agent._get_runner_deps().system_prompt
+    deps = agent._get_runner_deps()
+    assert "text-edit" in deps.infra_prompt and "text-edit" not in deps.system_prompt
     assert "text-edit" in agent._get_worker_deps().worker_system
-    assert "text-edit" not in agent._voice_runner_deps().system_prompt
+    voice_deps = agent._voice_runner_deps()
+    assert "text-edit" not in voice_deps.system_prompt and "text-edit" not in voice_deps.infra_prompt
 
 
 def test_stand_and_shared_personal_skills(tmp_path, monkeypatch):

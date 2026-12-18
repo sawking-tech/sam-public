@@ -31,6 +31,7 @@ DEFAULT_SHARED = "plan-and-iterate,code-review"   # личные скиллы Cl
 SKILL_FILE = "SKILL.md"
 FRONTMATTER = "---"
 DESCRIPTION_LIMIT = 1536    # как у Claude Code: description + when_to_use в оглавлении
+MAX_INDEX_DESC_CHARS = 120  # компактный однострочный анонс скилла в 1d_infra (полный текст - через load_skill)
 TRUE_WORDS = {"true", "yes", "on", "1"}
 INDEX_HEADER = "Скиллы - инструкции на задачу. Подходит задача - вызови load_skill(name) и действуй по телу:"
 
@@ -114,10 +115,20 @@ def load_all(allow: set[str] | None = None, root: Path = SKILLS_DIR,
     return out
 
 
+def _compact_index_desc(description: str, max_chars: int = MAX_INDEX_DESC_CHARS) -> str:
+    flat = " ".join((description or "").split())
+    if len(flat) <= max_chars:
+        return flat
+    cut = flat[: max_chars - 1].rsplit(" ", 1)[0].rstrip(",;:-")
+    if len(cut) < max_chars // 2:
+        cut = flat[: max_chars - 1].rstrip()
+    return cut + "…"
+
+
 def render_index(index: list[Skill]) -> str:
     if not index:
         return ""
-    return "\n".join([INDEX_HEADER] + [f"- {s.name}: {s.description[:DESCRIPTION_LIMIT]}" for s in index])
+    return "\n".join([INDEX_HEADER] + [f"- {s.name}: {_compact_index_desc(s.description)}" for s in index])
 
 
 def load_skill_impl(params: dict, index: list[Skill]) -> str:

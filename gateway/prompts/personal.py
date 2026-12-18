@@ -60,8 +60,17 @@ def instructions_block(text: str) -> str:
     return SECTION_BREAK + HEADER + "\n" + text if text else ""
 
 
-def personalize(prompt: str) -> str:
-    """Подстановки общего промпта, состав дома и личные инструкции в конце."""
+def personalize_parts(prompt: str) -> tuple[str, str]:
+    """Разделить промпт на основу с подстановками (`1a_identity`) и домашний/личный слой (`1c_household`)."""
     layer = read_personal()
-    home = _household()
-    return fill(prompt, values(layer)) + (SECTION_BREAK + home if home else "") + instructions_block(layer.body)
+    base = fill(prompt, values(layer))
+    home = _household().strip()
+    personal_body = instructions_block(layer.body).strip()
+    household_parts = [p for p in (home, personal_body) if p]
+    return base, SECTION_BREAK.join(household_parts)
+
+
+def personalize(prompt: str) -> str:
+    """Подстановки общего промпта, состав дома и личные инструкции в конце (обратная совместимость)."""
+    base, household = personalize_parts(prompt)
+    return base + (SECTION_BREAK + household if household else "")

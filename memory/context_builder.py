@@ -56,11 +56,12 @@ class ContextBlock:
 class ContextInput:
     """Входные данные для сборки контекста хода (источник треда абстрагирован от БД)."""
 
-    # Кэшируемая статика [1a..1d]
+    # Кэшируемая статика [1a..1e]
     identity: str = ""
     rules: tuple[str, ...] = ()
     household: str = ""
     infra: str = ""
+    tools: tuple[dict[str, Any], ...] = ()
 
     # Рабочая доска (даёт [2] pinned и [5] blobs без дублирования)
     board: WorkingBoard | None = None
@@ -123,43 +124,79 @@ def memory_pressure_line(
     return f"[Память: {'; '.join(parts)}]"
 
 
+def _wrap_xml(tag: str, body: str) -> str:
+    """Обернуть непустую секцию контекста в канонический XML-тег без лишних пустых строк."""
+    return f"<{tag}>\n{body}\n</{tag}>"
+
+
+def format_native_tools(tools: Sequence[dict[str, Any]], *, max_desc_chars: int = 120) -> str:
+    """Детерминированный компактный рендер OpenAI `tools=[...]` для секции `1e_tools` инспектора."""
+    if not tools:
+        return ""
+    lines: list[str] = []
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+        props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+        req = {str(x) for x in (params.get("required") or []) if x}
+        sig_parts = [f"{p}*" if p in req else str(p) for p in props.keys()]
+        sig = ", ".join(sig_parts)
+        raw_desc = " ".join(str(fn.get("description") or "").split())
+        if len(raw_desc) > max_desc_chars:
+            cut = raw_desc[: max_desc_chars - 1].rsplit(" ", 1)[0].rstrip(",;:-")
+            if len(cut) < max_desc_chars // 2:
+                cut = raw_desc[: max_desc_chars - 1].rstrip()
+            short_desc = cut + "…"
+        else:
+            short_desc = raw_desc
+        lines.append(f"• {name}({sig}) - {short_desc}" if short_desc else f"• {name}({sig})")
+    if not lines:
+        return ""
+    return f'<tools count="{len(lines)}">\n' + "\n".join(lines) + "\n</tools>"
+
+
 def build_context_blocks(inp: ContextInput) -> list[ContextBlock]:
     """Собрать именованные блоки контекста в кэш-дружелюбном порядке."""
     blocks: list[ContextBlock] = []
 
     # ── [1a..1d] Кэшируемая статика ─────────────────────────────────────────
     if inp.identity.strip():
-        blocks.append(ContextBlock("1a_identity", "system", inp.identity.strip(), cacheable=True))
+        blocks.append(ContextBlock("1a_identity", "system", _wrap_xml("identity", inp.identity.strip()), cacheable=True))
     rules_text = "\n\n".join(r.strip() for r in inp.rules if r and r.strip())
     if rules_text:
-        blocks.append(ContextBlock("1b_rules", "system", rules_text, cacheable=True))
+        blocks.append(ContextBlock("1b_rules", "system", _wrap_xml("rules", rules_text), cacheable=True))
     if inp.household.strip():
-        blocks.append(ContextBlock("1c_household", "system", inp.household.strip(), cacheable=True))
+        blocks.append(ContextBlock("1c_household", "system", _wrap_xml("household", inp.household.strip()), cacheable=True))
     if inp.infra.strip():
-        blocks.append(ContextBlock("1d_infra", "system", inp.infra.strip(), cacheable=True))
+        blocks.append(ContextBlock("1d_infra", "system", _wrap_xml("infra", inp.infra.strip()), cacheable=True))
 
     # ── [2] Закреплённые слоты (PINNED) ─────────────────────────────────────
     if inp.board is not None:
         pinned = inp.board.render_pinned()
         if pinned:
-            blocks.append(ContextBlock("2_pinned", "system", pinned, cacheable=True))
+            blocks.append(ContextBlock("2_pinned", "system", _wrap_xml("pinned_top", pinned), cacheable=True))
 
     # ── [3] Сводки треда (или явный плейсхолдер режима) ─────────────────────
     if inp.thread_mode == MODE_ISOLATED_WORKFLOW:
         wf = f" ({inp.workflow_name})" if inp.workflow_name else ""
-        blocks.append(ContextBlock("3_summaries", "system", f"{PLACEHOLDER_OMITTED_WORKFLOW}{wf}", cacheable=True))
+        blocks.append(ContextBlock("3_summaries", "system", _wrap_xml("summaries", f"{PLACEHOLDER_OMITTED_WORKFLOW}{wf}"), cacheable=True))
     elif inp.thread_mode == MODE_MIRROR_FALLBACK:
-        blocks.append(ContextBlock("3_summaries", "system", PLACEHOLDER_UNAVAILABLE, cacheable=True))
+        blocks.append(ContextBlock("3_summaries", "system", _wrap_xml("summaries", PLACEHOLDER_UNAVAILABLE), cacheable=True))
     elif inp.summaries:
         joined = "\n---\n".join(s.strip() for s in inp.summaries if s and s.strip())
         if joined:
-            blocks.append(ContextBlock("3_summaries", "system", f"{SUMMARIES_HEADER}\n{joined}", cacheable=True))
+            blocks.append(ContextBlock("3_summaries", "system", _wrap_xml("summaries", f"{SUMMARIES_HEADER}\n{joined}"), cacheable=True))
 
     # ── [5] Рабочая доска (незакреплённые слоты + оглавление) ───────────────
     if inp.board is not None:
         blobs = inp.board.render_blobs()
         if blobs:
-            blocks.append(ContextBlock("5_board_blobs", "user", f"<working_board>\n{blobs}\n</working_board>", cacheable=False))
+            blocks.append(ContextBlock("5_board_blobs", "user", _wrap_xml("working_board", blobs), cacheable=False))
 
     # ── [5b] Компактная лента активности инструментов ──────────────────────
     act_lines = [line.strip() for line in inp.tool_activity if line and line.strip()]
@@ -168,7 +205,7 @@ def build_context_blocks(inp: ContextInput) -> list[ContextBlock]:
             ContextBlock(
                 "5b_tool_activity",
                 "user",
-                "<tool_activity>\n" + "\n".join(act_lines) + "\n</tool_activity>",
+                _wrap_xml("tool_activity", "\n".join(act_lines)),
                 cacheable=False,
             )
         )
@@ -182,14 +219,14 @@ def build_context_blocks(inp: ContextInput) -> list[ContextBlock]:
     if inp.tool_hints.strip():
         assoc_parts.append(inp.tool_hints.strip())
     if assoc_parts:
-        blocks.append(ContextBlock("6_associations", "user", "\n\n".join(assoc_parts), cacheable=False))
+        blocks.append(ContextBlock("6_associations", "user", _wrap_xml("associations", "\n\n".join(assoc_parts)), cacheable=False))
 
     # ── [6b] Горячий фокус внизу (PIN_BOTTOM, не сдвигает KV-кэш блоков 1..4) ─
     if inp.board is not None:
         pinned_bottom = inp.board.render_pinned_bottom()
         if pinned_bottom:
             blocks.append(
-                ContextBlock("6b_pinned_bottom", "user", f"<pinned_bottom>\n{pinned_bottom}\n</pinned_bottom>", cacheable=False)
+                ContextBlock("6b_pinned_bottom", "user", _wrap_xml("pinned_bottom", pinned_bottom), cacheable=False)
             )
 
     # ── [7] Контекст текущего хода ──────────────────────────────────────────
@@ -211,7 +248,7 @@ def build_context_blocks(inp: ContextInput) -> list[ContextBlock]:
     if inp.reasoning_instruction.strip():
         tail_parts.append(inp.reasoning_instruction.strip())
     if tail_parts:
-        blocks.append(ContextBlock("7_turn_context", "user", "\n\n".join(tail_parts), cacheable=False))
+        blocks.append(ContextBlock("7_turn_context", "user", _wrap_xml("turn_context", "\n\n".join(tail_parts)), cacheable=False))
 
     return blocks
 
@@ -250,6 +287,7 @@ _SECTION_META: tuple[tuple[str, str, str, bool], ...] = (
     ("1b_rules", "[1b] Правила", "prefix", True),
     ("1c_household", "[1c] Дом", "prefix", True),
     ("1d_infra", "[1d] Инфраструктура", "prefix", True),
+    ("1e_tools", "[1e] Инструменты (tools=[...])", "prefix", True),
     ("2_pinned", "[2] PIN_TOP", "prefix", True),
     ("3_summaries", "[3] Сводки", "prefix", True),
     ("4_thread", "[4] Тред", "thread", True),
@@ -725,11 +763,16 @@ def inspect_context_frame(
     turn_lines = [_format_turn_for_inspect(m, call_names) for m in turns if isinstance(m, dict)]
     thread_text = "\n".join(turn_lines)
 
+    tools_text = format_native_tools(inp.tools)
     sections: list[dict[str, Any]] = []
     cacheable_tokens = 0
     dynamic_tokens = 0
     for key, label, group, is_cacheable in _SECTION_META:
-        if key == "4_thread":
+        if key == "1e_tools":
+            content = tools_text
+            chars = len(content)
+            tokens = estimate_tokens(content, chars_per_token)
+        elif key == "4_thread":
             content = thread_text
             chars = sum(len(ln) for ln in turn_lines)
             tokens = sum(estimate_tokens(ln, chars_per_token) for ln in turn_lines)
@@ -752,7 +795,10 @@ def inspect_context_frame(
             "content": content,
         })
 
-    prefix_joined = "\n\n".join(b.content for b in blocks if b.cacheable)
+    prefix_parts = [b.content for b in blocks if b.cacheable]
+    if tools_text:
+        prefix_parts.append(tools_text)
+    prefix_joined = "\n\n".join(prefix_parts)
     prefix_hash = hashlib.sha256(prefix_joined.encode("utf-8")).hexdigest()[:12]
 
     # Раскладка треда по бакетам B3..B0 + отметка щита Last N на хвосте B0

@@ -36,7 +36,7 @@ import {
   unifiedMergeView,
 } from "/static/vendor/cm6.bundle.js";
 
-const AUTO_COLLAPSE_KEYS = new Set(["1a_identity", "1b_rules", "1d_infra"]);
+const AUTO_COLLAPSE_KEYS = new Set(["1a_identity", "1b_rules", "1c_household", "1d_infra", "1e_tools"]);
 
 const SETTING_META = [
   { key: "context_window_tokens", label: "Окно контекста (токены)", min: 2048, max: 2000000, step: 1024 },
@@ -46,6 +46,7 @@ const SETTING_META = [
   { key: "context_b3_max", label: "Архив сводок B3 (макс. записей)", min: 1, max: 20, step: 1 },
   { key: "context_evict_pct", label: "Процент сброса при переполнении (%)", min: 20, max: 90, step: 5 },
   { key: "context_trail_depth", label: "Глубина шлейфа дельт", min: 1, max: 50, step: 1 },
+  { key: "context_prefix_refresh_kv_pct", label: "Порог обновления префикса по KV-кэшу (%)", min: 0, max: 100, step: 5 },
 ];
 
 const SESSION_STORAGE_KEY = "sam.context.session";
@@ -2034,6 +2035,15 @@ function renderToolbar() {
   const usedPct = Math.min(100, Number(totals.used_pct || 0));
   $("tokens-text").textContent = `${fmtNum(totalTok)} / ${fmtNum(limitTok)} ток (${usedPct}%)`;
 
+  const prefixBtn = $("btn-prefix-refresh");
+  if (prefixBtn) {
+    const pf = frame.prefix_freeze || {};
+    prefixBtn.hidden = !pf.stale;
+    if (pf.stale) {
+      prefixBtn.title = `Префикс ${pf.frozen_hash || "?"} заморожен; ожидает обновление ${pf.live_hash || "?"} (окно KV <= ${pf.threshold_pct ?? 50}% или клик)`;
+    }
+  }
+
   const fill = $("tokens-fill");
   fill.style.width = `${usedPct}%`;
   fill.setAttribute("data-level", usedPct >= 85 ? "hot" : usedPct >= 65 ? "warn" : "ok");
@@ -3137,6 +3147,23 @@ function wireUi() {
     requestConfirm("Запустить сжатие треда (B0 -> B1..B3)?", () => runThreadAction("compress", { session_id: state.session, force: false }))
   );
   $("btn-settings").addEventListener("click", openSettingsModal);
+  const prefixBtn = $("btn-prefix-refresh");
+  if (prefixBtn) {
+    prefixBtn.addEventListener("click", () =>
+      requestConfirm("Разморозить и применить свежий статический префикс (1a..1e, сбросит KV-кэш)?", async () => {
+        try {
+          const data = await apiJson("/sam/context/prefix/refresh", {
+            method: "POST",
+            body: JSON.stringify({ session_id: state.session }),
+          });
+          applyFramePayload(data);
+          toast("Статический префикс обновлён", "warn");
+        } catch (err) {
+          toast(`Ошибка обновления префикса: ${err.message}`, "error");
+        }
+      })
+    );
+  }
   $("btn-toggle-drawer").addEventListener("click", () => setDrawerOpen(!isDrawerOpen()));
 
   $("btn-compare").addEventListener("click", () => setCompareOpen(!state.compareOpen));

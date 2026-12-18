@@ -142,6 +142,11 @@ class RunnerDeps:
     get_board: Callable[[str], Any] | None = None
     # Коллбэк фиксации снимка/дельты после завершения хода (ContextSnapshotStore)
     on_context_snapshot: Callable[[str], Any] | None = None
+    # Разделённый статический слой и заморозка префикса [1a..1e] (ADR-MEM-004)
+    household_prompt: str = ""
+    infra_prompt: str = ""
+    tools_schema: list[dict[str, Any]] = field(default_factory=list)
+    resolve_prefix: Callable[[str, dict[str, Any], bool], tuple[dict[str, Any], dict[str, Any]]] | None = None
 
 
 # Старые tool-имена → новые agent-имена. Если в session history (Mongo)
@@ -273,6 +278,9 @@ class PromptParts:
     summaries: list[str]
     chat_turns: list[dict]
     message: str
+    household: str = ""
+    infra: str = ""
+    tools: tuple[dict[str, Any], ...] = ()
 
 
 def build_context_input(
@@ -284,15 +292,40 @@ def build_context_input(
     llm_config: dict | None,
     archive: str = "",
     board: Any = None,
+    *,
+    dry_run: bool = False,
 ) -> Any:
     """Собрать `ContextInput` (общий путь для `build_messages` и dry-run Инспектора контекста)."""
     from memory import ContextInput
 
     p = prompt_parts(deps, session_id, message, history, rag, llm_config or {}, own_work=True)
+    identity = p.system_prompt
+    rules = tuple(p.rules)
+    household = p.household
+    infra = p.infra
+    tools = p.tools
+    if deps.resolve_prefix is not None:
+        live_prefix = {
+            "identity": identity,
+            "rules": list(rules),
+            "household": household,
+            "infra": infra,
+            "tools": [dict(t) for t in tools],
+        }
+        active_prefix, _ = deps.resolve_prefix(session_id, live_prefix, dry_run)
+        identity = str(active_prefix.get("identity") or identity)
+        rules = tuple(str(r) for r in (active_prefix.get("rules") or rules))
+        household = str(active_prefix.get("household") or "")
+        infra = str(active_prefix.get("infra") or "")
+        tools = tuple(active_prefix.get("tools") or tools)
+
+    # TODO(context-input-shared-blocks): wire tool_activity, dialogue_notes, reasoning.INSTRUCTION into 7_turn_context.
     return ContextInput(
-        identity=p.system_prompt,
-        rules=tuple(p.rules),
-        infra=p.device_line,
+        identity=identity,
+        rules=rules,
+        household=household,
+        infra=infra,
+        tools=tools,
         board=board,
         summaries=tuple(p.summaries),
         chat_turns=p.chat_turns,
@@ -382,9 +415,10 @@ def prompt_parts(
         history, deps.session_break_threshold_sec, deps.utcnow(),
     )
     device_line = (
-        f"Устройство сессии (инициатор, дефолт для create_task): {session_id}"
+        f"Устройство сессии (инициатор, дефолт для spawn_agent): {session_id}"
         if session_id != "default" else ""
     )
+    infra = "\n\n".join(x for x in (deps.infra_prompt.strip(), device_line.strip()) if x)
 
     # Локальное время — чтобы агент мог корректно отвечать на "который час",
     # "сегодня", "вчера", "через 2 часа" итд.
@@ -440,6 +474,7 @@ def prompt_parts(
         system_prompt=deps.system_prompt, rules=rules, device_line=device_line, session_break=session_break or "",
         time_line=time_line, own_work=(deps.own_work() or "") if own_work else "", rag=rag or "",
         summaries=summary_parts, chat_turns=chat_turns, message=message,
+        household=deps.household_prompt.strip(), infra=infra, tools=tuple(deps.tools_schema),
     )
 
 

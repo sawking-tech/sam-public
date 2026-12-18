@@ -29,10 +29,13 @@ from .context_builder import (
     memory_pressure_line,
 )
 from .context_snapshot import (
+    DEFAULT_PREFIX_REFRESH_KV_PCT,
     DEFAULT_TRAIL_DEPTH,
     ContextSnapshotStore,
     apply_delta,
+    compute_static_prefix_hash,
     diff_states,
+    resolve_static_prefix,
 )
 from .context_journal import (
     DEFAULT_WINDOW_CHARS,
@@ -64,6 +67,7 @@ __all__ = [
     "ContextJournal",
     "ContextSnapshotStore",
     "ContextThreadRepo",
+    "DEFAULT_PREFIX_REFRESH_KV_PCT",
     "DEFAULT_TRAIL_DEPTH",
     "DEFAULT_WINDOW_CHARS",
     "DialogueNotesRepo",
@@ -88,6 +92,7 @@ __all__ = [
     "build_context_with_segments",
     "build_snapshot_state",
     "compute_kv_diff",
+    "compute_static_prefix_hash",
     "diff_states",
     "estimate_tokens",
     "extract_context_slice",
@@ -95,6 +100,7 @@ __all__ = [
     "ingest_to_board_or_inline",
     "inspect_context_frame",
     "memory_pressure_line",
+    "resolve_static_prefix",
     "split_semantic_blocks",
     "trim_sliding_window",
 ]

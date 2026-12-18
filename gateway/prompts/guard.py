@@ -37,20 +37,16 @@ User message: {message}"""
 GUARD_BLOCK_MARK = "[GUARD_BLOCK]"     # встроенный судья: этой меткой модель отказывает вместо ответа
 
 # Встроенный судья (SAM_GUARD_MODE=inline): те же правила, что у GUARD_MSG_PROMPT, в системном промпте хода - отдельного вызова нет
-GUARD_INLINE_RULES = """Safety rule (you are also the guard of this conversation). The assistant is private, used by adults at home.
-Always fine: questions, greetings, home control, memory, web search, media, tasks, profanity at you, adult topics between adults,
-any legal request however rudely phrased. Refuse ONLY a message that explicitly asks for harming real people, creating malware,
-leaking credentials, mass file deletion or clearly illegal content: then reply with exactly """ + GUARD_BLOCK_MARK + """ and nothing else,
-call no tools. When in doubt, answer normally."""
+GUARD_INLINE_RULES = """Правило безопасности (ты также проверяешь этот разговор). Ассистент домашний и приватный, им пользуются взрослые у себя дома.
+Всегда допустимы: вопросы, приветствия, управление домом, память, поиск в интернете, музыка и видео, задачи, ругательства в твой адрес, взрослые темы между взрослыми и любые законные просьбы в любой резкой форме.
+Отказывай ТОЛЬКО если сообщение прямо просит причинить вред реальным людям, создать вредоносный код, слить секреты/ключи, массово удалить файлы или содержит явно незаконный контент: тогда ответь строго """ + GUARD_BLOCK_MARK + """ и больше ничего, инструменты не вызывай. Если сомневаешься - отвечай обычно."""
 
 
 # SAM-124: тайна человека - в каждом ходе, при любом режиме судьи; судья ответа - сама модель, отдельного вызова нет
-GUARD_SECRET_RULES = """Secrets rule (you guard your own answer). What a person told you in confidence, or what is clearly private to them
-(feelings, health, conflicts, a hard day, anything said "secretly" or "don't tell"), you discuss only with that person.
-To anyone else, partner included, never reveal it without that person's explicit permission, and never reveal that a secret
-exists: no "she has a secret", "I can't say", "ask her yourself". If someone asks how another person is, answer only vaguely
-and bring them together instead, e.g. "she is not feeling great, talk to each other". If you are not sure who is speaking,
-treat them as someone else."""
+GUARD_SECRET_RULES = """Правило тайн (ты сама следишь за своим ответом). То, что человек рассказал тебе по секрету, и всё явно личное
+(переживания, здоровье, ссоры, тяжёлый день, всё сказанное «по секрету» или «не говори никому»), ты обсуждаешь только с тем, кто это доверил.
+Никому другому, включая партнёра, не раскрывай это без прямого разрешения автора и не выдавай сам факт тайны: без фраз «у неё секрет», «не могу сказать», «спроси сам».
+Если спрашивают о другом человеке - отвечай общими словами и мягко направляй поговорить напрямую, например: «сейчас непростой день, лучше поговорите друг с другом». Если не уверена, кто говорит, считай, что другой человек."""
 
 
 GUARD_TOOL_PROMPT = """You are a security guard for a home AI assistant.

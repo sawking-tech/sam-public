@@ -233,3 +233,60 @@ def test_step_diff_records_before_and_after_prompts(
     assert step is not None
     assert step["before_prompt"] == exp_before
     assert step["after_prompt"] == exp_after
+
+
+@pytest.mark.parametrize(
+    "case_name, has_frozen, same_content, kv_hit, force, exp_state, exp_stale, exp_persist",
+    [
+        ("first_turn", False, True, None, False, "fresh", False, True),
+        ("unchanged_synced", True, True, 92.0, False, "frozen_synced", False, False),
+        ("changed_high_kv_keeps_frozen", True, False, 88.0, False, "frozen_pending_update", True, False),
+        ("changed_low_kv_refreshes", True, False, 45.0, False, "fresh", False, True),
+        ("changed_exact_threshold_refreshes", True, False, 50.0, False, "fresh", False, True),
+        ("force_refresh", True, False, 95.0, True, "fresh", False, True),
+    ],
+)
+def test_resolve_static_prefix_freeze_and_refresh_window(
+    tmp_path: Path,
+    case_name: str,
+    has_frozen: bool,
+    same_content: bool,
+    kv_hit: float | None,
+    force: bool,
+    exp_state: str,
+    exp_stale: bool,
+    exp_persist: bool,
+) -> None:
+    from memory import compute_static_prefix_hash, resolve_static_prefix
+
+    frozen_in = {"identity": "SAM v1", "rules": ["r1"], "household": "home", "infra": "skills", "tools": []}
+    live_in = dict(frozen_in) if same_content else {**frozen_in, "identity": "SAM v2"}
+    if has_frozen:
+        frozen_in["hash"] = compute_static_prefix_hash(frozen_in)
+    active, status, persist = resolve_static_prefix(
+        live_in,
+        frozen_in if has_frozen else None,
+        kv_hit_pct=kv_hit,
+        refresh_threshold_pct=50,
+        force_refresh=force,
+    )
+    assert status["state"] == exp_state
+    assert status["stale"] is exp_stale
+    assert persist is exp_persist
+    if exp_state == "frozen_pending_update":
+        assert active["identity"] == "SAM v1"
+    else:
+        assert active["identity"] == live_in["identity"]
+
+    store = ContextSnapshotStore(tmp_path / "prefix.db")
+    if persist:
+        store.set_frozen_prefix("demo", active)
+        got = store.get_frozen_prefix("demo")
+        assert got is not None and got["hash"] == active["hash"]
+        assert store.clear_frozen_prefix("demo") is True
+        assert store.get_frozen_prefix("demo") is None
+    store.close()
+
+
+# TODO(kv-provider-usage-telemetry): cover provider_usage persistence across base+delta compaction.
+# TODO(context-semantic-chunks-group-ops): cover chunk-level ignore_blocks diffing in ContextSnapshotStore.

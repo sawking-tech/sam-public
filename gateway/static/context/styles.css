@@ -729,7 +729,8 @@
 .ctx-doc .cm-line.cm-sec-line.reg-1a_identity,
 .ctx-doc .cm-line.cm-sec-line.reg-1b_rules,
 .ctx-doc .cm-line.cm-sec-line.reg-1c_household,
-.ctx-doc .cm-line.cm-sec-line.reg-1d_infra {
+.ctx-doc .cm-line.cm-sec-line.reg-1d_infra,
+.ctx-doc .cm-line.cm-sec-line.reg-1e_tools {
   --sec-accent: var(--sec-1-accent);
   background-color: var(--sec-1-bg);
 }

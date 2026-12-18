@@ -286,6 +286,80 @@ def test_extract_context_slice_guards_and_filters() -> None:
     assert "offset=250&max_chars=200" in paged["text"]
 
 
+@pytest.mark.parametrize(
+    "block_name, open_tag, close_tag",
+    [
+        ("1a_identity", "<identity>", "</identity>"),
+        ("1b_rules", "<rules>", "</rules>"),
+        ("1c_household", "<household>", "</household>"),
+        ("1d_infra", "<infra>", "</infra>"),
+        ("2_pinned", "<pinned_top>", "</pinned_top>"),
+        ("3_summaries", "<summaries>", "</summaries>"),
+        ("5_board_blobs", "<working_board>", "</working_board>"),
+        ("5b_tool_activity", "<tool_activity>", "</tool_activity>"),
+        ("6_associations", "<associations>", "</associations>"),
+        ("6b_pinned_bottom", "<pinned_bottom>", "</pinned_bottom>"),
+        ("7_turn_context", "<turn_context>", "</turn_context>"),
+    ],
+)
+def test_all_sections_have_uniform_xml_wrappers(block_name: str, open_tag: str, close_tag: str) -> None:
+    board = WorkingBoard(max_chars=8_000)
+    board.pin_top("p", "pinned")
+    board.put("b", "blob")
+    board.pin_bottom("bot", "bottom")
+    blocks = {
+        b.name: b
+        for b in build_context_blocks(
+            ContextInput(
+                identity="Я SAM",
+                rules=("Правило",),
+                household="Дом",
+                infra="Скиллы",
+                board=board,
+                tool_activity=("call:list_memories()",),
+                summaries=("Сводка",),
+                rag="Факт",
+                message="Привет",
+            )
+        )
+    }
+    content = blocks[block_name].content
+    assert content.startswith(open_tag) and content.endswith(close_tag)
+
+
+def test_native_tools_section_renders_and_updates_prefix_hash() -> None:
+    tools_v1 = [
+        {
+            "type": "function",
+            "function": {
+                "name": "list_memories",
+                "description": "Поиск в памяти",
+                "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+            },
+        }
+    ]
+    tools_v2 = [
+        *tools_v1,
+        {
+            "type": "function",
+            "function": {
+                "name": "remember",
+                "description": "Сохранить факт",
+                "parameters": {"type": "object", "properties": {"fact": {"type": "string"}}, "required": ["fact"]},
+            },
+        },
+    ]
+    f1 = inspect_context_frame(ContextInput(identity="SAM", tools=tuple(tools_v1)))
+    f2 = inspect_context_frame(ContextInput(identity="SAM", tools=tuple(tools_v2)))
+    sec1 = next(s for s in f1["sections"] if s["key"] == "1e_tools")
+    sec2 = next(s for s in f2["sections"] if s["key"] == "1e_tools")
+    assert '<tools count="1">' in sec1["content"] and "list_memories(query*)" in sec1["content"]
+    assert '<tools count="2">' in sec2["content"] and "remember(fact*)" in sec2["content"]
+    assert f1["totals"]["prefix_hash"] != f2["totals"]["prefix_hash"]
+    msgs = build_context_messages(ContextInput(identity="SAM", tools=tuple(tools_v2), message="hi"))
+    assert "<tools count=" not in msgs[0]["content"]
+
+
 def test_inspect_context_frame_renders_openai_tool_calls_and_tool_names() -> None:
     chat_turns = [
         {"role": "user", "content": "прочти файл poem.md"},

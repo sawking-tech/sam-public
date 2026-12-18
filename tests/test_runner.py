@@ -95,7 +95,7 @@ def _skill_history(users_after: int) -> list[dict]:
 
 @pytest.mark.parametrize("session, history, rag, present, absent", [
     ("default", [], "", ["ROOT SYS", GUARD_SECRET_RULES], ["инициатор"]),
-    ("workpc", [], "", ["Устройство сессии (инициатор, дефолт для create_task): workpc"], []),
+    ("workpc", [], "", ["Устройство сессии (инициатор, дефолт для spawn_agent): workpc"], []),
     ("s", [], "факт1\nфакт2", ["Из памяти (используй активно):\nфакт1\nфакт2"], []),
     ("s", [{"role": "summary", "content": "обсуждали кофе", "time_range": "10:00-11:00"}], "",
      ["[Сводка B1 | 10:00-11:00] обсуждали кофе"], []),
@@ -107,7 +107,7 @@ async def test_system_prompt_carries_device_memory_summary_and_skill(session, hi
     deps = runner_deps(said("Ок."), history=history, rag=rag)
     await runner.run_turn(deps, "дальше", device_id=session)
     req = _first_request(deps)
-    assert req[0]["content"].startswith("ROOT SYS")
+    assert req[0]["content"].startswith("<identity>\nROOT SYS")
     if history and history[0].get("role") == "summary":
         # Сводка должна жить инлайн в треде (для KV-кэша), а не в system-промпте
         assert "обсуждали кофе" not in req[0]["content"]
@@ -142,7 +142,7 @@ async def test_history_turns_reach_model_once_and_clean(fields, history, message
     await runner.run_turn(deps, message, device_id="s")
     tail = [m["content"] for m in _first_request(deps)[1:]]
     assert tail[:-1] == chat[:-1]
-    assert tail[-1].endswith(chat[-1])
+    assert tail[-1].endswith(f"{chat[-1]}\n</turn_context>")
 
 
 async def test_harmony_history_gives_past_calls_as_text():
