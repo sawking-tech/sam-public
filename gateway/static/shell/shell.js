@@ -157,9 +157,10 @@
   function openPanel(o) {
     const opts = o || {};
     setSide(opts.side);
-    if (opts.tab && !opts.node && !opts.tabs && !opts.src && opts.srcdoc === undefined && byDefault.node.select) {
-      if (current) closePanel(true);                    // вкладка панели по умолчанию
-      byDefault.node.select(opts.tab);
+    const hasCustom = Boolean(opts.node || opts.tabs || opts.src || opts.srcdoc !== undefined);
+    if (!hasCustom) {
+      if (current) closePanel(true);
+      if (opts.tab && byDefault.node && byDefault.node.select) byDefault.node.select(opts.tab);
       show(byDefault.title, byDefault.node);
       if (typeof setNav === "function" && !document.body.classList.contains("wide")) setNav(true);
       return;

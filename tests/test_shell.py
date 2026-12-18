@@ -140,7 +140,76 @@ def test_pages_take_fonts_from_the_shell_not_a_cdn(page):
         assert f'url("fonts/{face}.woff2")' in css and (SHELL / "fonts" / f"{face}.woff2").stat().st_size > 1000
 
 
-STATIC_PAGES = ("monitor.html", "apps_panel.html", "presence.html", "app_view.html", "app_stub.html")
+STATIC_PAGES = ("monitor.html", "apps_panel.html", "presence.html", "app_view.html", "app_stub.html", "logs.html")
+
+
+@pytest.mark.skipif(NODE is None, reason="нет node")
+def test_open_panel_without_args_opens_default_panel_without_undefined_iframe():
+    script = """
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync(process.argv[1], "utf8");
+const created = [];
+const makeEl = (tag, attrs) => {
+  const el = {
+    tagName: String(tag).toUpperCase(),
+    attrs: Object.assign({}, attrs || {}),
+    children: [],
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    style: { setProperty() {} },
+    dataset: {},
+    hidden: false,
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    append(...kids) { this.children.push(...kids); },
+    replaceChildren(...kids) { this.children = [...kids]; },
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    focus() {},
+  };
+  created.push(el);
+  return el;
+};
+const sideTheme = makeEl("button", { id: "side-theme" });
+const sideClose = makeEl("button", { id: "side-close" });
+const byId = { "side-theme": sideTheme, "side-close": sideClose };
+let navOpened = 0;
+const body = { firstChild: null, classList: { contains() { return false; } }, append() {} };
+const document = {
+  currentScript: { dataset: { page: "logs" }, src: "http://localhost:8000/static/shell/shell.js" },
+  documentElement: { classList: { add() {}, remove() {} }, style: { setProperty() {} }, getAttribute() { return "dark"; } },
+  head: { append() {} },
+  body,
+  activeElement: null,
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  getElementById(id) { return byId[id] || created.find((e) => e.attrs.id === id) || null; },
+  createElement(tag) { return makeEl(tag); },
+};
+const sandbox = {
+  window: {},
+  document,
+  location: { protocol: "http:", hostname: "localhost" },
+  URL,
+  MutationObserver: function () { return { observe() {} }; },
+  requestAnimationFrame() {},
+  addEventListener() {},
+  setNav: () => { navOpened += 1; },
+};
+sandbox.window = sandbox;
+vm.runInNewContext(code, sandbox);
+const navNode = makeEl("div", { id: "mon-side-nav" });
+navNode.select = (k) => { navNode.selected = k; };
+sandbox.SAMShell.setDefaultPanel("Монитор", navNode);
+sandbox.SAMShell.openPanel();
+sandbox.SAMShell.openPanel({ tab: "recovery" });
+const iframes = created.filter((e) => e.tagName === "IFRAME");
+console.log(JSON.stringify({ iframes: iframes.length, navOpened, selected: navNode.selected }));
+"""
+    res = subprocess.run([NODE, "-e", script, str(SHELL / "shell.js")], capture_output=True, text=True, encoding="utf-8")
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out == {"iframes": 0, "navOpened": 2, "selected": "recovery"}
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node нет на машине")

@@ -40,8 +40,7 @@ mkdir -p "$LOGS"
 STORE_KIND="${SAM_STORE:-sqlite}"
 if [ "${1:-}" = "--stop" ]; then
   touch .sam_stop
-  stop_component cortex_supervisor
-  stop_component stand_watch
+  stop_component supervisor
   stop_component gateway
   stop_component mcp
   if [ "$STORE_KIND" = "mongo" ] && command -v docker >/dev/null 2>&1; then
@@ -57,7 +56,7 @@ if [ "$STORE_KIND" = "mongo" ]; then
 fi
 start_component mcp "$PYTHON" mcp/mcp_aggregator.py --port "$MCP_PORT"
 start_component gateway "$PYTHON" -m uvicorn gateway.main:app --host "$GATEWAY_HOST" --port "$GATEWAY_PORT"
-start_component stand_watch "$PYTHON" -u scripts/stand_watch.py
+start_component supervisor "$PYTHON" -u -m supervisor
 
 for _ in $(seq "$HEALTH_TRIES"); do
   if curl -fs "http://127.0.0.1:$GATEWAY_PORT/health" >/dev/null 2>&1; then

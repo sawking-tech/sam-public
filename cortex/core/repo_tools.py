@@ -78,7 +78,6 @@ WRITE_PROTECTED_FILES = frozenset({
     "common/access.py",
     "common/privilege_key.py",
     "common/secret_mask.py",
-    "scripts/stand_watch.py",
 })
 
 _ENV_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])(\.env(?:\.[A-Za-z0-9_-]+)?)(?![A-Za-z0-9_.-])", re.IGNORECASE)

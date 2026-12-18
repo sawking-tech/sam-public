@@ -1,6 +1,6 @@
 """Безопасное чтение хвоста логов компонентов.
 
-Общий leaf-модуль для внешнего Надзора (`scripts/stand_watch.py`, `supervisor/`)
+Общий leaf-модуль для внешнего Супервизора (`supervisor/`)
 и ручки борда (`GET /sam/stand/logs`). Не зависит от `gateway/`.
 Соответствует `docs/adr/supervisor/001-external-supervisor-and-cortex-recovery.md`.
 """

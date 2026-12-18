@@ -178,7 +178,7 @@ Mongo CRUD - DI для тестов с mongomock:
 | Файл | Назначение |
 |------|------------|
 | `gateway/static/monitor.html` | Рабочее окно SAM (WebSocket-лента, сессии, задачи, настройки, дом, душа) |
-| `gateway/static/logs.html`, `gateway/token_analytics.py` | Встроенное приложение «Монитор» (`/logs`): боковая панель (`Сервисы`, `Токены и кэш`, `Правила`, `Супервизор`), прямые URL (`?tab=`), аналитика токенов в стиле CCR и динамические правила-хелсчеки (`common/log_alerts.py`) |
+| `gateway/static/logs.html`, `gateway/token_analytics.py` | Встроенное приложение «Монитор» (`/logs`): боковая панель (`Токены и кэш`, `Супервизор`, `Алерты`, `Логи`), прямые URL (`?tab=`), аналитика токенов в стиле CCR и динамические алерты-хелсчеки (`common/log_alerts.py`) |
 | `gateway/radar_switch.py` | Выключатель радара `SAM_RADAR`, по умолчанию выключен: выключенный радар не виден модели и стенду, все места спрашивают здесь |
 | `radar/` | Радар присутствия отдельным приложением (SAM-198): `python -m radar.presence_service` (:8010, `start_radar.ps1`), функции для SAM - `radar/presence_sam_api.py` (`/sam/tools/*`), шлюз зовёт их через `gateway/radar_client.py` и модулей радара не импортирует, страница - `radar/static/` |
 | `gateway/soul_api.py` | REST души: `/sam/soul`, запись и откат с ключом привилегий или ключом команд |
@@ -225,7 +225,7 @@ powershell -File start_sam.ps1
 `.claude/hooks/lead_brief.py` печатает их в разделе «Старт»:
 - живость сессии: `python -u scripts/lead_heartbeat.py` (Bash run_in_background, без лимита Monitor), если
   `lead.alive` не обновляется;
-- тикер: Monitor `python -u -m voice.layer.ticker`; строки супервизора: Monitor `tail -n 0 -F logs/stand_watch.log` (супервизор
+- тикер: Monitor `python -u -m voice.layer.ticker`; строки супервизора: Monitor `tail -n 0 -F logs/supervisor.log` (супервизор
   поднимают модули стенда, SAM-195).
 Сессия, открытая руками, получает тот же бриф, пока тикер писал в шину последние 10 минут.
 Проверка: `/health` - `main_model` и `components`; MCP - `tools/list` не пуст; один процесс на компонент.

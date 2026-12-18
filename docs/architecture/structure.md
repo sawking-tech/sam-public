@@ -9,7 +9,7 @@
 |---|---|---|
 | `common/` | чистый leaf-слой без зависимостей: `env`, `json_io`, `features`, `proc_tree`, `cli_base`, `access`, `privilege_key`, `secret_mask`, `app_tools`, `bus_health`, `speech_meta`, `cli_utils`, `log_tail`, `log_alerts` | библиотека (импортируется всеми пакетами) |
 | `cortex/` | **Слой 1 (базовый харнес):** агентское ядро (`core/`: `agent_loop`, `working_board`, `task_compaction`, `repo_tools`), ACP-агент (`acp/`) | `python -m cortex.acp` |
-| `supervisor/` | **Внешний детерминированный Супервизор (0 LLM, 0 импортов из `cortex/` и `gateway/`):** единый плагинный конвейер (`plugins`, `probes`, `restarts`), персистентность (`state_store`), логи (`logger`), карта `helpless` (`ownership`), эскалация и пинги Cortex | `scripts/stand_watch.py` |
+| `supervisor/` | **Внешний детерминированный Супервизор (0 LLM, 0 импортов из `cortex/` и `gateway/`):** единый плагинный конвейер (`plugins`, `probes`, `restarts`), персистентность (`state_store`), логи (`logger`), карта `helpless` (`ownership`), эскалация и пинги Cortex | `python -m supervisor` |
 | `memory/` | **Автономный слой памяти и контекста (0 импортов из `gateway/` и органов):** `ContextJournal` (Checkpoint+WAL), `ContextThreadRepo` + `memory/repos/`, `ContextBuilder` (под KV-кэш), зональная разметка `segments`, система ассоциаций `associations` | библиотека (`memory/`) |
 | `workflow_engine/` | **Автономный движок проактивности и workflow (0 импортов из `gateway/` и органов, `#60`):** `engine` (планировщик), `spec`, `gates`, `ask`, `push_queue`, `push_dispatch` | библиотека (`workflow_engine/`, готово к отдельному процессу) |
 | `gateway/` | **Слой 2 (HTTP/WS-фасад и корень композиции):** маршруты, шина-клей `EventBus`, сжатие, песочница, приложения (`/apps`, `/logs`) | процесс `uvicorn gateway.main:app`, порт 8000 |
@@ -45,7 +45,7 @@
 | `guard.py`, `guard_scope.py`, `tool_policy.py`, `readonly_command.py`, `turn_taint.py`, `command_auth.py`, `secret_mask.py`, `privilege_key.py`, `access.py`, `core_paths.py` | допуск и защита: политика, судья, ключи, маска секретов |
 | `workflows.py`, `workflow_spec.py`, `workflow_gates.py`, `workflow_ask.py`, `push_queue.py`, `push_dispatch.py` | тонкие `sys.modules`-алиасы на автономный пакет `workflow_engine/` (`#60`) |
 | `event_bus.py`, `session_lock.py`, `main_model.py`, `voice_turn.py`, `voice_socket.py`, `addressee.py`, `fast_voice_gate.py`, `fast_backoff.py`, `phrase_class.py`, `reply_class.py`, `spoken_history.py`, `speech_meta.py`, `stt_dedup.py` | ход и речь: шина, замок сессии, основная модель, голосовой ход, кому сказана фраза |
-| `stand_checks.py`, `stand_report.py`, `stand_watch_keeper.py`, `stand_silence.py`, `health.py`, `restart.py` | стенд: проверки, отчёты, супервизор, перезапуск |
+| `stand_checks.py`, `stand_report.py`, `stand_silence.py`, `health.py`, `restart.py` | стенд: проверки, отчёты, перезапуск |
 | `static/` | монитор, каркас страниц, страница приложений |
 
 ### voice
@@ -78,7 +78,7 @@
 - **Слой 1 — базовый харнес (`cortex/`):** `agent_loop`, неотключаемые гарды, единая кратковременная память (`WorkingBoard`), встроенные repo-инструменты (`repo_list`, `repo_search`, `repo_read`, `repo_edit`, `repo_exec`) и ACP-сервер (`cortex.acp`). Живёт автономно без `gateway`, БД, внешнего Супервизора (`supervisor/`) и MCP.
 - **Слой 2 — SAM-харнес (`gateway/` + органы + `supervisor/`):** обогащает линейный поток сознания большой памятью
   (SQLite WAL + FTS5 + Qdrant RAG + компрессия + архив + `DialogueNotes`), быстрой/основной моделью, голосом,
-  workflow, `/apps`, инструментами ПК и внешним детерминированным Супервизором (`supervisor/`, `scripts/stand_watch.py`). При падении службы Супервизор после серии ретраев переводит её в `helpless` и шлёт событие в шину для починки силами `cortex`.
+  workflow, `/apps`, инструментами ПК и внешним детерминированным Супервизором (`supervisor/`, `python -m supervisor`). При падении службы Супервизор после серии ретраев переводит её в `helpless` и шлёт событие в шину для починки силами `cortex`.
 
 ### mcp
 

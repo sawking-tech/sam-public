@@ -1,18 +1,13 @@
-"""Health check компонентов для надзора (SAM-195): файлы живости слуха и моста, строка cortex в /health шлюза,
+"""Health check компонентов стенда (SAM-195): файлы живости слуха и моста, строка cortex в /health шлюза,
 сборка состояния компонента из процесса и проверки. Время и файлы - параметрами и tmp_path."""
-import importlib.util
-from pathlib import Path
-
 import pytest
 
+from gateway import stand_checks as sc
+from gateway.stand_report import UP
 from voice.layer import health as vh
 
-SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "stand_watch.py"
-_spec = importlib.util.spec_from_file_location("stand_watch_hc", SCRIPT)
-sw = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(sw)
-
 AT = 1_791_000_000.0
+DOWN = sc.DOWN
 
 
 @pytest.mark.parametrize("threads, status", [
@@ -40,13 +35,13 @@ def test_hearing_loading_its_model_after_a_restart_is_not_down(monkeypatch, tmp_
     old = tmp_path / vh.VOICE_HEALTH
     vh.write(old, vh.record({"say": True}, AT - 3600))
     vh.clear(old)
-    monkeypatch.setattr(sw.sc, "BUS_DIR", tmp_path)
-    monkeypatch.setattr(sw.sc, "OFF", {"radar", "embedder", "mcp", "bridge", "tts"})
-    monkeypatch.setattr(sw.sc, "python_cmdlines", lambda: ["python -m uvicorn gateway.main:app", "python -m voice.layer.voice"])
-    monkeypatch.setattr(sw.sc, "fetch_health", lambda url: {"status": "ok"})
-    assert sw.snapshot(now=AT)["voice"] == sw.UP
+    monkeypatch.setattr(sc, "BUS_DIR", tmp_path)
+    monkeypatch.setattr(sc, "OFF", {"radar", "embedder", "mcp", "bridge", "tts"})
+    monkeypatch.setattr(sc, "python_cmdlines", lambda: ["python -m uvicorn gateway.main:app", "python -m voice.layer.voice"])
+    monkeypatch.setattr(sc, "fetch_health", lambda url: {"status": "ok"})
+    assert sc.component_states(now=AT)[0]["voice"] == UP
     vh.write(old, vh.record({"say": True}, AT - vh.STALE_S - 1))     # повис после старта - уже down
-    assert sw.snapshot(now=AT)["voice"] == sw.DOWN
+    assert sc.component_states(now=AT)[0]["voice"] == DOWN
 
 
 class _Loop:
@@ -141,34 +136,36 @@ def test_bridge_beat_writes_loop_state_and_gateway_link(tmp_path, loop_running, 
 
 
 @pytest.mark.parametrize("states, out", [
-    (("x2", sw.UP, None), "x2"), ((sw.UP, sw.DOWN, None), sw.DOWN), ((sw.UP, None, sw.UP), sw.UP),
-    ((None, None, None), sw.DOWN), ((sw.DOWN, sw.UP, sw.UP), sw.DOWN),
+    (("x2", UP, None), "x2"), ((UP, DOWN, None), DOWN), ((UP, None, UP), UP),
+    ((None, None, None), DOWN), ((DOWN, UP, UP), DOWN),
 ], ids=["x2", "health-down", "all-up", "no-checks", "no-process"])
 def test_component_state_is_the_worst_of_its_checks(states, out):
-    assert sw.sc.worst(*states) == out
+    assert sc.worst(*states) == out
 
 
 @pytest.mark.parametrize("body, previous, out", [
-    ({"components": {"cortex": "ok"}}, None, {"cortex": sw.UP}),
-    ({"components": {"cortex": "down: процесс Cortex вышел"}}, None, {"cortex": sw.DOWN}),
+    ({"components": {"cortex": "ok"}}, None, {"cortex": UP}),
+    ({"components": {"cortex": "down: процесс Cortex вышел"}}, None, {"cortex": DOWN}),
     ({"components": {}}, None, {}),                                       # старый шлюз
-    (None, {"cortex": sw.DOWN, "bridge": sw.UP}, {"cortex": sw.DOWN}),    # шлюз не ответил - прежнее
+    (None, {"cortex": DOWN, "bridge": UP}, {"cortex": DOWN}),    # шлюз не ответил - прежнее
 ], ids=["ok", "down", "old-gateway", "gateway-silent"])
 def test_cortex_state_comes_from_gateway_components(body, previous, out):
-    assert sw.sc.cortex_state(body, previous) == out
+    assert sc.cortex_state(body, previous) == out
 
 
-def test_snapshot_uses_restart_names_and_health_checks(monkeypatch):
+def test_component_states_use_restart_names_and_health_checks(monkeypatch):
     lines = ["python -m uvicorn gateway.main:app", "python -u -m voice.layer.voice",
              "python -u -m voice.layer.bridge", "python -m voice.layer.tts_silero_server"]
-    monkeypatch.setattr(sw.sc, "python_cmdlines", lambda: list(lines))
-    monkeypatch.setattr(sw.sc, "OFF", {"radar"})
-    files = {vh.VOICE_HEALTH: sw.UP, vh.BRIDGE_HEALTH: sw.DOWN}
-    monkeypatch.setattr(sw.sc, "read_file_health", lambda name, now: files[name])
+    monkeypatch.setattr(sc, "python_cmdlines", lambda: list(lines))
+    monkeypatch.setattr(sc, "OFF", {"radar"})
+    files = {vh.VOICE_HEALTH: UP, vh.BRIDGE_HEALTH: DOWN}
+    monkeypatch.setattr(sc, "read_file_health", lambda name, now: files[name])
     health = {"8000": {"status": "ok", "components": {"cortex": "ok"}}, "3000": {"status": "ok"}, "10204": None}
-    monkeypatch.setattr(sw.sc, "fetch_health", lambda url: next(v for k, v in health.items() if k in url))
-    assert sw.snapshot(now=AT) == {"gateway": sw.UP, "mcp": sw.UP, "embedder": sw.DOWN, "voice": sw.UP,
-                                   "bridge": sw.DOWN, "tts": sw.UP, "cortex": sw.UP}
+    monkeypatch.setattr(sc, "fetch_health", lambda url: next(v for k, v in health.items() if k in url))
+    states, bodies = sc.component_states(now=AT)
+    states.update(sc.cortex_state(bodies.get("gateway")))
+    assert states == {"gateway": UP, "mcp": UP, "embedder": DOWN, "voice": UP,
+                      "bridge": DOWN, "tts": UP, "cortex": UP}
 
 
 def test_gateway_reports_a_cortex_process_that_exited(monkeypatch):

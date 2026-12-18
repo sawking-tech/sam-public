@@ -19,6 +19,6 @@ mcp==1.26.0                   # клиент MCP в Cortex: инструмент
 rank-bm25==0.2.2              # поиск инструментов Cortex по описаниям (cortex/acp/tool_search.py)
 snowballstemmer==2.2.0        # основы слов для этого поиска: русский и английский
 anyascii==0.3.3               # транслит имени приложения в slug адреса (gateway/apps.py, SAM-205)
-filelock>=3.12               # замок надзора стенда в одном экземпляре (gateway/stand_watch_keeper.py, SAM-195)
+filelock>=3.12               # замок Супервизора стенда в одном экземпляре (supervisor/keeper.py, SAM-195)
 json-repair==0.47.7           # заметки разговора из битого или обрезанного JSON модели (gateway/tools/dialogue_notes.py, SAM-218)
 soundfile>=0.12           # qwen_agent импортирует его при загрузке, в зависимостях пакета не объявлен

@@ -1,14 +1,10 @@
-"""Параметризованные тесты внешнего Супервизора (`supervisor/` и `SupervisorBridge`)."""
+"""Параметризованные тесты внешнего Супервизора (`supervisor/` и `SupervisorRunner`)."""
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 import pytest
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import stand_watch  # noqa: E402
 
 from supervisor import (
     BUILTIN_SERVICE_NAMES,
@@ -43,6 +39,7 @@ from supervisor import (
     setup_supervisor_logger,
     unregister_plugin_file,
 )
+from supervisor.runner import SupervisorRunner
 
 
 @pytest.mark.parametrize("fail_count, expected", [
@@ -162,7 +159,7 @@ def test_security_perimeter_and_snapshot_states(tmp_path: Path) -> None:
     assert "mcp" in degraded_snap["helpless"]
 
 
-def test_stand_watch_supervisor_bridge_helpless_and_auto_clear_flow(tmp_path: Path) -> None:
+def test_supervisor_runner_helpless_and_auto_clear_flow(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     bus = tmp_path / "bus"
     (repo / "gateway").mkdir(parents=True)
@@ -170,7 +167,7 @@ def test_stand_watch_supervisor_bridge_helpless_and_auto_clear_flow(tmp_path: Pa
 
     now = [1000.0]
     emitted: list[dict] = []
-    bridge = stand_watch.SupervisorBridge(
+    bridge = SupervisorRunner(
         repo_root=repo,
         bus_dir=bus,
         policy=EscalationPolicy(max_retries=2, backoff_base_s=10.0, backoff_max_s=60.0, green_streak_to_clear=2),
@@ -378,7 +375,7 @@ def test_supervisor_state_persistence_periodic_pings_and_log(tmp_path: Path) -> 
         green_streak_to_clear=2,
     )
 
-    bridge1 = stand_watch.SupervisorBridge(
+    bridge1 = SupervisorRunner(
         repo_root=repo,
         bus_dir=bus,
         policy=policy,
@@ -398,7 +395,7 @@ def test_supervisor_state_persistence_periodic_pings_and_log(tmp_path: Path) -> 
 
     # Симулируем рестарт самого Супервизора: создаём bridge2 на той же bus_dir
     now[0] += 20.0
-    bridge2 = stand_watch.SupervisorBridge(
+    bridge2 = SupervisorRunner(
         repo_root=repo,
         bus_dir=bus,
         policy=policy,
@@ -479,3 +476,40 @@ def test_supervisor_plugin_tool_and_self_recovery_workflow(tmp_path: Path) -> No
     wf = wfs["self-recovery"]
     assert wf.event is not None
     assert wf.event.name == "service_helpless_ping"
+
+
+def test_supervisor_runner_report_path_matches_gateway_and_ping_sets_component(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Путь отбивки совпадает со шлюзом (`/sam/stand/watch`), а ping периметра всегда несёт `component`."""
+    import urllib.request
+    from gateway.stand_report import REPORT_PATH as GATEWAY_REPORT_PATH
+    from supervisor import runner as sup_runner
+
+    assert sup_runner.REPORT_PATH == GATEWAY_REPORT_PATH == "/sam/stand/watch"
+
+    sent: list[dict] = []
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self) -> bytes:
+            return b'{"ok":true}'
+
+    def _fake_urlopen(req, timeout=3):
+        sent.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    delivered, note = sup_runner.ping_cortex_recovery(
+        {"event": "perimeter_anomaly", "code": "security_files_modified", "detail": "dirty"},
+        url="http://127.0.0.1:8000/sam/stand/recovery/ping",
+        environ={},
+    )
+    assert delivered is True
+    assert "HTTP 200" in note
+    assert sent[0]["component"] == "security_files_modified"

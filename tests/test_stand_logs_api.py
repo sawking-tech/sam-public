@@ -15,7 +15,7 @@ def test_stand_logs_and_recovery_endpoints(tmp_path: Path, monkeypatch) -> None:
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
     (logs_dir / "gateway.log").write_text('ok line\n{"api_key": "secret_xyz_12345"}\n', encoding="utf-8")
-    (logs_dir / "stand_watch.log").write_text("[стенд] запущен\n", encoding="utf-8")
+    (logs_dir / "supervisor.log").write_text("[стенд] запущен\n", encoding="utf-8")
     bus_dir = tmp_path / "bus"
     bus_dir.mkdir()
 
@@ -52,7 +52,7 @@ def test_stand_logs_and_recovery_endpoints(tmp_path: Path, monkeypatch) -> None:
     r_list = client.get("/sam/stand/logs")
     assert r_list.status_code == 200
     assert r_list.headers.get("cache-control") == "no-store"
-    assert r_list.json()["logs"] == ["gateway", "stand_watch"]
+    assert r_list.json()["logs"] == ["gateway", "supervisor"]
 
     r_tail = client.get("/sam/stand/logs/gateway?lines=10")
     assert r_tail.status_code == 200
@@ -196,3 +196,23 @@ def test_startup_warmup_runs_sync_skills_even_when_qdrant_locked(capsys) -> None
     assert ("embed", "warmup") in calls
     assert ("sync",) in calls
     assert "коллекция не готова" in out and "[Skills] сверка с памятью: ok=2" in out
+
+
+def test_logs_ui_removes_extra_buttons_and_renames_rules_to_alerts() -> None:
+    """Страница /logs держит разделы в нужном порядке только в боковой панели, по умолчанию Токены и кэш, без 'Правила'."""
+    import re
+
+    html = (Path(__file__).resolve().parents[1] / "gateway" / "static" / "logs.html").read_text(encoding="utf-8")
+    assert 'id="btn-sections"' not in html
+    assert 'id="btn-refresh"' not in html
+    assert "Правил" not in html and "правил" not in html
+    assert "@media (max-width: 640px)" in html
+    nav_tabs = re.findall(r'data-tab="([^"]+)">([^<]+)</button>', html)
+    assert nav_tabs == [
+        ("tokens", "Токены и кэш"),
+        ("recovery", "Супервизор"),
+        ("alerts", "Алерты"),
+        ("services", "Логи"),
+    ]
+    assert "let state = { tab: 'tokens'" in html
+    assert "const VALID_TABS = ['tokens', 'recovery', 'alerts', 'services']" in html

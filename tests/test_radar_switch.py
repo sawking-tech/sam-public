@@ -185,7 +185,7 @@ def test_processes_refuse_in_one_line_when_off(command):
 
 def test_radar_service_does_not_start_when_off(monkeypatch):
     monkeypatch.setattr(presence_service.uvicorn, "run", lambda *a, **k: pytest.fail("сервис поднялся"))
-    monkeypatch.setattr(presence_service.stand_watch_keeper, "start", lambda name: pytest.fail("надзор разбужен"))
+    monkeypatch.setattr(presence_service.supervisor_keeper, "start", lambda name: pytest.fail("Супервизор разбужен"))
     with pytest.raises(SystemExit, match=radar_switch.ENV):
         presence_service.main()
 

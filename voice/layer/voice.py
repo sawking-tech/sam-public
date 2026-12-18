@@ -21,7 +21,7 @@ from .bus import bus_dir
 from .hearing import STT, Listener, pick_device
 from .say_out import serve
 from .vmic import FramePublisher
-from gateway import stand_watch_keeper
+from supervisor import keeper as supervisor_keeper
 from common.env import env_bool
 
 DEBUG_AEC = env_bool("SAM_VOICE_DEBUG_AEC", False)  # печатать замер эха, пока я говорю
@@ -62,8 +62,8 @@ def main() -> None:
                 print(f"[звук] обрывы колонок {now[0]}, переполнения микрофона {now[1]}", flush=True)
                 seen = now
     threading.Thread(target=report, daemon=True, name="report").start()
-    health.start_voice_beat(d)   # health check слуха для надзора: файл voice.health в шине (SAM-195)
-    stand_watch_keeper.start("voice")   # надзор лежит - поднять (SAM-195, холодный старт)
+    health.start_voice_beat(d)   # health check слуха для Супервизора: файл voice.health в шине (SAM-195)
+    supervisor_keeper.start("voice")   # Супервизор лежит - поднять (SAM-195, холодный старт)
     try:
         Listener(d, stt, None, core).run()
     finally:

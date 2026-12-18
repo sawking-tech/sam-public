@@ -159,10 +159,14 @@ body.wide #sam-content .wrap { width: auto; margin-left: 0; }
 #bar-theme:hover { background: var(--panel-2); }
 @media (max-width: 760px) {
   .sam-status { display: none; }          /* на узком экране статус уступает место навигации */
+  .sam-nav-bar { flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; white-space: nowrap; }
+  .sam-nav-bar::-webkit-scrollbar { display: none; }
   .sam-tools { gap: 4px; }
   .bar-inner > .sam-tools { margin-left: auto; }
 }
 @media (max-width: 560px) {
+  .bar__mark { flex: none; }
+  .bar-inner { gap: 6px; padding-top: 7px; padding-bottom: 7px; }
   #bar-theme { display: none; }           /* тема - кнопкой в шапке панели, полоса узкая */
 }
 

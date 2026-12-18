@@ -7,7 +7,7 @@
 | **P0** | Логи | Каталог журналов | `logs/` | — |
 | **P0** | Шина стенда | Здоровье служб, `supervisor-ownership.json`, `supervisor-events.jsonl` | `data/voice/bus/` | — |
 | **P0** | Хранилище | SQLite WAL и файловый Qdrant (по умолчанию) | `data/sam.db`, `data/qdrant/` | — |
-| **P1** | Внешний Супервизор | Детерминированный поллинг и ретраи (`scripts/stand_watch.py`) | `data/voice/bus/stand_watch.health` | `logs/stand_watch.log` |
+| **P1** | Внешний Супервизор | Детерминированный поллинг и ретраи (`python -m supervisor`) | `data/voice/bus/supervisor.health` | `logs/supervisor.log` |
 | **P1** | Шлюз | HTTP/WS API, `/health`, `/sam/stand/recovery`, UI (`/monitor`, `/logs`, `/apps`) | `:8000` (`gateway.main`) | `logs/gateway.log` |
 | **P1** | Cortex | Автономное агентное ядро за протоколом ACP | `python -m cortex.acp` | `logs/gateway.log` / stderr |
 | **P2** | Эмбеддер | Локальный векторный сервис поиска | `:10204` (`gateway.embedder_service`) | `logs/embedder.log` |

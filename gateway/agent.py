@@ -2090,8 +2090,7 @@ class SupervisorPluginTool(BaseTool):
         "Регистрация, список и снятие пользовательских плагинов внешнего Супервизора (`config/supervisor.d/`): "
         "подключать под наблюдение и авто-рестарт новые БД, MCP или микросервисы с гибкой нормализацией ответа "
         "пробы (`expect_path`, `status_map`, `ok_exit_codes`, `ts_field`). Базовые службы стенда "
-        "(gateway, cortex, mcp, embedder, voice, bridge, tts, radar, docker:sam-mongo, docker:sam-qdrant) "
-        "защищены от снятия или переопределения."
+        "(ядро, хранилища и органы, см. действие list) защищены от снятия или переопределения."
     )
     parameters = [
         {"name": "action", "type": "string", "description": "list | register | unregister", "required": True},

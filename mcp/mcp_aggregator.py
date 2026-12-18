@@ -69,7 +69,8 @@ log = logging.getLogger(__name__)
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common.access import AccessMiddleware, startup_warning  # noqa: E402
 from common.env import env_float, env_int  # noqa: E402
-from gateway import radar_switch, stand_watch_keeper  # noqa: E402
+from gateway import radar_switch  # noqa: E402
+from supervisor import keeper as supervisor_keeper  # noqa: E402
 
 # Срок выполнения одного вызова инструмента (30 с) и отдельный срок ожидания очереди
 # к серверу: сервер выполняет один вызов за раз, и вызов за долгим не должен отвечать
@@ -387,7 +388,7 @@ def main():
     log.info(f"Config: {config_path}")
 
     app = create_app(config_path)
-    stand_watch_keeper.start("mcp")   # надзор лежит - поднять (SAM-195, холодный старт)
+    supervisor_keeper.start("mcp")   # Супервизор лежит - поднять (SAM-195, холодный старт)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 

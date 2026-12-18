@@ -8,7 +8,7 @@
 # Только client: .\start_sam.ps1 -Client
 # Только Silero: .\start_sam.ps1 -Tts;  эмбеддер: -Embedder;  мост: -Bridge  (перезапуск компонента, SAM-195)
 # Без Claude Code: .\start_sam.ps1 -NoLead  (мост поднимается, вкладка сессии - нет)
-# Надзор (scripts/stand_watch.py) поднимают полный старт и модули стенда, -Stop гасит (SAM-195)
+# Супервизор (python -m supervisor) поднимают полный старт и модули стенда, -Stop гасит (SAM-195)
 
 param(
     [switch]$Stop,
@@ -51,8 +51,7 @@ $WT_WINDOW      = if ($env:SAM_WT_WINDOW) { $env:SAM_WT_WINDOW } else { "SAM" } 
 $GATEWAY_PORT   = 8000
 $MCP_PORT       = 3000
 $SAM_PORTS      = @($GATEWAY_PORT, $MCP_PORT)    # порты стенда: держит их только SAM, чужой процесс не гасится
-$STAND_WATCH_HEALTH = "stand_watch.health"   # gateway/stand_watch_keeper.py HEALTH_NAME, папка шины
-$CORTEX_SUP_HEALTH  = "cortex_supervisor.health"   # cortex/supervisor/runner.py CORTEX_SUPERVISOR_HEALTH (#45)
+$SUPERVISOR_HEALTH = "supervisor.health"    # supervisor/keeper.py HEALTH_NAME, папка шины
 $DUP_CHECK_S    = 5                     # вкладка wt поднимает python за 1-2 с (10 окт, CreationDate); проверка дублей после
 $LOG_DIR        = "$ROOT\logs"
 
@@ -89,10 +88,9 @@ function Stop-SAM {
     $script:OwnPortHolders = @($before | ForEach-Object { $_.Own })
     # Вкладки и процессы компонентов по командной строке, мост и надзор тоже; сессию Claude Code и тикер не трогаем
     Stop-SamComponents $STOPFLAG | Out-Null
-    # Файлы живости убитых надзоров свежи ещё 10 с: рестарт в это окно счёл бы их живыми и не поднял
+    # Файл живости убитого Супервизора свеж ещё 10 с: рестарт в это окно счёл бы его живым и не поднял
     $busDir = Split-Path -Parent (Get-LeadConfig $ROOT).Alive
-    Remove-Item (Join-Path $busDir $STAND_WATCH_HEALTH) -ErrorAction SilentlyContinue
-    Remove-Item (Join-Path $busDir $CORTEX_SUP_HEALTH)  -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $busDir $SUPERVISOR_HEALTH) -ErrorAction SilentlyContinue
     if (Test-Path $PIDFILE) {
         Get-Content $PIDFILE | ForEach-Object {
             $pid_ = [int]$_
@@ -482,9 +480,9 @@ if ($FEAT_VOICE) {
 } else {
     Write-Host "[6/6] Bridge пропущен (SAM_VOICE=0)" -ForegroundColor DarkGray
 }
-# Надзор - той же проверкой, что у модулей (SAM-195): скрытый процесс, отвязанный от этого скрипта, лог logs/stand_watch.log
+# Супервизор - той же проверкой, что у модулей (SAM-195): скрытый процесс, отвязанный от этого скрипта, лог logs/supervisor.log
 Push-Location $ROOT
-& $PYTHON -m gateway.stand_watch_keeper
+& $PYTHON -m supervisor.keeper
 Pop-Location
 $pids | Set-Content $PIDFILE
 if (-not $NoLead) { Start-LeadSession $ROOT }

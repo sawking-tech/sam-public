@@ -48,7 +48,7 @@ Silero. Голоса и их движки лежат в реестре `data/voi
 `voice-in.jsonl` с фразами людей, `say-out.jsonl` с репликами SAM, `said.jsonl` с судьбой каждой реплики (played, cut,
 dropped, stale), `lead-in.jsonl` со входом основной модели не из голоса, `ticks.jsonl` с копией тиков и `mic.jsonl`.
 Рядом лежат флаги `speaking`, `mute`, `hearing`, `barge`, `hold`, `reply.to`, отметка `lead.alive` и файлы живости
-`voice.health`, `bridge.health`, `stand_watch.health`.
+`voice.health`, `bridge.health`, `supervisor.health`.
 
 ## Мост
 
@@ -102,7 +102,7 @@ dropped, stale), `lead-in.jsonl` со входом основной модели
 `lead.alive` старше 5 с, то есть живой сессии нет. Закрытую сессию вкладка не перезапускает, это решение человека.
 
 Сессия сама поднимает живость `scripts/lead_heartbeat.py` фоном, тикер `python -u -m voice.layer.ticker` под Monitor с
-тиками `voice`, `chat`, `rag`, `unheard` и `mic`, и читает строки супервизора из `logs/stand_watch.log`. Говорит она через
+тиками `voice`, `chat`, `rag`, `unheard` и `mic`, и читает строки супервизора из `logs/supervisor.log`. Говорит она через
 `python -m voice.layer.say`, а текст без озвучки отдаёт ключом `--text-only`. Инструменты SAM приходят MCP-сервером
 `sam` (`mcp/sam_server.py`), он прописан строкой в локальном `.mcp.json` (файл в `.gitignore`) и в агрегатор стенда не
 входит.
@@ -181,11 +181,11 @@ claude mcp add --scope project --transport http sam-stand http://localhost:3000/
 
 ## Супервизор
 
-Супервизор — процесс `python -u scripts/stand_watch.py` с логом `logs/stand_watch.log`; поднимает его
-`gateway/stand_watch_keeper.py` от имени любого долгоживущего модуля. Раз в `SAM_STAND_WATCH_KEEP_S` (30 с) шлюз, слух,
-мост, агрегатор MCP и радар смотрят файл `stand_watch.health` в шине: если файла нет или он старше
-`SAM_STAND_WATCH_HEALTH_STALE_S` (10 с), супервизор запускается скрытым процессом, отвязанным от модуля. Пока лежит
-`.sam_stop`, он не поднимается. Экземпляр один: замок `stand_watch.lock` в шине, и второй запуск выходит одной строкой.
+Супервизор - процесс `python -u -m supervisor` с логом `logs/supervisor.log`; поднимает его
+`supervisor/keeper.py` от имени любого долгоживущего модуля. Раз в `SAM_SUPERVISOR_KEEP_S` (30 с) шлюз, слух,
+мост, агрегатор MCP и радар смотрят файл `supervisor.health` в шине: если файла нет или он старше
+`SAM_SUPERVISOR_HEALTH_STALE_S` (10 с), супервизор запускается скрытым процессом, отвязанным от модуля. Пока лежит
+`.sam_stop`, он не поднимается. Экземпляр один: замок `supervisor.lock` в шине, и второй запуск выходит одной строкой.
 
 Проверки собраны в `gateway/stand_checks.py`, те же самые у перезапуска: `/health` шлюза, MCP, эмбеддера
 (`SAM_EMBEDDER_URL`) и радара (`SAM_RADAR_URL`); файлы живости слуха и моста (`voice/layer/health.py`, запись раз в 2 с,
@@ -222,7 +222,7 @@ Cortex от 30 с до 4 мин. Компонент встал — срок сн
 
 Внешний Супервизор и фоновая починка силами Cortex описаны в
 [ADR-SUP-001](../../adr/supervisor/001-external-supervisor-and-cortex-recovery.md): исчерпав ретраи по конкретному
-сервису (`max_retries = 3`), `scripts/stand_watch.py` через пакет `supervisor/` переводит его в `helpless`
+сервису (`max_retries = 3`), `python -m supervisor` через пакет `supervisor/` переводит его в `helpless`
 (`BUS_DIR/supervisor-ownership.json`, перестаёт трогать и рестартить именно этот сервис) и пишет событие
 `service_helpless` с хвостом лога в `BUS_DIR/supervisor-events.jsonl`. Дальше в фоне срабатывает обычный чистый Cortex
 по скиллу `self-recovery` и порядку `P0 -> P3` (`supervisor/topology.py`). Как только healthcheck сервиса становится
@@ -299,7 +299,7 @@ flowchart LR
  TK[тикер voice.layer.ticker]
  CC[сессия Claude Code]
  HB[lead_heartbeat.py]
- SW[stand_watch.py]
+ SW["python -m supervisor"]
  MON[монитор /monitor]
  subgraph GW[шлюз :8000]
   VT["WS /voice/turn"]
@@ -340,15 +340,15 @@ flowchart LR
 |---|---|---|
 | пауза перед подъёмом упавшего | 3 с | `$RESTART_PAUSE`, `scripts/sam_process.ps1` |
 | проверка дублей после старта | 5 с | `$DUP_CHECK_S`, `start_sam.ps1` |
-| проверка супервизора модулем | `SAM_STAND_WATCH_KEEP_S`, 30 с | `gateway/stand_watch_keeper.py` |
-| свежесть живости супервизора | `SAM_STAND_WATCH_HEALTH_STALE_S`, 10 с | там же |
-| опрос компонентов | `SAM_STAND_WATCH_POLL_S`, 15 с | `scripts/stand_watch.py` |
-| отбивка шлюзу | `SAM_STAND_WATCH_BEAT_S`, 30 с | там же |
-| шлюз лежит до подъёма | `SAM_STAND_WATCH_GATEWAY_DOWN_S`, 90 с | там же |
-| Cortex лежит до подъёма | `SAM_STAND_WATCH_CORTEX_DOWN_S`, 30 с | там же |
-| предел удвоения срока | `SAM_STAND_WATCH_BACKOFF_MAX`, 8 сроков | там же |
+| проверка супервизора модулем | `SAM_SUPERVISOR_KEEP_S`, 30 с | `supervisor/keeper.py` |
+| свежесть живости супервизора | `SAM_SUPERVISOR_HEALTH_STALE_S`, 10 с | там же |
+| опрос компонентов | `SAM_SUPERVISOR_POLL_S`, 15 с | `supervisor/runner.py` |
+| отбивка шлюзу | `SAM_SUPERVISOR_BEAT_S`, 30 с | там же |
+| шлюз лежит до подъёма | `SAM_SUPERVISOR_FIRST_RETRY_DELAY_S`, 15 с | `supervisor/runner.py` |
+| Cortex лежит до подъёма | `SAM_SUPERVISOR_FIRST_RETRY_DELAY_S`, 15 с | там же |
+| предел удвоения срока | `EscalationPolicy.backoff_max_s`, 120 с | `supervisor/escalation.py` |
 | молчание супервизора | `SAM_STAND_WATCH_SILENT_S`, 90 с | `gateway/stand_silence.py` |
-| вставшее сжатие | `SAM_STAND_WATCH_COMPRESS_STALE_S`, 600 с | `scripts/stand_watch.py` |
+| вставшее сжатие | `SAM_SUPERVISOR_COMPRESS_STALE_S`, 600 с | `supervisor/runner.py` |
 | ожидание команды перезапуска | `SAM_RESTART_WAIT_S`, 60 с | `gateway/restart.py` |
 | ожидание ходов при перезапуске шлюза | `SAM_RESTART_SELF_MAX_WAIT_S`, 120 с | там же |
 | ожидание ходов Cortex | `SAM_RESTART_CORTEX_MAX_WAIT_S`, 120 с | там же |

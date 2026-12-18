@@ -2,7 +2,7 @@
 # Решение «уже жив» (Test-LeadAlive, Select-BridgeProcess) отделено от чтения файлов и процессов, его можно
 # прогнать на подставленных данных. Настройки - переменная окружения, затем .env, затем значение по умолчанию.
 
-$BRIDGE_MODULE   = 'voice.layer.bridge'          # подстрока командной строки моста, как в scripts/stand_watch.py
+$BRIDGE_MODULE   = 'voice.layer.bridge'          # подстрока командной строки моста, как в supervisor/plugins.py
 $BRIDGE_LOG      = 'logs\bridge.log'
 $LEAD_ALIVE_NAME = 'lead.alive'                  # voice/layer/bus.py LEAD_ALIVE, пишет scripts/lead_heartbeat.py
 $LEAD_ALIVE_S    = 5                             # как SAM_LEAD_ALIVE_S в gateway/agent.py: отметка старше - сессии нет

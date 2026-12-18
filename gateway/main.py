@@ -59,7 +59,8 @@ from .spoken_history import replay_fate
 from .repos.session_repo import CHANNEL, COMMAND, IGNORE, TEXT_CHANNEL
 from . import monitor_commands
 from . import radar_client
-from . import stand_report, stand_silence, stand_watch_keeper
+from supervisor import keeper as supervisor_keeper
+from . import stand_report, stand_silence
 from . import apps_api, features_api, household_api, soul_api
 from .health import NO_LLM, check as health_check
 from .env import env_bool, env_int
@@ -552,14 +553,14 @@ async def log_disabled_dependencies():
 
 
 @app.on_event("startup")
-async def keep_stand_watch():
-    """Супервизор лежит - шлюз поднимает его (SAM-195, холодный старт): супервизор поднимет шлюз, если упадёт он."""
-    stand_watch_keeper.start("gateway")
+async def keep_supervisor():
+    """Супервизор лежит - шлюз поднимает его (SAM-195, холодный старт): Супервизор поднимет шлюз, если упадёт он."""
+    supervisor_keeper.start("gateway")
 
 
 @app.post(stand_report.REPORT_PATH)
 async def stand_watch_report(body: StandReportBody):
-    """Отбивка супервизора scripts/stand_watch.py; смена состояния уходит событием stand_change (workflow stand-health)."""
+    """Отбивка Супервизора (`python -m supervisor`); смена состояния уходит событием stand_change (workflow stand-health)."""
     return {"event": _stand_reports.accept(body.states)}
 
 

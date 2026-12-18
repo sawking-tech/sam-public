@@ -1,15 +1,18 @@
-"""Супервизор стенда (scripts/stand_watch.py): сигнал, что сжатие истории встало (SAM-97)."""
-import importlib.util
-from pathlib import Path
-
+"""Супервизор стенда (`supervisor.runner`): сигнал, что сжатие истории встало (SAM-97) и отчёты шлюзу."""
 import pytest
 
-SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "stand_watch.py"
-_spec = importlib.util.spec_from_file_location("stand_watch", SCRIPT)
-sw = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(sw)
+from gateway import stand_checks as sc
+from supervisor import runner as sw
 
 STALE = 600
+
+
+def _snapshot(previous=None, now=None):
+    state, bodies = sc.component_states(now=now)
+    gw_body = bodies.get(sw.GATEWAY)
+    state.update(sc.cortex_state(gw_body, previous))
+    state.update(sw.compression_states(gw_body, previous=previous))
+    return state
 
 
 def _health(**session):
@@ -46,14 +49,14 @@ def test_double_process_is_reported_as_x2(monkeypatch):
     процессов (граница ОС), HTTP и файлы живости."""
     lines = ["python -m uvicorn gateway.main:app --port 8000", "python -u -m voice.layer.voice",
              "python -u -m voice.layer.bridge", "python -m voice.layer.tts_silero_server"]
-    monkeypatch.setattr(sw.sc, "python_cmdlines", lambda: list(lines))
-    monkeypatch.setattr(sw.sc, "read_file_health", lambda name, now: sw.UP)   # файлы живости слуха и моста свежие
-    monkeypatch.setattr(sw.sc, "fetch_health", lambda url: {"status": "ok"})
-    before = sw.snapshot()
+    monkeypatch.setattr(sc, "python_cmdlines", lambda: list(lines))
+    monkeypatch.setattr(sc, "read_file_health", lambda name, now: sw.UP)   # файлы живости слуха и моста свежие
+    monkeypatch.setattr(sc, "fetch_health", lambda url: {"status": "ok"})
+    before = _snapshot()
     lines.append("python -u -m voice.layer.bridge")
     lines.remove("python -u -m voice.layer.voice")
 
-    assert sw.changes(before, sw.snapshot()) == ["voice up -> down", "bridge up -> x2"]
+    assert sw.changes(before, _snapshot()) == ["voice up -> down", "bridge up -> x2"]
 
 
 # ─── Отчёты шлюзу (SAM-195) ──────────────────────────────────────────────
@@ -129,16 +132,16 @@ def test_gateway_health_blinking_under_load_is_not_a_compression_rise(monkeypatc
              "python -u -m voice.layer.bridge", "python -m voice.layer.tts_silero_server"]
     stalled = _health(above_ceiling=True, last_ok_ago_s=3600)
     answers = iter([stalled, None, stalled])
-    monkeypatch.setattr(sw.sc, "python_cmdlines", lambda: list(lines))
-    monkeypatch.setattr(sw.sc, "read_file_health", lambda name, now: sw.UP)   # файлы живости слуха и моста свежие
-    monkeypatch.setattr(sw.sc, "fetch_health", lambda url: next(answers) if "8000" in url else {"status": "ok"})
+    monkeypatch.setattr(sc, "python_cmdlines", lambda: list(lines))
+    monkeypatch.setattr(sc, "read_file_health", lambda name, now: sw.UP)   # файлы живости слуха и моста свежие
+    monkeypatch.setattr(sc, "fetch_health", lambda url: next(answers) if "8000" in url else {"status": "ok"})
     events = []
     reports = sr.StandReports(lambda kind, data: events.append(data), partial(sr.save_beat, tmp_path / "b.json"),
                               clock=lambda: 1_791_000_000.0)
     rep = sw.Reporter(lambda report: reports.accept(report["states"]), clock=lambda: 0.0)
     before = {}
     for _ in range(3):
-        before = sw.snapshot(before)
+        before = _snapshot(before)
         rep.tick(before)
     lines_of = [e["changes"] for e in events]
     assert lines_of == ["compress:voice stalled", "gateway up -> down", "gateway down -> up"]

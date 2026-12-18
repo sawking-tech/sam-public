@@ -34,7 +34,8 @@ from typing import Any
 
 from common.access import auth_headers  # ключ SAM_API_KEY (SAM-79)
 from common.env import env_float
-from gateway import quiet_mode, stand_watch_keeper
+from gateway import quiet_mode
+from supervisor import keeper as supervisor_keeper
 
 from . import agenda, health, radar_feed
 from .bus import SAID, SAY_OUT, VOICE_IN, append_jsonl, bus_dir, tail_jsonl
@@ -328,7 +329,7 @@ def main() -> None:
     p.add_argument("--url", default=GATEWAY_URL)
     p.add_argument("--session", default=SESSION)
     a = p.parse_args()
-    stand_watch_keeper.start("bridge")   # надзор лежит - поднять (SAM-195, холодный старт)
+    supervisor_keeper.start("bridge")   # Супервизор лежит - поднять (SAM-195, холодный старт)
     asyncio.run(run_bridge(bus_dir(a.bus), a.url, a.session))
 
 

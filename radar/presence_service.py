@@ -12,7 +12,8 @@ import sys
 import uvicorn
 from dotenv import load_dotenv
 
-from gateway import radar_switch, stand_watch_keeper
+from gateway import radar_switch
+from supervisor import keeper as supervisor_keeper
 from common.env import env_int
 
 from . import presence_log
@@ -30,7 +31,7 @@ def main() -> None:
     if not radar_switch.enabled():       # выключен флагом: сервис не поднимается и надзор не будит
         sys.exit(radar_switch.OFF_LINE)
     presence_log.setup().info("радар запускается")
-    stand_watch_keeper.start("radar")   # надзор лежит - поднять (SAM-195, холодный старт)
+    supervisor_keeper.start("radar")   # Супервизор лежит - поднять (SAM-195, холодный старт)
     uvicorn.run(create_app(build()), host=os.getenv(HOST_ENV) or DEFAULT_HOST, port=env_int(PORT_ENV, DEFAULT_PORT))
 
 

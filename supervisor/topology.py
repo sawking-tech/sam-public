@@ -1,6 +1,6 @@
 """Приоритетный реестр модулей и систем SAM для порядка восстановления.
 
-Единый источник правды для внешнего Супервизора (`supervisor/`, `scripts/stand_watch.py`)
+Единый источник правды для внешнего Супервизора (`supervisor/`, `python -m supervisor`)
 и API борды (`GET /sam/stand/recovery`): сначала поднимаем наблюдаемость и шину (P0),
 затем ядро и канал связи с человеком (P1), инструменты и память (P2), органы (P3).
 """
@@ -31,7 +31,7 @@ RECOVERY_ORDER: tuple[ModuleSpec, ...] = (
     ModuleSpec("docker:sam-mongo", 0, "P0", "контейнер MongoDB для режима SAM_STORE=mongo", depends_on=("logs",), critical=True),
     ModuleSpec("docker:sam-qdrant", 0, "P0", "контейнер Qdrant для локального QDRANT_URL", depends_on=("logs",), critical=True),
     # P1: управляемость и канал связи с человеком
-    ModuleSpec("stand_watch", 1, "P1", "детерминированный внешний Супервизор за стендом", depends_on=("logs", "bus"), critical=True),
+    ModuleSpec("supervisor", 1, "P1", "детерминированный внешний Супервизор за стендом", depends_on=("logs", "bus"), critical=True),
     ModuleSpec(
         "gateway",
         1,

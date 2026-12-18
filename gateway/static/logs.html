@@ -100,16 +100,32 @@
     color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
   .mini-btn:hover { border-color: var(--ice); color: var(--text); }
   .mini-btn.danger:hover { border-color: var(--alarm); color: var(--alarm); }
+
+  @media (max-width: 640px) {
+    .mon-page { padding-block: 0.85rem 1.8rem; gap: 0.8rem; }
+    .controls { gap: 6px; }
+    .file-pills, .seg-group { max-width: 100%; overflow-x: auto; flex-wrap: nowrap; padding-bottom: 2px; }
+    .file-pill, .seg-btn { flex: none; white-space: nowrap; }
+    .filter-inp, .filter-sel { min-width: 0; max-width: none; width: 100%; }
+    .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .alert-form { grid-template-columns: 1fr; }
+    .log-box { font-size: 11.5px; padding: 10px; max-height: 60dvh; }
+    th, td { padding: 6px 8px; font-size: 12px; }
+    .pager { flex-wrap: wrap; }
+  }
+  @media (max-width: 380px) {
+    .cards { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
 <!-- Разделы Монитора: переносятся в боковую панель SAMShell -->
 <div hidden>
   <div id="mon-side-nav" class="side-nav" role="navigation" aria-label="Разделы Монитора">
-    <button type="button" class="side-nav-btn" data-tab="services">Сервисы</button>
     <button type="button" class="side-nav-btn" data-tab="tokens">Токены и кэш</button>
-    <button type="button" class="side-nav-btn" data-tab="alerts">Правила</button>
     <button type="button" class="side-nav-btn" data-tab="recovery">Супервизор</button>
+    <button type="button" class="side-nav-btn" data-tab="alerts">Алерты</button>
+    <button type="button" class="side-nav-btn" data-tab="services">Логи</button>
   </div>
 </div>
 
@@ -119,13 +135,9 @@
       <h1 class="sam-h1" style="margin:0" id="page-title">Монитор</h1>
       <p id="page-sub">Вывод сервисов, расход токенов и журнал супервизора.</p>
     </div>
-    <div class="mon-head-actions">
-      <button type="button" class="sam-btn" id="btn-sections" onclick="window.SAMShell && SAMShell.openPanel()">Разделы</button>
-      <button type="button" class="sam-btn" id="btn-refresh">Обновить</button>
-    </div>
   </div>
 
-  <section class="pane" id="pane-services">
+  <section class="pane" id="pane-services" hidden>
     <div class="controls">
       <div class="file-pills" id="log-files"></div>
       <input type="search" class="filter-inp" id="log-filter" placeholder="Фильтр строк (ERROR, Bus, Tool…)">
@@ -134,7 +146,7 @@
     <div class="log-box" id="log-content">Загрузка…</div>
   </section>
 
-  <section class="pane" id="pane-tokens" hidden>
+  <section class="pane" id="pane-tokens">
     <div class="controls">
       <div class="seg-group" id="period-group">
         <button type="button" class="seg-btn" data-period="today">Сегодня</button>
@@ -194,14 +206,14 @@
       <label>Уровень<select class="filter-sel" id="af-severity"><option value="warn">Внимание</option><option value="critical">Критично</option></select></label>
       <label>Реакция<select class="filter-sel" id="af-action"><option value="investigate">Разбор SAM</option><option value="alert_user">Сообщить</option><option value="status_only">Только статус</option></select></label>
       <div class="alert-form-actions">
-        <button type="submit" class="sam-btn primary">Добавить правило</button>
+        <button type="submit" class="sam-btn primary">Добавить алерт</button>
       </div>
     </form>
     <div id="alert-form-msg" style="font-size:12.5px;color:var(--alarm);margin:-0.5rem 0 0.8rem" hidden></div>
     <div class="tbl-wrap">
       <table>
         <thead>
-          <tr><th>Статус</th><th>Правило</th><th>Сервис / шаблон</th><th class="num">Порог</th><th>Уровень</th><th>Реакция / автор</th><th>Действия</th></tr>
+          <tr><th>Статус</th><th>Алерт</th><th>Сервис / шаблон</th><th class="num">Порог</th><th>Уровень</th><th>Реакция / автор</th><th>Действия</th></tr>
         </thead>
         <tbody id="alerts-rows"></tbody>
       </table>
@@ -225,12 +237,12 @@
 
 <script>
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const VALID_TABS = ['services', 'tokens', 'alerts', 'recovery'];
+const VALID_TABS = ['tokens', 'recovery', 'alerts', 'services'];
 const TAB_META = {
-  services: ['Монитор · Сервисы', 'Логи сервисов со свёрткой повторов на сервере.'],
   tokens: ['Монитор · Токены и кэш', 'Группировка по моделям, медианы задержки, тренд KV-кэша и пагинация.'],
-  alerts: ['Монитор · Правила', 'Динамические хелсчеки по логам (из панели или от самой SAM) через шину событий.'],
   recovery: ['Монитор · Супервизор', 'Состояние внешнего Супервизора, сервисы в helpless и лента событий.'],
+  alerts: ['Монитор · Алерты', 'Триггеры по логам (из панели или от SAM) через шину событий.'],
+  services: ['Монитор · Логи', 'Логи сервисов со свёрткой повторов на сервере.'],
 };
 
 const ROLE_LABELS = {
@@ -253,13 +265,13 @@ const EVENT_META = {
 const statusBadge = (label, tone, raw = '') =>
   `<span class="badge ${tone}"${raw ? ` title="${esc(raw)}"` : ''}>${esc(label)}</span>`;
 
-let state = { tab: 'services', log: '', period: '7d', role: '', model: '', page: 1, totalPages: 1 };
+let state = { tab: 'tokens', log: '', period: '7d', role: '', model: '', page: 1, totalPages: 1 };
 let rawLogLines = [];
 
 function readUrlState() {
   const sp = new URLSearchParams(location.search);
   const tab = sp.get('tab');
-  state.tab = VALID_TABS.includes(tab) ? tab : 'services';
+  state.tab = VALID_TABS.includes(tab) ? tab : (sp.get('log') ? 'services' : 'tokens');
   state.log = sp.get('log') || '';
   const p = sp.get('period');
   if (['today', '24h', '7d', '30d'].includes(p)) state.period = p;
@@ -578,13 +590,13 @@ async function loadAlerts() {
     }
     const s = d.summary || {};
     document.getElementById('alerts-kpis').innerHTML = `
-      <div class="kpi"><div class="kpi-lbl">Всего правил</div><div class="kpi-val">${s.total || 0}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Всего алертов</div><div class="kpi-val">${s.total || 0}</div></div>
       <div class="kpi"><div class="kpi-lbl">Сработало</div><div class="kpi-status">${s.firing ? statusBadge('Сработало: ' + s.firing, 'bad') : statusBadge('Норма', 'ok')}</div></div>
       <div class="kpi"><div class="kpi-lbl">Активных</div><div class="kpi-val">${s.enabled || 0}</div></div>
       <div class="kpi"><div class="kpi-lbl">Создано SAM</div><div class="kpi-val">${s.by_sam || 0}</div></div>`;
     const tbody = document.getElementById('alerts-rows');
     const rules = d.rules || [];
-    if (!rules.length) { tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted)">Правил пока нет</td></tr>'; return; }
+    if (!rules.length) { tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted)">Алертов пока нет</td></tr>'; return; }
     tbody.innerHTML = rules.map((ru) => {
       const hitsBySvc = (ru.matched_services || []).join(' · ');
       const stBadge = ru.status === 'firing'
@@ -645,7 +657,7 @@ document.getElementById('alert-form').addEventListener('submit', async (e) => {
   });
   if (!r.ok) {
     const err = await r.json().catch(() => ({}));
-    msg.textContent = err.detail || 'Не удалось сохранить правило';
+    msg.textContent = err.detail || 'Не удалось сохранить алерт';
     msg.hidden = false;
     return;
   }
@@ -673,7 +685,6 @@ document.getElementById('page-prev').addEventListener('click', () => { if (state
 document.getElementById('page-next').addEventListener('click', () => { if (state.page < state.totalPages) { state.page += 1; syncUrl(false); loadTokens(); } });
 document.getElementById('log-filter').addEventListener('input', renderLogLines);
 document.getElementById('log-dedup').addEventListener('change', () => { if (state.log) loadLogFile(state.log, false); });
-document.getElementById('btn-refresh').addEventListener('click', refreshActive);
 addEventListener('popstate', () => { readUrlState(); applyTabUi(); refreshActive(); });
 
 addEventListener('DOMContentLoaded', () => {

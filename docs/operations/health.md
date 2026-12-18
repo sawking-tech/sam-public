@@ -18,10 +18,10 @@
 
 | Отказ | Признак | Действие |
 |---|---|---|
-| блок стенда | строка `components`, `GET /sam/stand/logs/<имя>` | внешний супервизор `scripts/stand_watch.py` (до 3 ретраев с состоянием в `supervisor-state.json` и логом `logs/supervisor.log`), затем `helpless` + периодический пинг `service_helpless_ping` (`workflows/self-recovery.yml`) для `cortex` |
+| блок стенда | строка `components`, `GET /sam/stand/logs/<имя>` | внешний супервизор `python -m supervisor` (до 3 ретраев с состоянием в `supervisor-state.json` и логом `logs/supervisor.log`), затем `helpless` + периодический пинг `service_helpless_ping` (`workflows/self-recovery.yml`) для `cortex` |
 | новая служба / MCP / БД | надо поставить под наблюдение без правок ядра | drop-in плагин `config/supervisor.d/*.json` или инструмент SAM `supervisor_plugin` (с гибкой нормализацией контракта пробы); базовые службы снять нельзя |
-| шлюз целиком | `/health` не отвечает | `scripts/stand_watch.py` поднимает холодный старт (`gateway/restart.py`); при повторе сбоя - чинка в `cortex` по `self-recovery` |
-| супервизор молчит | `stand_watch`, `stand_watch.health`, `logs/stand_watch.log` | `stand-silence` в workflow шлюза (перезапуск `stand_watch` через `stand_watch_keeper`) |
+| шлюз целиком | `/health` не отвечает | `python -m supervisor` поднимает холодный старт (`gateway/restart.py`); при повторе сбоя - чинка в `cortex` по `self-recovery` |
+| супервизор молчит | `stand_watch`, `supervisor.health`, `logs/supervisor.log` | `stand-silence` в workflow шлюза (перезапуск `python -m supervisor` через `supervisor.keeper`) |
 | аномалия периметра | `perimeter_anomaly` в `/sam/stand/recovery` и `supervisor-events.jsonl` | проверка изменений в `CRITICAL_SECURITY_PATHS`, `tool_policy.json`, `features.json`, `privilege.key` |
 | модель не отвечает | `main_model`, лог шлюза | `POST /sam/main-model`, `switch_main_model` |
 

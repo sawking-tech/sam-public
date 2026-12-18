@@ -34,7 +34,7 @@ def test_heartbeat_step_first_only_when_stale(tmp_path):
     fresh = lead_brief.start_steps(heartbeat_alive=lead_brief.is_live(alive, lead_brief.ALIVE_S / 60))
     assert "lead_heartbeat.py" in stale[0]
     assert not any("lead_heartbeat.py" in s for s in fresh)
-    assert any("voice.layer.ticker" in s for s in fresh) and any("logs/stand_watch.log" in s for s in fresh)
+    assert any("voice.layer.ticker" in s for s in fresh) and any("logs/supervisor.log" in s for s in fresh)
 
 
 def test_brief_sections_and_one_line_reason_without_gateway():

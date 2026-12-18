@@ -12,7 +12,7 @@
 
 Роли разделены строго по ответственности (детали эксплуатации — в [health.md](../../operations/health.md) и [stand.md](../../architecture/stand/stand.md)):
 
-### 1. Внешний детерминированный Супервизор (`supervisor/` + `scripts/stand_watch.py`, 0 LLM)
+### 1. Внешний детерминированный Супервизор (`supervisor/`, `python -m supervisor`, 0 LLM)
 - Работает по единому плагинному конвейеру (`CheckPlugin` в `supervisor/plugins.py`):
   - **Встроенные базовые службы (`BUILTIN_SERVICE_NAMES`)**: `docker:sam-mongo`, `docker:sam-qdrant`, `gateway`, `cortex`, `embedder`, `mcp`, `tts`, `voice`, `bridge`, `radar`. Их нельзя снять или переопределить пользовательским плагином (`unregister` / `config/supervisor.d/` отклоняются с ошибкой); опциональные базовые службы отключаются только через фича-флаги `config/features.json` (`requires`: `dep:*`, `feature:*`, `env:*`, `env_local_url:*`).
   - **Автообнаружение приложений**: Docker-контейнеры живых приложений (`data/apps/*/app.json` с `wanted=running`).

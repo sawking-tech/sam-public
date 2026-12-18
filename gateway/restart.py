@@ -46,7 +46,7 @@ CMD_ENV_PREFIX = "SAM_RESTART_CMD_"
 START_SCRIPT = REPO / "start_sam.ps1"
 RADAR_SCRIPT = REPO / "start_radar.ps1"
 POWERSHELL = "powershell -NoProfile -ExecutionPolicy Bypass -File"
-# Компонент -> ключ start_sam.ps1; tts - синтез Silero. Те же имена у надзора (scripts/stand_watch.py)
+# Компонент -> ключ start_sam.ps1; tts - синтез Silero. Те же имена у Супервизора (supervisor/)
 START_SWITCHES = {
     "mcp": "-Mcp", "voice": "-Voice", "bridge": "-Bridge", "tts": "-Tts", "embedder": "-Embedder",
     "client": "-Client", "cosy": "-Cosy",
@@ -114,7 +114,7 @@ def default_command(name: str, windows: bool) -> str:
 
 
 def cold_start_command(environ: Mapping[str, str], windows: bool) -> str:
-    """Подъём лежащего шлюза снаружи - надзором (scripts/stand_watch.py): SAM_RESTART_CMD_GATEWAY, на Windows по
+    """Подъём лежащего шлюза снаружи - Супервизором (`python -m supervisor`): SAM_RESTART_CMD_GATEWAY, на Windows по
     умолчанию ключ start_sam.ps1 -Gateway (гасит вкладку шлюза и открывает новую); на другой ОС без переменной - ""."""
     command = (environ.get(cmd_env(GATEWAY)) or "").strip()
     if command or not windows:

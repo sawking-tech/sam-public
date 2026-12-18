@@ -53,7 +53,7 @@ exit 0
 # Компоненты SAM для остановки и проверки дублей (10 окт). PID в .sam_pids - лаунчер wt, он выходит сразу, а вкладки
 # живут под общим WindowsTerminal: рестарт 01:50 оставил вкладки и процессы прошлого запуска, вкладка слуха
 # поднимала второй слух. Поэтому компонент ищется по командной строке, вкладка - по своему скрипту.
-# Надзор (scripts/stand_watch.py) - компонент без вкладки: его поднимают модули стенда (SAM-195), -Stop гасит.
+# Супервизор (python -m supervisor) - компонент без вкладки: его поднимают модули стенда (SAM-195), -Stop гасит.
 # Не компоненты: тикер и живость (voice.layer.ticker, scripts/lead_heartbeat.py) держит сессия Claude Code;
 # python -m voice.layer.vmic - подписчик для ручной проверки, его запускают руками.
 $SAM_COMPONENTS = @(
@@ -65,7 +65,7 @@ $SAM_COMPONENTS = @(
     [pscustomobject]@{ Key = 'Cosy';    Title = 'SAM: Cosy';    Pattern = 'voice\.layer\.tts_cosy_server' }
     [pscustomobject]@{ Key = 'Embedder'; Title = 'SAM: Embedder'; Pattern = 'gateway\.embedder_service' }   # SAM-172
     [pscustomobject]@{ Key = 'Bridge';    Title = $null;             Pattern = 'voice\.layer\.bridge' }       # без вкладки, sam_lead.ps1
-    [pscustomobject]@{ Key = 'Watch';     Title = $null;             Pattern = 'stand_watch\.py' }            # без вкладки, gateway/stand_watch_keeper.py
+    [pscustomobject]@{ Key = 'Supervisor'; Title = $null;             Pattern = '-m\s+supervisor\b' }            # без вкладки, supervisor/keeper.py
 )
 $SAM_PYTHON_EXE = @('python.exe', 'pythonw.exe')
 $SAM_SHELL_EXE  = @('powershell.exe', 'pwsh.exe')

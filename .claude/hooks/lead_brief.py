@@ -143,8 +143,8 @@ def prompt_section(gender: Callable[[], str] = gateway_gender) -> str:
 HEARTBEAT_STEP = "живость: `python -u scripts/lead_heartbeat.py` - Bash run_in_background (у Monitor лимит 30 мин)"
 START_STEPS = (
     "тикер: Monitor `python -u -m voice.layer.ticker`, если тики в эту сессию ещё не приходят",
-    # Надзор поднимают модули стенда (gateway/stand_watch_keeper.py, SAM-195); сессия только читает его лог
-    "надзор: Monitor `tail -n 0 -F logs/stand_watch.log`",
+    # Супервизор поднимают модули стенда (supervisor/keeper.py, SAM-195); сессия только читает его лог
+    "супервизор: Monitor `tail -n 0 -F logs/supervisor.log`",
     "проверка: `curl -s localhost:8000/health` - `main_model` равен claude-code; мост start_sam поднял сам",
 )
 

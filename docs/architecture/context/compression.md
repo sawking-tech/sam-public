@@ -81,7 +81,7 @@ sequenceDiagram
   end
 ```
 
-Ворота простоя (`gateway/idle_gate.py`) ждут паузы не дольше `SAM_COMPRESS_IDLE_MAX_S` (300 с). При переполнении матрицы (`above_ceiling`) сжатие запускается сразу без ожидания паузы; `/health` отдаёт `above_ceiling_s` и покомпонентную сводку `buckets` для надзора (`scripts/stand_watch.py`).
+Ворота простоя (`gateway/idle_gate.py`) ждут паузы не дольше `SAM_COMPRESS_IDLE_MAX_S` (300 с). При переполнении матрицы (`above_ceiling`) сжатие запускается сразу без ожидания паузы; `/health` отдаёт `above_ceiling_s` и покомпонентную сводку `buckets` для Супервизора (`python -m supervisor`).
 
 ## CLI для сжатия треда
 

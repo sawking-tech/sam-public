@@ -88,7 +88,7 @@ _PROCS = [
     (23, 1, "cmd.exe", 'cmd /c "python -u -m voice.layer.bridge >> logs/bridge.log"'),
     (24, 23, "python.exe", "python -u -m voice.layer.bridge"),
     (25, 1, "python.exe", "python -u -m voice.layer.ticker"),
-    (26, 1, "python.exe", "python -u scripts/stand_watch.py"),
+    (26, 1, "python.exe", "python -u -m supervisor"),
     (27, 1, "python.exe", "python -u scripts/lead_heartbeat.py"),
     (28, 1, "python.exe", "python -u -m voice.layer.vmic"),
     (29, 1, "python.exe", "python -m voice.layer.voice_bank"),
@@ -120,7 +120,7 @@ _CHILD_PROCS = ("$procs = @([pscustomobject]@{ProcessId=1; ParentProcessId=0; Na
     # checkout не трогаются
     (lambda: _targets(), ["tab Gateway 10", "tab Gateway 11", "tab Voice 12",
                           "process Gateway 20", "process Voice 21", "process Voice 22", "process Bridge 24",
-                          "process Watch 26"]),
+                          "process Supervisor 26"]),
     (lambda: _targets("Gateway"), ["tab Gateway 10", "tab Gateway 11", "process Gateway 20"]),
     (lambda: _ps(_fixture() + f"Find-SamDuplicates $procs '{STOP}' $read").splitlines(),
      ["Gateway: 2 tabs (PID 10, 11)", "Voice: 2 processes (PID 21, 22)"]),
