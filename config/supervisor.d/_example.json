@@ -1,0 +1,26 @@
+{
+  "_comment": "Пример drop-in плагина для внешнего Супервизора. Файлы с ведущим '_' пропускаются; для включения скопируйте в config/supervisor.d/<name>.json.",
+  "name": "mcp:custom-example",
+  "kind": "plugin",
+  "tier": "P2",
+  "role": "пример регистрации нового MCP-сервера, БД или микросервиса",
+  "enabled": false,
+  "_comment_requires": "Условия активности: dep:<key>, feature:<key>, env:<KEY>=<val>, env_set:<KEY>, env_local_url:<KEY>",
+  "requires": ["dep:mcp"],
+  "depends_on": [],
+  "probe": {
+    "type": "http",
+    "url": "http://127.0.0.1:${CUSTOM_MCP_PORT:-3100}/health",
+    "expect_path": "status",
+    "_comment_status_map": "Гибкая нормализация произвольного ответа пробы в статусы Супервизора (up/unhealthy/down)",
+    "status_map": {"ok": "up", "healthy": "up", "degraded": "unhealthy", "down": "down"},
+    "timeout_s": 3
+  },
+  "restart": {
+    "type": "command",
+    "env_override": "SAM_RESTART_CMD_CUSTOM_MCP",
+    "cmd": "python -m custom_mcp_server",
+    "windows_cmd": "powershell -NoProfile -Command \"Write-Host 'start custom mcp'\"",
+    "timeout_s": 60
+  }
+}

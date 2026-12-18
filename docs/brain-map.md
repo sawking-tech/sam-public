@@ -23,9 +23,9 @@ flowchart LR
 `senses` — органы чувств, `voice` — слух и речь, `cortex` — рассуждение, `memory` и `dream` — память и работа в
 паузах.
 
-- модель приходит в ход без своей истории, контекст собирает SAM ([ADR-022](adr/022-agent-system-behind-acp.md), п. 5);
-- условие вызова, важность и очередь решают, что дойдёт до модели ([ADR-020](adr/020-light-stand-workflows.md));
+- модель приходит в ход без своей истории, контекст собирает SAM ([ADR-CORTEX-001](adr/cortex/001-agent-system-behind-acp.md));
+- условие вызова, важность и очередь решают, что дойдёт до модели ([ADR-GW-002](adr/gateway/002-light-workflows-and-push-queue.md));
 - проверка, перезапуск и расписание обходятся без вызова модели;
-- тяжёлая работа с памятью идёт в паузах ([ADR-015](adr/015-memory-work-in-pauses-auto-write.md)).
+- тяжёлая работа с памятью идёт в паузах ([ADR-MEM-002](adr/memory/002-history-compression-and-pauses.md)).
 
 Устройство — [structure](architecture/structure.md), решения — [ADR](adr/README.md).

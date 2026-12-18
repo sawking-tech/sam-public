@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 # Windows: stdout → UTF-8 чтобы print() с кириллицей не падал
 # reconfigure вместо новой обёртки: обёртка над чужим буфером (захват pytest)
@@ -35,7 +35,7 @@ import httpx
 import uvicorn
 from bson import ObjectId
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, field_validator
@@ -178,7 +178,7 @@ class AgentRequest(BaseModel):
     device: Optional[str] = None
     name: Optional[str] = None
     framework: Optional[str] = None     # sam | cortex (SAM-133); пусто - SAM_AGENT_FRAMEWORK
-    peers: Optional[list[str]] = None   # кому агент Cortex может писать: id задач (ADR-022, «Кому писать»)
+    peers: Optional[list[str]] = None   # кому агент Cortex может писать: id задач (ADR-CORTEX-001, «Кому писать»)
     depth: Optional[int] = None         # поколений детей агента Cortex, до SAM_AGENT_MAX_DEPTH; пусто - без детей
     steps: Optional[int] = None         # прикидка создателя, сколько шагов на задачу; пусто - умолчание пула
     kind: Optional[str] = None          # вид работы (task_class.KINDS): выбор модели и статистика
@@ -510,7 +510,7 @@ async def replace_session_queue(session_id: str, body: ReplaceQueueRequest):
 
 @app.post("/sam/push/ack")
 async def push_ack(body: PushAckRequest):
-    """Подтверждение модели вне шлюза (ADR-020, п. 5): ход по этим сообщениям очереди push закончен."""
+    """Подтверждение модели вне шлюза (ADR-GW-002): ход по этим сообщениям очереди push закончен."""
     from .agent import push_dispatcher
     return {"acked": push_dispatcher.ack(body.ids)}
 
@@ -519,10 +519,10 @@ class StandReportBody(BaseModel):
     states: dict[str, str] = {}
 
 
-# Отчёты надзора стенда (SAM-195): время отбивки - в памяти и файле, смена - событием шины; прошлая отбивка - из файла
+# Отчёты супервизора стенда (SAM-195): время отбивки - в памяти и файле, смена - событием шины; прошлая отбивка - из файла
 _stand_reports = stand_report.StandReports(event_bus.emit, partial(stand_report.save_beat, stand_report.beat_file()),
                                            last=stand_report.load_beat(stand_report.beat_file()))
-# Старт шлюза - в окружение: ворота молчания надзора (процесс-наследник) считают молчание не раньше него
+# Старт шлюза - в окружение: ворота молчания супервизора (процесс-наследник) считают молчание не раньше него
 os.environ[stand_silence.STARTED_ENV] = str(time.time())
 
 
@@ -545,7 +545,7 @@ async def deferred_tasks_scheduler():
 
 @app.on_event("startup")
 async def log_disabled_dependencies():
-    """Печатает одну строку на старте, если часть зависимостей выключена в config/features.json (ADR-024)."""
+    """Печатает одну строку на старте, если часть зависимостей выключена в config/features.json (ADR-SYS-002)."""
     from . import features
     if line := features.default_catalog().running_without_line():
         log.warning("%s", line)
@@ -553,13 +553,13 @@ async def log_disabled_dependencies():
 
 @app.on_event("startup")
 async def keep_stand_watch():
-    """Надзор лежит - шлюз поднимает его (SAM-195, холодный старт): надзор поднимет шлюз, если упадёт он."""
+    """Супервизор лежит - шлюз поднимает его (SAM-195, холодный старт): супервизор поднимет шлюз, если упадёт он."""
     stand_watch_keeper.start("gateway")
 
 
 @app.post(stand_report.REPORT_PATH)
 async def stand_watch_report(body: StandReportBody):
-    """Отбивка надзора scripts/stand_watch.py; смена состояния уходит событием stand_change (workflow stand-health)."""
+    """Отбивка супервизора scripts/stand_watch.py; смена состояния уходит событием stand_change (workflow stand-health)."""
     return {"event": _stand_reports.accept(body.states)}
 
 
@@ -578,14 +578,14 @@ async def stand_restart(body: RestartBody):
 
 @app.get("/sam/stand/logs")
 async def stand_logs_list():
-    """Список доступных логов компонентов для борды, кастомных приложений и Cortex (ADR-030)."""
+    """Список доступных логов компонентов для борды, кастомных приложений и Cortex (ADR-SUP-001)."""
     from common import log_tail
     return JSONResponse({"logs": log_tail.list_logs()}, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/sam/stand/logs/{name}")
 async def stand_logs_tail(name: str, lines: int = 80, dedup: int = 1):
-    """Хвост лога компонента с обязательной маскировкой секретов и свёрткой повторов (ADR-030, #73)."""
+    """Хвост лога компонента с обязательной маскировкой секретов и свёрткой повторов (ADR-SUP-001, #73)."""
     from common import log_tail
     try:
         clean = log_tail.sanitize_log_name(name)
@@ -692,12 +692,84 @@ async def stand_alerts_delete(rule_id: str):
 
 @app.get("/sam/stand/recovery")
 async def stand_recovery_status(audit_tail: int = 20):
-    """Снимок состояния конечного автомата самовосстановления и журнал аудита (ADR-030, Grafana/борда)."""
-    from cortex.supervisor import read_recovery_snapshot
+    """Снимок состояния внешнего Супервизора (`helpless`, события шины, наблюдаемые службы, порядок восстановления)."""
+    from supervisor import read_supervisor_snapshot
     return JSONResponse(
-        read_recovery_snapshot(audit_tail=max(1, min(int(audit_tail), 100))),
+        read_supervisor_snapshot(audit_tail=max(1, min(int(audit_tail), 100))),
         headers={"Cache-Control": "no-store"},
     )
+
+
+class RecoveryPingBody(BaseModel):
+    component: str
+    reason: str = ""
+    fail_count: int = 0
+    down_since_ts: float = 0.0
+    ping_count: int = 0
+    tier: str = ""
+    role: str = ""
+
+
+@app.post("/sam/stand/recovery/ping")
+async def stand_recovery_ping(body: RecoveryPingBody):
+    """Периодический пинг от внешнего Супервизора: будит Cortex/workflow для починки сервиса в `helpless`."""
+    comp = body.component.strip()
+    if not comp:
+        raise HTTPException(status_code=400, detail="нужно имя компонента 'component'")
+    payload = body.model_dump()
+    payload["component"] = comp
+    event_bus.emit("service_helpless_ping", payload)
+    return JSONResponse({"ok": True, "event": "service_helpless_ping", "component": comp}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/sam/stand/supervisor/plugins")
+async def stand_supervisor_plugins_list():
+    """Список drop-in плагинов Супервизора (`config/supervisor.d/`) и защищённых базовых служб."""
+    from supervisor import BUILTIN_SERVICE_NAMES, list_plugin_files
+    from gateway.tools.supervisor import resolve_plugins_dir
+    return JSONResponse(
+        {
+            "plugins": list_plugin_files(resolve_plugins_dir()),
+            "protected_builtins": sorted(BUILTIN_SERVICE_NAMES),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/sam/stand/supervisor/plugins")
+async def stand_supervisor_plugin_register(payload: dict[str, Any] = Body(...)):
+    """Зарегистрировать drop-in плагин Супервизора в `config/supervisor.d/`. Базовые службы переопределить нельзя."""
+    from supervisor import register_plugin_file
+    from gateway.tools.supervisor import resolve_plugins_dir
+    try:
+        plugin, path = register_plugin_file(payload, resolve_plugins_dir())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return JSONResponse(
+        {
+            "ok": True,
+            "name": plugin.name,
+            "file": path.name,
+            "tier": plugin.tier,
+            "probe_type": plugin.probe.type,
+            "restart_type": plugin.restart.type,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.delete("/sam/stand/supervisor/plugins/{name}")
+async def stand_supervisor_plugin_delete(name: str):
+    """Удалить drop-in плагин Супервизора. Попытка снять базовую службу отклоняется с HTTP 400."""
+    from supervisor import unregister_plugin_file
+    from gateway.tools.supervisor import resolve_plugins_dir
+    try:
+        removed = unregister_plugin_file(name, resolve_plugins_dir())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"плагин {name!r} не найден")
+    return JSONResponse({"ok": True, "removed": name}, headers={"Cache-Control": "no-store"})
 
 
 SANDBOX_EXEC_BY = "mcp"     # кто внутри сессии в журнале тёплого контейнера
@@ -1228,11 +1300,11 @@ async def health():
     # SAM-97: несжатый хвост, последнее сжатие, ожидание паузы, ошибка; Mongo синхронна - в потоке
     body["compression"] = await asyncio.to_thread(compression_watch.status)
     from .agent import _decisions
-    body["workflow_decisions"] = _decisions().status()   # ADR-020, п. 11: точки решения в коде и их workflow
+    body["workflow_decisions"] = _decisions().status()   # ADR-GW-002: точки решения в коде и их workflow
     if _workflow_scheduler is not None:   # SAM-96: когда каждый workflow запустится и запускался
         try:
             body["workflows"] = await asyncio.to_thread(_workflow_scheduler.status)
-            body["workflow_tick"] = _workflow_scheduler.tick_status()   # ADR-020, п. 10
+            body["workflow_tick"] = _workflow_scheduler.tick_status()   # ADR-GW-002
         except Exception as e:
             body["workflows"] = {"error": str(e).splitlines()[0] if str(e) else type(e).__name__}
     body["quiet"] = await asyncio.to_thread(_quiet_book.active)   # тихие сессии (gateway/quiet_mode.py)
@@ -1249,7 +1321,7 @@ async def health():
         pass
     from .agent import fast_backoff
     body["fast_backoff"] = fast_backoff.status()   # SAM-168: сессии, где быстрая молчит после поправок, и остаток в с
-    body["stand_watch"] = _stand_reports.status()   # SAM-195: последняя отбивка надзора и её возраст
+    body["stand_watch"] = _stand_reports.status()   # SAM-195: последняя отбивка супервизора и её возраст
     return body
 
 
@@ -1277,7 +1349,7 @@ def _health_probes() -> dict:
     def _cortex():   # SAM-195: процессы Cortex в шлюзе (поставщик acp, агенты в сессиях Cortex)
         from .agent import cortex_down
         if cortex_down():
-            raise ConnectionError("процесс Cortex не жив; поднимет надзор (POST /sam/stand/restart cortex) "
+            raise ConnectionError("процесс Cortex не жив; поднимет супервизор (POST /sam/stand/restart cortex) "
                                   "или restart_component cortex")
 
     from . import features, storage as _storage_mod

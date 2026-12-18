@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 ALLOWED_KINDS = frozenset({"comment", "note"})
-CONFIG_GLOBS = ("config/*.json", "gateway/*.json", "mcp/configs/*.json")
+CONFIG_GLOBS = ("config/*.json", "config/supervisor.d/*.json", "gateway/*.json", "mcp/configs/*.json")
 EXTRA_FILES = ("version.json",)
 SKIP_EMPTY_CHECK_FILES = frozenset({"version.json"})
 

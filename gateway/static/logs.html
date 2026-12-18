@@ -109,7 +109,7 @@
     <button type="button" class="side-nav-btn" data-tab="services">Сервисы</button>
     <button type="button" class="side-nav-btn" data-tab="tokens">Токены и кэш</button>
     <button type="button" class="side-nav-btn" data-tab="alerts">Правила</button>
-    <button type="button" class="side-nav-btn" data-tab="recovery">Надзор</button>
+    <button type="button" class="side-nav-btn" data-tab="recovery">Супервизор</button>
   </div>
 </div>
 
@@ -117,7 +117,7 @@
   <div class="mon-head">
     <div>
       <h1 class="sam-h1" style="margin:0" id="page-title">Монитор</h1>
-      <p id="page-sub">Вывод сервисов, расход токенов и журнал надзора.</p>
+      <p id="page-sub">Вывод сервисов, расход токенов и журнал супервизора.</p>
     </div>
     <div class="mon-head-actions">
       <button type="button" class="sam-btn" id="btn-sections" onclick="window.SAMShell && SAMShell.openPanel()">Разделы</button>
@@ -210,10 +210,12 @@
 
   <section class="pane" id="pane-recovery" hidden>
     <div class="cards" id="rec-kpis"></div>
+    <div id="rec-helpless" style="margin-bottom:1rem"></div>
+    <div id="rec-services" style="margin-bottom:1rem"></div>
     <div class="tbl-wrap">
       <table>
         <thead>
-          <tr><th>#</th><th>Событие</th><th>Инцидент</th><th>Детали</th><th>Хэш</th></tr>
+          <tr><th>Время</th><th>Событие</th><th>Компонент / код</th><th>Детали</th></tr>
         </thead>
         <tbody id="rec-audit"></tbody>
       </table>
@@ -228,7 +230,7 @@ const TAB_META = {
   services: ['Монитор · Сервисы', 'Логи сервисов со свёрткой повторов на сервере.'],
   tokens: ['Монитор · Токены и кэш', 'Группировка по моделям, медианы задержки, тренд KV-кэша и пагинация.'],
   alerts: ['Монитор · Правила', 'Динамические хелсчеки по логам (из панели или от самой SAM) через шину событий.'],
-  recovery: ['Монитор · Надзор', 'Состояние автономного надзора и журнал проверок SHA-256.'],
+  recovery: ['Монитор · Супервизор', 'Состояние внешнего Супервизора, сервисы в helpless и лента событий.'],
 };
 
 const ROLE_LABELS = {
@@ -239,13 +241,14 @@ const ALERT_ACTION_LABELS = { investigate: 'Разбор SAM', alert_user: 'Со
 const ALERT_CREATOR_LABELS = { system: 'Система', user: 'Пользователь', sam: 'SAM' };
 const ALERT_SEV_META = { warn: ['Внимание', 'warn'], critical: ['Критично', 'bad'] };
 const STATE_META = {
-  green: ['Норма', 'ok'], degraded: ['Деградация', 'warn'], degraded_supervisor: ['Сбой надзора', 'warn'],
-  recovering: ['Восстановление', 'warn'], halted: ['Заблокирован', 'bad'], stopped: ['Выключен', 'dim'],
+  green: ['Штатно', 'ok'],
+  degraded: ['Деградация', 'warn'],
 };
-const AUDIT_META = {
-  lease_granted: ['Запуск ремонта', 'warn'], lease_revoked: ['Ремонт завершён', 'ok'],
-  halted_needs_human: ['Блокировка', 'bad'], halt_reset: ['Сброс блокировки', 'ok'],
-  mission_failed: ['Сбой ремонта', 'bad'], mission_succeeded: ['Ремонт успешен', 'ok'],
+const EVENT_META = {
+  service_helpless: ['Helpless', 'bad'],
+  service_helpless_ping: ['Пинг Cortex', 'warn'],
+  service_recovered: ['Восстановлен', 'ok'],
+  perimeter_anomaly: ['Периметр', 'warn'],
 };
 const statusBadge = (label, tone, raw = '') =>
   `<span class="badge ${tone}"${raw ? ` title="${esc(raw)}"` : ''}>${esc(label)}</span>`;
@@ -482,29 +485,82 @@ async function loadRecovery() {
     const d = await r.json();
     const st = String(d.state || 'unknown').toLowerCase();
     const [stLabel, stTone] = STATE_META[st] || [st, 'dim'];
-    const chainBadge = d.audit_chain_ok ? statusBadge('Проверен', 'ok') : statusBadge('Повреждён', 'bad');
-    const repairBadge = d.lease && d.lease.active ? statusBadge('Активен', 'warn') : statusBadge('Ожидание', 'dim');
+    const helplessMap = d.helpless || d.ownership || {};
+    const helplessList = Object.entries(helplessMap);
+    const servicesMap = d.services || {};
+    const servicesList = Object.entries(servicesMap);
+    const disabledMap = (d.watch_plan && d.watch_plan.disabled) || {};
+    const anomalies = d.anomalies || [];
+    const events = d.events || [];
     document.getElementById('rec-kpis').innerHTML = `
-      <div class="kpi"><div class="kpi-lbl">Надзор</div><div class="kpi-status">${statusBadge(stLabel, stTone, st)}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Журнал SHA-256</div><div class="kpi-status">${chainBadge}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Авторемонт</div><div class="kpi-status">${repairBadge}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Записей</div><div class="kpi-val">${d.audit_total || 0}</div></div>`;
+      <div class="kpi"><div class="kpi-lbl">Супервизор</div><div class="kpi-status">${statusBadge(stLabel, stTone, st)}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Службы</div><div class="kpi-val">${servicesList.length}</div></div>
+      <div class="kpi"><div class="kpi-lbl">В helpless</div><div class="kpi-val">${helplessList.length}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Аномалии</div><div class="kpi-val">${anomalies.length}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Событий</div><div class="kpi-val">${events.length}</div></div>`;
+
+    const helplessBox = document.getElementById('rec-helpless');
+    if (helplessBox) {
+      if (!helplessList.length) {
+        helplessBox.innerHTML = '';
+      } else {
+        helplessBox.innerHTML = `
+          <div class="tbl-wrap"><table>
+            <thead><tr><th>Сервис в helpless</th><th>Причина</th><th class="num">Сбой #</th><th class="num">Пингов Cortex</th><th class="num">Зелёных проверок</th></tr></thead>
+            <tbody>${helplessList.map(([comp, info]) => `<tr>
+              <td>${statusBadge(comp, 'bad', comp)}</td>
+              <td>${esc(info.reason || '—')}</td>
+              <td class="num">${info.fail_count ?? 0}</td>
+              <td class="num">${info.ping_count ?? 0}</td>
+              <td class="num">${info.green_streak ?? 0} / 2</td>
+            </tr>`).join('')}</tbody>
+          </table></div>`;
+      }
+    }
+
+    const svcBox = document.getElementById('rec-services');
+    if (svcBox) {
+      const disabledEntries = Object.entries(disabledMap);
+      const svcTable = servicesList.length ? `
+        <div class="tbl-wrap"><table>
+          <thead><tr><th>Служба</th><th>Tier / проба</th><th>Статус</th><th class="num">Неудач</th><th>Детали</th></tr></thead>
+          <tbody>${servicesList.map(([name, info]) => {
+            const sst = String(info.status || 'unknown').toLowerCase();
+            const tone = sst === 'up' ? 'ok' : (info.helpless ? 'bad' : 'warn');
+            const label = info.helpless ? `${sst} (helpless)` : sst;
+            return `<tr>
+              <td><strong>${esc(name)}</strong></td>
+              <td>${esc(info.tier || '—')} · <span style="color:var(--muted)">${esc(info.probe_kind || '—')}</span></td>
+              <td>${statusBadge(label, tone, sst)}</td>
+              <td class="num">${info.consecutive_failures ?? 0}</td>
+              <td>${esc(info.detail || '—')}</td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table></div>` : '';
+      const disabledHtml = disabledEntries.length
+        ? `<div style="font-size:12px;color:var(--muted);margin-top:0.5rem">Отключены по фичефлагам/конфигу: ${disabledEntries.map(([k, v]) => `${esc(k)} (${esc(v)})`).join(' · ')}</div>`
+        : '';
+      svcBox.innerHTML = svcTable + disabledHtml;
+    }
+
     const tbody = document.getElementById('rec-audit');
-    const items = (d.recent_audit || []).slice().reverse();
-    if (!items.length) { tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">Записей пока нет</td></tr>'; return; }
-    tbody.innerHTML = items.map((a) => {
-      const code = String(a.type || '');
-      const [label, tone] = AUDIT_META[code] || [code, 'dim'];
+    const items = events.slice().reverse();
+    if (!items.length) { tbody.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">Событий пока нет</td></tr>'; return; }
+    tbody.innerHTML = items.map((ev) => {
+      const code = String(ev.event || '');
+      const [label, tone] = EVENT_META[code] || [code, 'dim'];
+      const tsStr = ev.ts ? new Date(ev.ts * 1000).toLocaleTimeString('ru-RU') : '—';
+      const target = ev.component || ev.code || '—';
+      const detail = ev.reason || ev.detail || (ev.ping_count ? `пинг Cortex #${ev.ping_count}` : (ev.green_streak ? `зелёных проверок: ${ev.green_streak}` : '—'));
       return `<tr>
-      <td class="num">${a.seq ?? ''}</td>
+      <td>${esc(tsStr)}</td>
       <td>${statusBadge(label, tone, code)}</td>
-      <td>${esc(a.mission_id || a.incident_id || '—')}</td>
-      <td>${esc(a.outcome || a.reason || '—')}</td>
-      <td class="num" title="${esc(a.hash || '')}">${esc(String(a.hash || '').slice(0, 12))}…</td>
+      <td>${esc(target)}</td>
+      <td>${esc(detail)}</td>
     </tr>`;
     }).join('');
   } catch (e) {
-    document.getElementById('rec-audit').innerHTML = `<tr><td colspan="5" class="log-err">${esc(e)}</td></tr>`;
+    document.getElementById('rec-audit').innerHTML = `<tr><td colspan="4" class="log-err">${esc(e)}</td></tr>`;
   }
 }
 

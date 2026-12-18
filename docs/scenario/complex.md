@@ -22,5 +22,5 @@
 [agents](../architecture/agents/README.md). Память — [memory-search](../features/memory/memory-search.md).
 Песочница — [sandbox](../features/execution/sandbox.md). Приложения — [apps](../features/execution/apps.md).
 
-Решение об оркестраторе и воркерах — [ADR-005](../adr/005-orchestrator-and-background-workers.md),
-об агентной системе — [ADR-022](../adr/022-agent-system-behind-acp.md).
+Решение об оркестраторе и воркерах — [ADR-CORTEX-002](../adr/cortex/002-agent-loop-and-background-workers.md),
+об агентной системе — [ADR-CORTEX-001](../adr/cortex/001-agent-system-behind-acp.md).

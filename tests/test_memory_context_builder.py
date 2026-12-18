@@ -6,12 +6,12 @@ from pathlib import Path
 import pytest
 
 from cortex.core.working_board import WorkingBoard
-from cortex.supervisor.recovery_agent import RecoverySessionStore
 from memory import (
     MODE_ISOLATED_WORKFLOW,
     MODE_MIRROR_FALLBACK,
     MODE_NORMAL,
     ContextInput,
+    ContextJournal,
     block_stats,
     build_context_blocks,
     build_context_messages,
@@ -125,7 +125,7 @@ def test_ingest_to_board_or_inline_and_memory_pressure_line() -> None:
 
 
 def test_pre_turn_evict_acked_removes_confirmed_ids_from_any_depth(tmp_path: Path) -> None:
-    store = RecoverySessionStore(tmp_path, max_chars=50_000)
+    store = ContextJournal(tmp_path, max_chars=50_000)
     ids = store.append([
         {"role": "user", "content": "старая 1"},
         {"role": "assistant", "content": "ответ 1"},

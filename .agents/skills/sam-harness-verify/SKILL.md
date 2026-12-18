@@ -11,9 +11,9 @@ description: Комплексная методология тестирован�
 
 | Триггер (что меняли) | Куда смотреть одновременно (обязательно все колонки) |
 |---|---|
-| **Старт / рестарт стенда, фичефлаги, `common/features.py`, `start_sam.ps1`** | 1) `python -m common.features check dep voice\|tts\|docker` и `python -m gateway.features check ...` (exit codes совпадают с `.env`);<br>2) Таблица живых процессов (`python.exe`, `powershell.exe`): **0 процессов** выключенных модулей и **0 дублей** (`Gateway`, `MCP`, `CortexSup`);<br>3) `/health` (`200`, `disabled_modules`, `log_alerts`) + хвосты `logs/gateway.log`, `logs/mcp.log`, `logs/stand_watch.log`, `logs/embedder.log`. |
+| **Старт / рестарт стенда, фичефлаги, `common/features.py`, `start_sam.ps1`** | 1) `python -m common.features check dep voice\|tts\|docker` и `python -m gateway.features check ...` (exit codes совпадают с `.env`);<br>2) Таблица живых процессов (`python.exe`, `powershell.exe`): **0 процессов** выключенных модулей и **0 дублей** (`Gateway`, `MCP`, `stand_watch`);<br>3) `/health` (`200`, `disabled_modules`, `log_alerts`) + хвосты `logs/gateway.log`, `logs/mcp.log`, `logs/stand_watch.log`, `logs/embedder.log`. |
 | **Память, SQLite/Mongo, `ContextBuilder`, `compression`, `tasks`, `sessions`** | 1) Все эндпоинты: `/health`, `/sam/sessions`, `/sam/tasks`, `/sam/stand/tokens` (ни одного `500` и `TypeError: offset-naive`);<br>2) Живой `spawn_agent` на `store=sqlite` -> задача создана, дошла до `done`, 0 `AttributeError` в `gateway.log`;<br>3) Реальный контекст, улетевший в LLM (`/sam/stand/tokens` + `llm_request` в ленте): KV-кэш hit > 70%, стабильный `system`-префикс, нет 10+ КБ мусора в `sessions`. |
-| **Инструменты, агенты, `agent_loop`, промпты, `workflows/*.yml`, `log_alerts`** | 1) Цепочка ходов (траектория): сколько шагов заняла задача, нет ли лишних вызовов (`get_devices`, повторных `restart_component`, циклов `error-spike` -> `spawn_agent` -> `Traceback` -> `error-spike`);<br>2) Качество ответа: полный текст без обрезки по `max_tokens`/`runaway`, при самовосстановлении — строго `<silent></silent>`, без болтовни в чат;<br>3) `logs/gateway.log` и `logs/cortexsup.log`: 0 новых `Traceback` и 0 ложных `HALTED`. |
+| **Инструменты, агенты, `agent_loop`, промпты, `workflows/*.yml`, `log_alerts`** | 1) Цепочка ходов (траектория): сколько шагов заняла задача, нет ли лишних вызовов (`get_devices`, повторных `restart_component`, циклов `error-spike` -> `spawn_agent` -> `Traceback` -> `error-spike`);<br>2) Качество ответа: полный текст без обрезки по `max_tokens`/`runaway`, при самовосстановлении — строго `<silent></silent>`, без болтовни в чат;<br>3) `logs/gateway.log` и `logs/stand_watch.log`: 0 новых `Traceback` и 0 неожиданных `service_helpless`. |
 | **Любая правка UI (`/monitor`, `/apps`, `/logs`, `shell_config.py`, CSS/JS)** | 1) Открыть в Playwright **все** страницы: `/apps`, `/monitor`, `/logs?tab=services`, `/logs?tab=tokens`, `/logs?tab=alerts`, `/logs?tab=recovery`;<br>2) Проверить консоль браузера: **0 errors** (ни одного `TypeError`, `404`, `500`);<br>3) Снять скриншоты глазами на узком (~1024px) и широком экране: шапка не налезает, боковая панель открывается, прямые URL переживают F5, статусы в одном стиле и на одном языке, в чате нет внутренней кухни. |
 
 ## Шесть слоёв полной проверки (порядок прогона)
@@ -24,10 +24,10 @@ description: Комплексная методология тестирован�
   - `python -m gateway.features check dep voice` (обратная совместимость шима!)
 - Проверить процессы:
   - `0` процессов `voice.layer.voice`, `tts_silero_server`, `tts_cosy_server`, `voice.layer.bridge` при выключенных флагах;
-  - `1` процесс `gateway`, `1` `mcp`, `1` `stand_watch`, `1` `cortex.supervisor` (0 дублей).
+  - `1` процесс `gateway`, `1` `mcp`, `1` `stand_watch` (0 дублей; старый `cortex.supervisor` не запущен).
 
 ### Слой 2 — Хвосты всех логов (нулевая терпимость к немым ошибкам)
-- Просмотреть `logs/gateway.log`, `logs/mcp.log`, `logs/embedder.log`, `logs/stand_watch.log`, `logs/cortexsup.log`.
+- Просмотреть `logs/gateway.log`, `logs/mcp.log`, `logs/embedder.log`, `logs/stand_watch.log`.
 - Красные маркеры (стоп-сигнал, сразу в `plan.kdl` и чинить):
   - любой `Traceback`, `AttributeError`, `TypeError`, `NameError`, `ModuleNotFoundError`, `500 Internal Server Error`;
   - обёртка PowerShell `NativeCommandError` / `RemoteException` на `stderr`;
@@ -41,14 +41,14 @@ description: Комплексная методология тестирован�
   - `GET /sam/stand/tokens?period=7d&page=1&page_size=15` (`ok == true`, `by_group`, `trend`, `pagination`)
   - `GET /sam/stand/logs` и `GET /sam/stand/logs/gateway?lines=50&dedup=1`
   - `GET /sam/stand/alerts` (+ CRUD `POST` -> `PATCH` -> `DELETE` на тестовом правиле `smoke-tmp`)
-  - `GET /sam/stand/recovery` (`audit_chain_ok == true`)
+  - `GET /sam/stand/recovery` (`schema_version == 2`, `state == "green"` или честные `helpless`)
 
 ### Слой 4 — Цепочка ходов, контекст LLM и сквозные сценарии
 - Отправить 2–3 реальных хода разной сложности (простой ответ, ответ со списком, запуск дочернего агента `spawn_agent`):
   - **Логика цепочки:** нет лишних ходов, дублей инструментов, хождения по кругу или болтовни «упал и поднялся сам».
   - **Контекст в LLM:** проверить `input_tokens` vs `cached_input_tokens` (KV-кэш hit > 70% на 2-м ходе), нет утечки огромных сырых выводов в постоянную историю, `output` не обрезан на полуслове.
   - **Дочерний агент (`spawn_agent`):** реально создаётся в SQLite (`tasks`), выполняется и закрывается `done` без ошибок хранилища.
-  - **Негативный/хаос-тест (перед релизом):** уронить P2-сервис (`MCP`) -> автоподъём без паники; проверить реакцию `CortexSup` на нарушение периметра и чистый `--reset-halt`.
+  - **Негативный/хаос-тест (перед релизом):** уронить P2-сервис (`MCP`) -> проверка `helpless` после ретраев и автоснятия после зелёного healthcheck.
 
 ### Слой 5 — Безжалостный UI-аудит глазами (Playwright)
 Пройти все 4 маршрута (`/apps`, `/monitor`, `/logs?tab=services|tokens|alerts|recovery`):

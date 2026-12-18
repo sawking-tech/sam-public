@@ -7,7 +7,7 @@
 - строгий jail по `repo_root.resolve()` с разрешением симлинков/junction и запретом traversal;
 - блокировка секретов (`.env`, `data/secrets`, `privilege.key`, `*.key`, `*.pem`, и т.д.) на чтение, поиск и запись;
 - создание новых файлов/скриптов отключено (`repo_edit` меняет только существующие файлы);
-- файлы тулбокса, `cortex/acp/`, `cortex/supervisor/`, `gateway/acp/`, политик и гардов строго read-only;
+- файлы тулбокса, `cortex/acp/`, `supervisor/`, `gateway/acp/`, политик и гардов строго read-only;
 - санитайзинг окружения и маскировка вывода подпроцессов через `common.log_tail.scrub_log_text`;
 - запрет создания/перезаписи файлов через редиректы и запись в `repo_exec`, фильтрация опасных паттернов и `ToolPolicy`.
 """
@@ -56,7 +56,7 @@ SECRET_EXACT_NAMES = frozenset({"id_rsa", "id_ed25519", "privilege.key"})
 SECRET_DIR_PREFIXES = ("data/secrets",)
 WRITE_PROTECTED_PREFIXES = (
     "cortex/acp",
-    "cortex/supervisor",
+    "supervisor",
     "gateway/acp",
     ".git",
     ".agents/session-context/raw",
@@ -69,7 +69,6 @@ WRITE_PROTECTED_FILES = frozenset({
     "cortex/core/guard_patterns.py",
     "cortex/core/readonly_command.py",
     "cortex/core/guard_scope.py",
-    "cortex/system_map.md",
     "gateway/tool_policy.json",
     "gateway/tool_policy.py",
     "gateway/guard.py",

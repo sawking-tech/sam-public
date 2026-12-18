@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from cortex.supervisor import recovery_agent
 from gateway import recall as legacy_recall
 from gateway.repos import (
     archive_repo as legacy_archive,
@@ -26,7 +25,6 @@ from memory.repos import EVENTS_CHANNEL, THOUGHTS_CHANNEL
 
 
 def test_canonical_memory_exports_and_backward_compatible_aliases(tmp_path: Path):
-    assert ContextJournal is recovery_agent.RecoverySessionStore
     assert ContextThreadRepo is SessionRepo is legacy_session.SessionRepo
     assert MemoryRepo is legacy_memory.MemoryRepo
     assert ArchiveRepo is legacy_archive.ArchiveRepo

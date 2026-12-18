@@ -5,8 +5,7 @@
 при сохранении симметричной изоляции по умолчанию.
 
 Пользовательское описание, настройки и ручки — в [features/execution/apps.md](../../features/execution/apps.md).
-Причины контейнерной изоляции — [ADR-016](../../adr/016-sandbox-container-per-run.md) и
-[ADR-021](../../adr/021-internal-services-isolated-web-apps.md).
+Причины контейнерной изоляции — [ADR-GW-003](../../adr/gateway/003-sandbox-and-isolated-apps.md).
 
 ## C4-схема: контейнеры и границы изоляции
 

@@ -2,8 +2,9 @@
 
 `GET /health` отдаёт одной строкой, кто ведёт ход и что с блоками. Каждая проверка идёт не дольше
 `SAM_HEALTH_PROBE_TIMEOUT_S` (1 с). Для борды, кастомных приложений и внешней Grafana доступны также
-`GET /sam/stand/logs`, `GET /sam/stand/logs/{name}?lines=80` (с маскировкой секретов) и
-`GET /sam/stand/recovery` (`schema_version: 1`, состояние FSM, владение сервисами, хэш-аудит).
+`GET /sam/stand/logs`, `GET /sam/stand/logs/{name}?lines=80` (с маскировкой секретов),
+`GET /sam/stand/recovery` (`schema_version: 2`, состояние `green`/`degraded`, наблюдаемые службы, `helpless`, события шины и аномалии периметра) и
+`GET/POST/DELETE /sam/stand/supervisor/plugins` (управление пользовательскими плагинами Супервизора в `config/supervisor.d/` с защитой базовых служб `BUILTIN_SERVICE_NAMES`).
 
 | Поле `/health` | Что значит |
 |---|---|
@@ -11,18 +12,18 @@
 | `components` | `sqlite` (или `mongo`), `qdrant`, `mcp`, `cortex`: `ok`, `down: причина` или `timeout` |
 | `compression` | сжатие истории по сессиям |
 | `workflows` | загруженные workflow и точки решения |
-| `stand_watch` | когда надзор последний раз отбился, возраст в секундах |
+| `stand_watch` | когда супервизор последний раз отбился, возраст в секундах |
 
 Действия при отказе:
 
 | Отказ | Признак | Действие |
 |---|---|---|
-| блок стенда | строка `components`, `GET /sam/stand/logs/<имя>` | надзор `scripts/stand_watch.py` (до `N` ретраев), затем `helpless` + эскалация в `cortex` |
-| шлюз целиком | `/health` не отвечает | `scripts/stand_watch.py` и автономный `python -m cortex.supervisor` (`self-recovery`, порядок `P0 -> P3`) |
-| надзор молчит | `stand_watch`, `stand_watch.health`, `logs/stand_watch.log` | `stand-silence` или `cortex.supervisor` (при зелёном шлюзе перезапускает `stand_watch`) |
-| тотальная тишина (> 1 ч) | нет пингов в шине и `/health` не подтверждён | внутренний пульс `python -m cortex.supervisor --deadman` (`workflows/cortex-deadman.yml`) |
-| саботаж периметра | `HALTED` в `/sam/stand/recovery` и `recovery-audit.jsonl` | права `BreakGlassLease` не выдаются; после проверки человеком — `python -m cortex.supervisor --reset-halt` |
+| блок стенда | строка `components`, `GET /sam/stand/logs/<имя>` | внешний супервизор `scripts/stand_watch.py` (до 3 ретраев с состоянием в `supervisor-state.json` и логом `logs/supervisor.log`), затем `helpless` + периодический пинг `service_helpless_ping` (`workflows/self-recovery.yml`) для `cortex` |
+| новая служба / MCP / БД | надо поставить под наблюдение без правок ядра | drop-in плагин `config/supervisor.d/*.json` или инструмент SAM `supervisor_plugin` (с гибкой нормализацией контракта пробы); базовые службы снять нельзя |
+| шлюз целиком | `/health` не отвечает | `scripts/stand_watch.py` поднимает холодный старт (`gateway/restart.py`); при повторе сбоя - чинка в `cortex` по `self-recovery` |
+| супервизор молчит | `stand_watch`, `stand_watch.health`, `logs/stand_watch.log` | `stand-silence` в workflow шлюза (перезапуск `stand_watch` через `stand_watch_keeper`) |
+| аномалия периметра | `perimeter_anomaly` в `/sam/stand/recovery` и `supervisor-events.jsonl` | проверка изменений в `CRITICAL_SECURITY_PATHS`, `tool_policy.json`, `features.json`, `privilege.key` |
 | модель не отвечает | `main_model`, лог шлюза | `POST /sam/main-model`, `switch_main_model` |
 
-Кто что поднимает, как устроены надзор и базовый восстановительный харнес — [stand](../architecture/stand/stand.md)
-и [ADR-030](../adr/030-autonomous-recovery-supervisor-and-cortex.md).
+Кто что поднимает, как устроены внешний Супервизор и починка в Cortex — [stand](../architecture/stand/stand.md),
+[system-map](system-map.md) и [ADR-SUP-001](../adr/supervisor/001-external-supervisor-and-cortex-recovery.md).

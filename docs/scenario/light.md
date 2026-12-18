@@ -23,4 +23,4 @@ steps:
 Из чего собирать — [features](../features/README.md): рабочее место в файле — [workflows](../features/automation/workflows.md),
 проверка без модели — [guard](../features/safety/guard.md), сигнал человеку — [voice](../features/voice/voice.md).
 
-Решение о такой форме — [ADR-020](../adr/020-light-stand-workflows.md).
+Решение о такой форме — [ADR-GW-002](../adr/gateway/002-light-workflows-and-push-queue.md).

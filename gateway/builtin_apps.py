@@ -88,7 +88,7 @@ def defaults(environ: Mapping[str, str] = os.environ) -> list[Builtin]:
                 description="Лента SAM: ходы, голос, агенты, приложения; страница шлюза",
                 url=gateway + MONITOR_PATH, health=gateway + HEALTH_PATH, removable=False),
         Builtin(slug=apps.LOGS_SLUG, name="Логи",
-                description="Логи сервисов, токены и KV-кэш, аудит CortexSup; страница шлюза",
+                description="Логи сервисов, токены и KV-кэш, состояние Супервизора; страница шлюза",
                 url=gateway + LOGS_PATH, health=gateway + HEALTH_PATH, removable=False),
         Builtin(slug=apps.RADAR_SLUG, name="Радар",
                 description="Где кто дома: комнаты, места, история, устройства; отдельный сервис",
@@ -200,7 +200,7 @@ def is_up(b: Builtin, health: Health | None = None) -> bool:
 
 
 def default_health(url: str) -> bool:
-    """Ответ /health со status ok - те же проверки, что у надзора стенда."""
+    """Ответ /health со status ok - те же проверки, что у супервизора стенда."""
     from . import stand_checks       # тянет слой голоса: только когда проверка и правда нужна
     return stand_checks.health_state(stand_checks.fetch_health(url)) == stand_checks.UP
 

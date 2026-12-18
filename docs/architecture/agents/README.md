@@ -4,7 +4,7 @@
 Воркер шлюза живёт в процессе шлюза и берёт задачу из `sam.tasks`; агент Cortex работает отдельным процессом за ACP
 (Agent Client Protocol, JSON-RPC по stdio) и получает права от создателя; агент кода — внешний CLI (Claude Code,
 OpenCode), которому воркер отдаёт правку файлов и git. Решение о границе ACP и причинах —
-[ADR-022](../../adr/022-agent-system-behind-acp.md).
+[ADR-CORTEX-001](../../adr/cortex/001-agent-system-behind-acp.md).
 
 | Исполнитель | Код | Чем отличается |
 |---|---|---|

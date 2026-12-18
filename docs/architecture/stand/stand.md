@@ -2,8 +2,7 @@
 
 Стенд SAM — набор процессов, которые общаются HTTP, WebSocket, файлами шины и MongoDB; шлюз в этом наборе такой же
 компонент, как остальные. Файл описывает блоки, их подъём после падения и точки проверки. Кому шлюз отдаёт ход —
-[main-model](../gateway/main-model.md), почему голосовой слой говорит файлами — [ADR-011](../../adr/011-voice-layer.md)
-и [ADR-012](../../adr/012-voice-bus-and-leads.md).
+[main-model](../gateway/main-model.md), почему голосовой слой говорит файлами — [ADR-VOICE-001](../../adr/voice/001-duplex-voice-layer-and-audio-hub.md).
 
 ## Запуск компонентов
 
@@ -23,13 +22,13 @@ Silero и эмбеддер, агрегатор MCP, затем одной гру
 называет его и выходит, ничего не гася.
 
 `-Stop` ставит `.sam_stop`, гасит вкладки репозитория (их скрипт ждёт флаг), затем процессы компонентов по командной
-строке, контейнеры и надзор — это `Select-SamTargets` и `Stop-SamComponents` в `scripts/sam_process.ps1`. Тикер,
+строке, контейнеры и супервизор — это `Select-SamTargets` и `Stop-SamComponents` в `scripts/sam_process.ps1`. Тикер,
 живость, `voice.layer.vmic` и сессию Claude Code остановка не трогает.
 
 ## Слух и узел звука
 
 Слух и озвучка живут одним процессом `python -m voice.layer.voice`: эхоподавлению нужны сигнал колонок и сигнал
-микрофона в одном месте ([ADR-017](../../adr/017-audio-hub-virtual-mics.md)). Законченная фраза по паузе уходит в
+микрофона в одном месте ([ADR-VOICE-001](../../adr/voice/001-duplex-voice-layer-and-audio-hub.md)). Законченная фраза по паузе уходит в
 Whisper и строкой с `who` в `voice-in.jsonl`; озвучка читает `say-out.jsonl`, синтезирует и пишет судьбу реплики в
 `said.jsonl`. Подписчикам узел звука отдаёт очищенный микрофон по TCP `127.0.0.1:10210` (`SAM_VOICE_HUB_PORT`,
 `voice/layer/vmic.py`). Упавший процесс поднимает обёртка, а пропажу микрофона видно тиком `mic` и в `mic.jsonl`.
@@ -55,7 +54,7 @@ dropped, stale), `lead-in.jsonl` со входом основной модели
 
 Мост `python -u -m voice.layer.bridge` (лог `logs/bridge.log`) несёт фразу из `voice-in.jsonl` в WebSocket
 `/voice/turn`, а ответ шлюза отдаёт предложениями в `say-out.jsonl`. Прозвучавшее он отчитывает шлюзу сообщением
-`spoken`, и в историю попадает только прозвучавшее ([ADR-013](../../adr/013-history-only-spoken.md)); свои реплики SAM
+`spoken`, и в историю попадает только прозвучавшее ([ADR-VOICE-003](../../adr/voice/003-spoken-output-and-history.md)); свои реплики SAM
 из `say` идут своей очередью. Когда шлюз недоступен, мост переподключается раз в `SAM_BRIDGE_RECONNECT_S` (2 с), и голос
 в это время до шлюза не доходит; при основной модели `claude-code` сессия слышит фразу тикером. Поднять заново —
 `start_sam.ps1 -Bridge`.
@@ -70,7 +69,7 @@ dropped, stale), `lead-in.jsonl` со входом основной модели
 (`schema_version: 1`). Входы хода — `/voice/turn`, `/v1/chat/completions` и `/ws/monitor`; остальные ручки перечислены
 в [REST API](../../api/rest.md).
 
-Если шлюз лёг, вкладка поднимает его через 3 с, а без вкладки это делает надзор через 90 с. Слух, озвучка, тикер и
+Если шлюз лёг, вкладка поднимает его через 3 с, а без вкладки это делает супервизор через 90 с. Слух, озвучка, тикер и
 сессия в это время работают на шине; `say` пишет реплику в `say-out.jsonl` и одной строкой сообщает, что в монитор и
 историю она не попала.
 
@@ -103,7 +102,7 @@ dropped, stale), `lead-in.jsonl` со входом основной модели
 `lead.alive` старше 5 с, то есть живой сессии нет. Закрытую сессию вкладка не перезапускает, это решение человека.
 
 Сессия сама поднимает живость `scripts/lead_heartbeat.py` фоном, тикер `python -u -m voice.layer.ticker` под Monitor с
-тиками `voice`, `chat`, `rag`, `unheard` и `mic`, и читает строки надзора из `logs/stand_watch.log`. Говорит она через
+тиками `voice`, `chat`, `rag`, `unheard` и `mic`, и читает строки супервизора из `logs/stand_watch.log`. Говорит она через
 `python -m voice.layer.say`, а текст без озвучки отдаёт ключом `--text-only`. Инструменты SAM приходят MCP-сервером
 `sam` (`mcp/sam_server.py`), он прописан строкой в локальном `.mcp.json` (файл в `.gitignore`) и в агрегатор стенда не
 входит.
@@ -116,7 +115,7 @@ dropped, stale), `lead-in.jsonl` со входом основной модели
 
 Агент SAM для задачи — либо воркер в процессе шлюза (`gateway/worker.py`), либо сессия Cortex
 (`gateway/cortex_workers.py`, каркас `cortex` или `SAM_AGENT_FRAMEWORK`,
-[ADR-022](../../adr/022-agent-system-behind-acp.md)); задача живёт в MongoDB `sam.tasks`. У модели в шлюзе есть
+[ADR-CORTEX-001](../../adr/cortex/001-agent-system-behind-acp.md)); задача живёт в MongoDB `sam.tasks`. У модели в шлюзе есть
 `spawn_agent`, `list_agents`, `send_to_agent` и `cancel_agent`, итог приходит меткой `[TASK_DONE]`. У основной модели
 вне шлюза те же действия дают `create_agent` и `answer_agent` MCP `sam` поверх `POST /sam/agents` и `POST /sam/inject`,
 а вопрос и итог агента приходят тиком `chat` с `session: task:<id>`.
@@ -139,7 +138,7 @@ dropped, stale), `lead-in.jsonl` со входом основной модели
 ## Память
 
 Факты и история разговоров лежат в MongoDB `:27017` (контейнер `sam-mongo`: коллекции `_memories`, `sessions`,
-`sessions_archive`) и в Qdrant `:6333` ([ADR-009](../../adr/009-memory-mongo-truth-qdrant-index.md)). У модели в шлюзе
+`sessions_archive`) и в Qdrant `:6333` ([ADR-MEM-003](../../adr/memory/003-memory-truth-and-vector-index.md)). У модели в шлюзе
 есть `remember`, `list_memories`, `update_memory` и `forget`; у Claude Code — `memory_search` и `remember` MCP `sam`
 поверх `GET /sam/memory/search` и `POST /sam/memory`.
 
@@ -153,12 +152,12 @@ dropped, stale), `lead-in.jsonl` со входом основной модели
 Claude Code — полем `facts` в тике `chat` или тиком `rag` с временем входа.
 
 Сжатие истории ставит шина шлюза после записи реплики (`gateway/compression_watch.py`,
-[ADR-008](../../adr/008-history-compression-window-archive.md)). Оно ждёт паузы в разговоре `SAM_IDLE_S` (30 с) и не
+[ADR-MEM-002](../../adr/memory/002-history-compression-and-pauses.md)). Оно ждёт паузы в разговоре `SAM_IDLE_S` (30 с) и не
 дольше `SAM_COMPRESS_IDLE_MAX_S` (300 с), а на потолке несжатого (`SAM_COMPRESS_CEILING`, 28 сообщений, или
 `SAM_COMPRESS_CEILING_TOKENS`, 2100) идёт сразу; окно, каскад и архив описаны в
 [compression](../context/compression.md). Видно его в `/health` → `compression.sessions`, где по каждой сессии лежат
 `pending_msgs`, `pending_tokens`, `above_ceiling`, `last_ok`, `waiting_s`, `running_s` и `last_error`; те же числа
-показывает шапка монитора, а вставшее сжатие называет строка надзора `compress:<сессия> stalled`.
+показывает шапка монитора, а вставшее сжатие называет строка супервизора `compress:<сессия> stalled`.
 
 Если база упала, `/health` покажет `mongo` или `qdrant` в состоянии down; поднять — `docker compose -f
 docker/docker-compose.dev.yml up -d`.
@@ -167,7 +166,7 @@ docker/docker-compose.dev.yml up -d`.
 
 Агрегатор `mcp/mcp_aggregator.py` слушает `POST http://localhost:3000/mcp` по протоколу Streamable HTTP и собирает
 серверы из `mcp/configs/local.json`: скиллы, радар (при `SAM_RADAR=1`), fetch и time. Это инструменты устройств —
-команды, окна, браузер, файлы ([ADR-001](../../adr/001-mcp-aggregator-per-device.md)). Шлюз зовёт их через `mcp_call`
+команды, окна, браузер, файлы ([ADR-MCP-001](../../adr/mcp/001-mcp-aggregator-and-stand-mcp.md)). Шлюз зовёт их через `mcp_call`
 воркера по `mcp_url` устройства из каталога, а устройство регистрирует `mcp/client_agent.py`. `/health` и `tools/list`
 показывают состав; на 10 окт в списке было 62 инструмента устройств. Инструментов SAM здесь нет: сервер `sam` подключён
 только сессии Claude Code, иначе агенты получили бы смену модели и запись в память через `mcp_call`.
@@ -180,12 +179,12 @@ docker/docker-compose.dev.yml up -d`.
 claude mcp add --scope project --transport http sam-stand http://localhost:3000/mcp  # .mcp.json, в .gitignore
 ```
 
-## Надзор
+## Супервизор
 
-Надзор — процесс `python -u scripts/stand_watch.py` с логом `logs/stand_watch.log`; поднимает его
+Супервизор — процесс `python -u scripts/stand_watch.py` с логом `logs/stand_watch.log`; поднимает его
 `gateway/stand_watch_keeper.py` от имени любого долгоживущего модуля. Раз в `SAM_STAND_WATCH_KEEP_S` (30 с) шлюз, слух,
 мост, агрегатор MCP и радар смотрят файл `stand_watch.health` в шине: если файла нет или он старше
-`SAM_STAND_WATCH_HEALTH_STALE_S` (10 с), надзор запускается скрытым процессом, отвязанным от модуля. Пока лежит
+`SAM_STAND_WATCH_HEALTH_STALE_S` (10 с), супервизор запускается скрытым процессом, отвязанным от модуля. Пока лежит
 `.sam_stop`, он не поднимается. Экземпляр один: замок `stand_watch.lock` в шине, и второй запуск выходит одной строкой.
 
 Проверки собраны в `gateway/stand_checks.py`, те же самые у перезапуска: `/health` шлюза, MCP, эмбеддера
@@ -200,42 +199,42 @@ claude mcp add --scope project --transport http sam-stand http://localhost:3000/
 x2`, `compress:<сессия> stalled`. Сжатие считается вставшим, когда несжатого выше потолка, последнее сжатие старше
 `SAM_STAND_WATCH_COMPRESS_STALE_S` (600 с), нового не идёт и паузы оно не ждёт.
 
-Надзор поднимает упавшее сам. Если шлюз лежит дольше `SAM_STAND_WATCH_GATEWAY_DOWN_S` (90 с), идёт команда холодного
+Супервизор поднимает упавшее сам. Если шлюз лежит дольше `SAM_STAND_WATCH_GATEWAY_DOWN_S` (90 с), идёт команда холодного
 старта `SAM_RESTART_CMD_GATEWAY`, на Windows по умолчанию `start_sam.ps1 -Gateway`, и её вывод пишется в
 `logs/restart-gateway.log`. Cortex шлюз поднимает при своём старте (`SAM_CORTEX_WARM`, по умолчанию да), а если его
-процесс умер, надзор просит шлюз поднять его заново. Если Cortex лежит при живом шлюзе дольше
-`SAM_STAND_WATCH_CORTEX_DOWN_S` (30 с), надзор зовёт `POST /sam/stand/restart cortex` без `force`, и шлюз поднимает
-только не живые процессы, не трогая идущие ходы. Остальное Cortex чинит сам по событию надзора. Когда подъём не помог,
+процесс умер, супервизор просит шлюз поднять его заново. Если Cortex лежит при живом шлюзе дольше
+`SAM_STAND_WATCH_CORTEX_DOWN_S` (30 с), супервизор зовёт `POST /sam/stand/restart cortex` без `force`, и шлюз поднимает
+только не живые процессы, не трогая идущие ходы. Остальное Cortex чинит сам по событию супервизора. Когда подъём не помог,
 срок до следующей попытки удваивается, но не больше `SAM_STAND_WATCH_BACKOFF_MAX` (8) сроков: шлюз от 90 с до 12 мин,
 Cortex от 30 с до 4 мин. Компонент встал — срок снова исходный.
 
 Отчёт шлюзу уходит через `POST /sam/stand/watch` раз в `SAM_STAND_WATCH_BEAT_S` (30 с) и сразу при смене состояния. Шлюз
 (`gateway/stand_report.py`) сам считает смену, пишет отбивку в `data/stand_watch_beat.json`
 (`SAM_STAND_WATCH_BEAT_FILE`, файл переживает рестарт) и отдаёт её событием `stand_change` с полями `changes`, `down`,
-`up` и `restart`; на событие подписан workflow `stand-health`. Если шлюз недоступен, надзор работает дальше, пишет
+`up` и `restart`; на событие подписан workflow `stand-health`. Если шлюз недоступен, супервизор работает дальше, пишет
 строку в stderr не чаще раза в минуту и повторяет отчёт следующим опросом.
 
-Молчание надзора видно по `/health` → `stand_watch` с полями `last_beat` и `age_s`. Workflow `stand-silence` раз в
+Молчание супервизора видно по `/health` → `stand_watch` с полями `last_beat` и `age_s`. Workflow `stand-silence` раз в
 минуту зовёт условие вызова модели `python -m gateway.stand_silence`: если отбивок нет дольше `SAM_STAND_WATCH_SILENT_S`
 (90 с) от последней отбивки или от старта шлюза (`SAM_GATEWAY_STARTED_AT`), условие печатает причину, и модель
-проверяет `/health` шлюза, MCP, эмбеддера и радара, поднимает упавшее и говорит человеку, что надзор молчит. Один и тот
+проверяет `/health` шлюза, MCP, эмбеддера и радара, поднимает упавшее и говорит человеку, что супервизор молчит. Один и тот
 же вывод второй раз модель не будит.
 
-Взаимный контроль и автономное восстановление при отказе шлюза описаны в
-[ADR-030](../../adr/030-autonomous-recovery-supervisor-and-cortex.md): исчерпав попытки рестарта по конкретному сервису,
-надзор переводит его в `helpless` (`BUS_DIR/control-ownership.json`, команды надзора по сервису не идут) и шлёт
-эскалацию с хвостом лога в `BUS_DIR/supervisor-events.jsonl`. Автономный `python -m cortex.supervisor` (демон, `--once`
-или `--deadman` в `workflows/cortex-deadman.yml`) ведёт конечный автомат (`fsm.py`), восстанавливает службы по порядку
-`P0 -> P3` (`topology.py`) через встроенный `recovery_agent.py` и явно возвращает владение надзору после подтверждённого
-восстановления.
+Внешний Супервизор и фоновая починка силами Cortex описаны в
+[ADR-SUP-001](../../adr/supervisor/001-external-supervisor-and-cortex-recovery.md): исчерпав ретраи по конкретному
+сервису (`max_retries = 3`), `scripts/stand_watch.py` через пакет `supervisor/` переводит его в `helpless`
+(`BUS_DIR/supervisor-ownership.json`, перестаёт трогать и рестартить именно этот сервис) и пишет событие
+`service_helpless` с хвостом лога в `BUS_DIR/supervisor-events.jsonl`. Дальше в фоне срабатывает обычный чистый Cortex
+по скиллу `self-recovery` и порядку `P0 -> P3` (`supervisor/topology.py`). Как только healthcheck сервиса становится
+зелёным `2` раза подряд (`GREEN_STREAK_AUTO_CLEAR`), Супервизор снимает `helpless` автоматически.
 
 ## Перезапуск компонента
 
 Инструмент `restart_component` есть у основной модели и у воркеров, у ведущего — одноимённый инструмент MCP `sam` поверх
-`POST /sam/stand/restart`. Решение и исполнение лежат в `gateway/restart.py`, а имена общие с надзором: `gateway`,
+`POST /sam/stand/restart`. Решение и исполнение лежат в `gateway/restart.py`, а имена общие с супервизором: `gateway`,
 `mcp`, `voice`, `bridge`, `tts` (Silero), `embedder`, `client`, `cosy`, `radar`, `cortex`.
 
-Перед перезапуском идёт health check теми же проверками, что у надзора: поднявшийся компонент получает ответ «уже
+Перед перезапуском идёт health check теми же проверками, что у супервизора: поднявшийся компонент получает ответ «уже
 поднялся» без действия, ведь вкладка поднимает упавшее за 3 с. Ключ `force` проверку пропускает — после правки кода
 компонента или по прямой просьбе. У `client` и `cosy` проверки нет, они перезапускаются всегда.
 
@@ -320,7 +319,7 @@ flowchart LR
  HB --> ALIVE -.->|доступность claude-code| MM
  CC -->|say| SOUT
  CC -->|"POST reply, agents, inject"| GW
- CC -->|"MCP, ADR-019"| MCP
+ CC -->|"MCP, ADR-MCP-001"| MCP
  VT -->|delta| BR --> SOUT
  SOUT --> SAYO --> TTS
  SAYO --> SAID --> BR -->|spoken| VT
@@ -333,7 +332,7 @@ flowchart LR
 
 Текстовый ход `POST /v1/chat/completions` идёт через `runner.run_turn` с guard, критиком ответа и повторами. Голосовой
 ход `/voice/turn` — один вызов LLM без guard и критики, а действие уходит воркеру через `spawn_agent`
-([speech.md](../../features/voice/speech.md), [ADR-010](../../adr/010-voice-turn-one-llm-call.md)).
+([speech.md](../../features/voice/speech.md), [ADR-VOICE-002](../../adr/voice/002-fast-voice-and-main-correction.md)).
 
 ## Настройки и пороги
 
@@ -341,14 +340,14 @@ flowchart LR
 |---|---|---|
 | пауза перед подъёмом упавшего | 3 с | `$RESTART_PAUSE`, `scripts/sam_process.ps1` |
 | проверка дублей после старта | 5 с | `$DUP_CHECK_S`, `start_sam.ps1` |
-| проверка надзора модулем | `SAM_STAND_WATCH_KEEP_S`, 30 с | `gateway/stand_watch_keeper.py` |
-| свежесть живости надзора | `SAM_STAND_WATCH_HEALTH_STALE_S`, 10 с | там же |
+| проверка супервизора модулем | `SAM_STAND_WATCH_KEEP_S`, 30 с | `gateway/stand_watch_keeper.py` |
+| свежесть живости супервизора | `SAM_STAND_WATCH_HEALTH_STALE_S`, 10 с | там же |
 | опрос компонентов | `SAM_STAND_WATCH_POLL_S`, 15 с | `scripts/stand_watch.py` |
 | отбивка шлюзу | `SAM_STAND_WATCH_BEAT_S`, 30 с | там же |
 | шлюз лежит до подъёма | `SAM_STAND_WATCH_GATEWAY_DOWN_S`, 90 с | там же |
 | Cortex лежит до подъёма | `SAM_STAND_WATCH_CORTEX_DOWN_S`, 30 с | там же |
 | предел удвоения срока | `SAM_STAND_WATCH_BACKOFF_MAX`, 8 сроков | там же |
-| молчание надзора | `SAM_STAND_WATCH_SILENT_S`, 90 с | `gateway/stand_silence.py` |
+| молчание супервизора | `SAM_STAND_WATCH_SILENT_S`, 90 с | `gateway/stand_silence.py` |
 | вставшее сжатие | `SAM_STAND_WATCH_COMPRESS_STALE_S`, 600 с | `scripts/stand_watch.py` |
 | ожидание команды перезапуска | `SAM_RESTART_WAIT_S`, 60 с | `gateway/restart.py` |
 | ожидание ходов при перезапуске шлюза | `SAM_RESTART_SELF_MAX_WAIT_S`, 120 с | там же |

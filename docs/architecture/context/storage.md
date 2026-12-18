@@ -3,7 +3,7 @@
 По умолчанию источник правды — локальный файл SQLite (`data/sam.db`, `SAM_STORE=sqlite`, WAL + JSON1 + FTS5), а
 векторное оглавление фактов памяти — файловый Qdrant (`data/qdrant` при пустом `QDRANT_URL`). MongoDB
 (`SAM_STORE=mongo`) и сетевой Qdrant (`QDRANT_URL`) подключаются как опциональные провайдеры за той же границей
-(`gateway/storage.py`, [ADR-029](../../adr/029-zero-docker-local-storage.md)).
+(`gateway/storage.py`, [ADR-SYS-001](../../adr/001-zero-docker-local-storage.md)).
 
 Поиск по памяти описан в [memory-search](../../features/memory/memory-search.md), здесь схема сущностей.
 

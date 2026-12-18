@@ -19,11 +19,11 @@ gantt
     v0.8 first public release, CI, auto-restart, harness layout    :done, s7, after s6, 2000ms
 
     section Now (0.9.0)
-    Feature flags & JSON metadata (ADR-024, ADR-028)               :done, s8, after s7, 1000ms
-    Zero-Docker startup: SQLite WAL + file Qdrant (#15, ADR-029)   :done, s9, after s8, 2000ms
+    Feature flags & JSON metadata (ADR-SYS-002)                    :done, s8, after s7, 1000ms
+    Zero-Docker startup: SQLite WAL + file Qdrant (#15, ADR-SYS-001):done, s9, after s8, 2000ms
     Browser apps without Docker + SAMApp postMessage + sam-data    :done, s10, after s9, 1500ms
-    Decoupled common/ + autonomous cortex/core & supervisor (#27)  :done, s11, after s10, 2000ms
-    Live supervisor escalation, tamper checks & break-glass (#34)  :s12, after s11, 1500ms
+    Decoupled common/ + autonomous cortex/core & memory/ (#27)     :done, s11, after s10, 2000ms
+    External supervisor/ + helpless auto-clear & repo tools (#34)  :done, s12, after s11, 1500ms
 
     section Next (1.0.0)
     Move from MCP to CLI tools & Google A2A agent protocol         :s13, after s12, 2500ms
@@ -40,8 +40,8 @@ gantt
 | Версия | Что меняется для SAM |
 |---|---|
 | `0.1`–`0.4` | Базовый домашний агент: голос (Whisper + синтез), память с фасетным поиском и архивом, фоновые воркеры, учёт токенов, цепочка запасных LLM и первые ADR. |
-| `0.6` | Команда агентов с правами и пулом шагов, двухмодельный голос (`ADR-014`, `ADR-027`), тысячи фоновых `workflows` без задержки речи, голосовой слой на файловой шине. |
-| `0.7` | Живые приложения в изолированных контейнерах (`ADR-021`), тёплая песочница с пакетами и сетью по запросу, панель `/apps`, личный слой `data/SAM.md`. |
+| `0.6` | Команда агентов с правами и пулом шагов, двухмодельный голос (`ADR-VOICE-002`), тысячи фоновых `workflows` без задержки речи, голосовой слой на файловой шине. |
+| `0.7` | Живые приложения в изолированных контейнерах (`ADR-GW-003`), тёплая песочница с пакетами и сетью по запросу, панель `/apps`, личный слой `data/SAM.md`. |
 | `0.8` | Первый публичный релиз: переработанная документация, единая раскладка правил/скиллов, CI с параллельными тестами, автоматический перезапуск упавших компонентов, радар на паузе. |
-| `0.9` (текущая) | Единые фича-флаги (`config/features.json`), базовый self-hosted запуск без Docker (SQLite WAL + файловый Qdrant, `#15`), браузерные приложения `runtime="browser"` без контейнеров с `SAMApp` `postMessage`-мостом и `sam-data/`, чистый слой `common/` и автономный `cortex/` (`#27`), проактивное самовосстановление и контроль целостности (`#34`, `ADR-030`). |
+| `0.9` (текущая) | Единые фича-флаги (`config/features.json`), базовый self-hosted запуск без Docker (SQLite WAL + файловый Qdrant, `#15`), браузерные приложения `runtime="browser"` без контейнеров с `SAMApp` `postMessage`-мостом и `sam-data/`, чистый слой `common/`, автономный `cortex/` (`#27`), внешний Надзор `supervisor/` с автоснятием `helpless` (`ADR-SUP-001`) и встроенные `repo_*`-инструменты в Cortex. |
 | `1.0` (следующая) | Уход от MCP-агрегатора в пользу прямых CLI-инструментов и протокола Google A2A (Agent-to-Agent) для межагентного взаимодействия; сетевые провайдеры хранилища (PostgreSQL / MongoDB) за `gateway/storage.py`; общий контейнер-пул для лёгких серверных утилит; многоузловой стенд и возвращение радара присутствия. |

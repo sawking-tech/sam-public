@@ -1,4 +1,4 @@
-"""Тревога по тишине надзора (SAM-195): ворота gateway/stand_silence.py, workflow stand-silence.yml на настоящей
+"""Тревога по тишине супервизора (SAM-195): ворота gateway/stand_silence.py, workflow stand-silence.yml на настоящей
 команде ворот, возраст отбивки в /health. Подменены файл отбивки (tmp_path), окружение и шаг основной модели."""
 import os
 from functools import partial
@@ -23,11 +23,11 @@ def _beat(at):
 
 @pytest.mark.parametrize("beat, started, now, alarm", [
     (_beat(AT), AT - 600, AT + SILENT, False),            # ровно порог - ещё не тревога
-    (_beat(AT), AT - 600, AT + SILENT + 1, True),         # надзор замолчал
+    (_beat(AT), AT - 600, AT + SILENT + 1, True),         # супервизор замолчал
     (None, AT, AT + SILENT, False),                        # файла нет, шлюз только поднялся
     (None, AT, AT + SILENT + 1, True),                     # файла нет дольше порога после старта
-    (_beat(AT - 3600), AT, AT + 30, False),                # старая отбивка, шлюз только поднялся: надзор не успел
-    (_beat(AT - 3600), AT, AT + SILENT + 1, True),         # после подъёма шлюза надзор так и молчит
+    (_beat(AT - 3600), AT, AT + 30, False),                # старая отбивка, шлюз только поднялся: супервизор не успел
+    (_beat(AT - 3600), AT, AT + SILENT + 1, True),         # после подъёма шлюза супервизор так и молчит
     (_beat(AT), None, AT + SILENT + 1, True),              # ворота вне шлюза: только отбивка
     (None, None, AT, True),                                # отбивок не было, старт неизвестен
 ], ids=["at-threshold", "silent", "fresh-start", "no-file", "restart-grace", "silent-after-restart",
@@ -40,7 +40,7 @@ def test_one_silence_is_one_reason_so_the_model_wakes_once():
     """Вывод ворот не меняется, пока молчание то же: ворота с тем же выводом модель не будят."""
     first = ss.silence(_beat(AT), AT - 600, AT + SILENT + 1, SILENT)
     assert first == ss.silence(_beat(AT), AT - 600, AT + 3600, SILENT)
-    assert "надзор стенда молчит" in first and "\n" not in first
+    assert "супервизор стенда молчит" in first and "\n" not in first
     assert first != ss.silence(_beat(AT + 600), AT - 600, AT + 3600, SILENT)   # новое молчание - новый повод
 
 
@@ -51,7 +51,7 @@ def test_gateway_start_is_read_from_the_environment(raw, expected):
 
 @pytest.fixture
 def silent_supervisor(tmp_path, monkeypatch):
-    """Отбивка час назад, шлюз запущен два часа назад: надзор молчит."""
+    """Отбивка час назад, шлюз запущен два часа назад: супервизор молчит."""
     import time
     path = tmp_path / "beat.json"
     sr.save_beat(path, _beat(time.time() - 3600))
@@ -62,7 +62,7 @@ def silent_supervisor(tmp_path, monkeypatch):
 
 def test_gate_command_prints_the_reason_or_nothing(silent_supervisor, capsys):
     import time
-    assert ss.main() == 0 and "надзор стенда молчит" in capsys.readouterr().out
+    assert ss.main() == 0 and "супервизор стенда молчит" in capsys.readouterr().out
     sr.save_beat(silent_supervisor, _beat(time.time()))
     assert ss.main() == 0 and capsys.readouterr().out == ""
 
@@ -78,7 +78,7 @@ async def test_stand_silence_workflow_alarms_once_through_the_real_gate_command(
     await s.run_once(flow, ctx, store.get(flow.name).get("gate"))
     assert len(calls) == 1
     src, text, session = calls[0]
-    assert src == wf.source("stand-silence", "alarm") and "надзор стенда молчит" in text
+    assert src == wf.source("stand-silence", "alarm") and "супервизор стенда молчит" in text
     assert "8000/health" in text and "8010/health" not in text        # радар по умолчанию выключен, его в списке нет
     assert "mcp_call" in text                        # проверка с ПК стенда, не из песочницы
     await s.run_once(flow, ctx, store.get(flow.name).get("gate"))

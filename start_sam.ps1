@@ -486,9 +486,6 @@ if ($FEAT_VOICE) {
 Push-Location $ROOT
 & $PYTHON -m gateway.stand_watch_keeper
 Pop-Location
-# Автономный надзор Cortex (ADR-030, #45): скрытый процесс, лог logs/cortexsup.log, гасится по -Stop
-Queue-Component "SAM: CortexSup" "$PYTHON -m cortex.supervisor"
-$pids += Launch-WT "SAM: CortexSup"
 $pids | Set-Content $PIDFILE
 if (-not $NoLead) { Start-LeadSession $ROOT }
 

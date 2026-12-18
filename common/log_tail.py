@@ -1,7 +1,8 @@
-"""Безопасное чтение хвоста логов компонентов (ADR-030).
+"""Безопасное чтение хвоста логов компонентов.
 
-Общий leaf-модуль для надзора (`scripts/stand_watch.py`), ручки борда (`GET /sam/stand/logs`)
-и автономного восстановителя (`cortex/supervisor/runner.py`). Не зависит от `gateway/`.
+Общий leaf-модуль для внешнего Надзора (`scripts/stand_watch.py`, `supervisor/`)
+и ручки борда (`GET /sam/stand/logs`). Не зависит от `gateway/`.
+Соответствует `docs/adr/supervisor/001-external-supervisor-and-cortex-recovery.md`.
 """
 from __future__ import annotations
 

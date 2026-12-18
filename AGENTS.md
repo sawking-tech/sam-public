@@ -70,10 +70,10 @@ SAM (Smart Ambient Mate) - система мониторинга, реагиро
 | `gateway/runner.py` | `SAMAgentRunner.run` → `run_turn(deps)`. Один user turn: история, RAG, guard, agent_loop, voice gate, action-verb retry |
 | `gateway/agent_loop.py` | Универсальный async loop: OpenAI tools + Harmony + custom text-parse, loop guard, dedup, parallel tool exec |
 | `gateway/worker.py` | `WorkerDeps` + `run_worker / run_worker_task / resume_worker_task` (SAM-38). ContextVars `worker_session_var`, `worker_last_answer_var` |
-| `gateway/agent_budget.py` | Шаги агента - пул на дерево (ADR-022, «Бюджет дерева»): `SAM_AGENT_STEPS` (30) на задачу, выдача основной модели не больше `SAM_AGENT_STEPS_CAP` (100); ход только из каналов шаг не тратит, бесплатных вызовов на задачу - `SAM_AGENT_CHANNEL_CALLS` (10) |
+| `gateway/agent_budget.py` | Шаги агента - пул на дерево (`ADR-CORTEX-002`, «Бюджет дерева»): `SAM_AGENT_STEPS` (30) на задачу, выдача основной модели не больше `SAM_AGENT_STEPS_CAP` (100); ход только из каналов шаг не тратит, бесплатных вызовов на задачу - `SAM_AGENT_CHANNEL_CALLS` (10) |
 | `gateway/privilege_key.py` | Ключ привилегий (заголовок `X-SAM-Privilege`) для `POST /sam/agents`, `/sam/agents/{id}/grant`, `/sam/main-model`, `/sam/llm/switch`, даже с этой машины; лежит в `data/secrets`, его держит MCP sam |
-| `gateway/push_queue.py`, `gateway/push_dispatch.py` | Очередь push в основную модель (ADR-020): alone / batch / merge, ровные пачки параллельно по местам модели, подтверждение или повтор каждого пункта |
-| `gateway/speech_meta.py` | Что не звучит (ADR-003): любой парный блок `<имя>...</имя>` - мета для монитора и workflow, рассуждение, молчание |
+| `gateway/push_queue.py`, `gateway/push_dispatch.py` | Очередь push в основную модель (`ADR-GW-002`): alone / batch / merge, ровные пачки параллельно по местам модели, подтверждение или повтор каждого пункта |
+| `gateway/speech_meta.py` | Что не звучит (`ADR-VOICE-003`): любой парный блок `<имя>...</имя>` - мета для монитора и workflow, рассуждение, молчание |
 | `gateway/llm_client.py` | LLM adapter layer (cooldown, 429 backoff, 403 quota, 500/503 skip) |
 | `gateway/token_usage.py` | SAM-48: usage каждого вызова LLM с сессией и ролью (`usage_scope`), приёмник - `TokenUsageRepo` |
 | `gateway/llm_router.py` | Выбор LLM по задаче + prompt_format детект |
@@ -119,13 +119,14 @@ SAM (Smart Ambient Mate) - система мониторинга, реагиро
 | `gateway/tools/dialogue_notes.py` | `dialogue_context`, `update_dialogue_notes` (шаги workflow, SAM-131) |
 | `gateway/tools/amend_reply.py` | `amend_reply` (шаг workflow, SAM-166) |
 | `gateway/tools/apps.py` | `app_make`, `app_update`, `app_list`, `app_stop` (живые приложения, SAM-183) |
+| `gateway/tools/supervisor.py` | `supervisor_plugin` (`list`/`register`/`unregister` плагинов в `config/supervisor.d/`, защита базовых служб) |
 
 ### Memory (`memory/`, автономный слой, `-> gateway = 0`)
 
 | Файл | Назначение |
 |------|------------|
 | `memory/context_builder.py` | Сборка промпта под KV-кэш: стабильный `system` префикс -> история -> динамический хвост (`WorkingBoard`, ассоциации) |
-| `memory/context_journal.py` | `ContextJournal`: Checkpoint + WAL с монотонным `seq`/`watermark_seq`, переживает недоступность БД (ADR-031) |
+| `memory/context_journal.py` | `ContextJournal`: Checkpoint + WAL с монотонным `seq`/`watermark_seq`, переживает недоступность БД (`ADR-MEM-001`) |
 | `memory/segments.py` | Зональная семантическая нумерация блоков (`t`/`b`/`a`) без поломки KV-кэша |
 | `memory/associations.py` | Система ассоциаций поверх Qdrant/эмбеддера с `AssociationCircuit` (мягкое самоустранение при отказе) |
 | `memory/repos/` | Чистые репозитории (`ContextThreadRepo`, `MemoryRepo`, `ArchiveRepo`, `DialogueNotesRepo`, `SoulRepo`); в `gateway/repos/` тонкие алиасы |
@@ -136,7 +137,14 @@ SAM (Smart Ambient Mate) - система мониторинга, реагиро
 |------|------------|
 | `workflow_engine/engine.py` | Планировщик сценариев (`workflows/*.yml`), подписка на `EventBus`, тики и аренда |
 | `workflow_engine/spec.py`, `gates.py`, `ask.py` | Парсер YAML-спецификаций, ворота условий и вызов модели |
-| `workflow_engine/push_queue.py`, `push_dispatch.py` | Очередь и диспетчер push в основную модель (ADR-020) |
+| `workflow_engine/push_queue.py`, `push_dispatch.py` | Очередь и диспетчер push в основную модель (`ADR-GW-002`) |
+
+### Supervisor (`supervisor/`, автономный слой, `0` LLM, `-> gateway/cortex = 0`)
+
+| Файл | Назначение |
+|------|------------|
+| `supervisor/plugins.py`, `probes.py`, `restarts.py` | Единый контракт плагинов (`CheckPlugin`, `config/features.json`, `data/apps/`, `config/supervisor.d/`), защита базовых служб `BUILTIN_SERVICE_NAMES`, нормализация контрактов проб и детерминированные рестарты |
+| `supervisor/state_store.py`, `logger.py`, `ownership.py`, `escalation.py` | Персистентное состояние (`supervisor-state.json`), ротируемый лог (`logs/supervisor.log`), карта `helpless`, эскалация и периодический пинг Cortex (`ADR-SUP-001`) |
 
 ### Repos (gateway/repos/)
 Mongo CRUD - DI для тестов с mongomock:
@@ -147,7 +155,7 @@ Mongo CRUD - DI для тестов с mongomock:
 | `gateway/repos/session_repo.py` | session history CRUD |
 | `gateway/repos/meta_repo.py` | `_sessions_meta`: кэш сводного summary для компрессии |
 | `gateway/repos/token_usage_repo.py` | `_token_usage`: запись вызовов и `totals_by_role` по сессии |
-| `gateway/repos/archive_repo.py` | архив сжатых сообщений (ADR-008) |
+| `gateway/repos/archive_repo.py` | архив сжатых сообщений (`ADR-MEM-002`) |
 | `gateway/repos/dialogue_notes_repo.py` | заметки основной модели о разговоре (SAM-131) |
 | `gateway/repos/soul_repo.py` | `_soul`: разделы души, версии, история для отката |
 
@@ -155,7 +163,7 @@ Mongo CRUD - DI для тестов с mongomock:
 
 | Файл | Назначение |
 |------|------------|
-| `cortex/acp/agent.py` | Свой агент за ACP (ADR-022): сессия с MCP, ход через `gateway/agent_loop.py`, отмена, разрешения, инъекция `_sam/inject` |
+| `cortex/acp/agent.py` | Свой агент за ACP (`ADR-CORTEX-001`): сессия с MCP, ход через `gateway/agent_loop.py`, отмена, разрешения, инъекция `_sam/inject` |
 | `cortex/acp/mcp_tools.py` | Инструменты MCP сессии через SDK `mcp`: схемы для модели, реестр для разбора текста, вызов |
 | `cortex/acp/updates.py` | События цикла → обновления сессии ACP (текст потоком, вызов и итог инструмента) |
 | `cortex/acp/stdio.py` | Потоки протокола на исходных stdin/stdout, `print` - в stderr |
@@ -170,7 +178,7 @@ Mongo CRUD - DI для тестов с mongomock:
 | Файл | Назначение |
 |------|------------|
 | `gateway/static/monitor.html` | Рабочее окно SAM (WebSocket-лента, сессии, задачи, настройки, дом, душа) |
-| `gateway/static/logs.html`, `gateway/token_analytics.py` | Встроенное приложение «Монитор» (`/logs`): боковая панель (`Сервисы`, `Токены и кэш`, `Правила`, `Надзор`), прямые URL (`?tab=`), аналитика токенов в стиле CCR и динамические правила-хелсчеки (`common/log_alerts.py`) |
+| `gateway/static/logs.html`, `gateway/token_analytics.py` | Встроенное приложение «Монитор» (`/logs`): боковая панель (`Сервисы`, `Токены и кэш`, `Правила`, `Супервизор`), прямые URL (`?tab=`), аналитика токенов в стиле CCR и динамические правила-хелсчеки (`common/log_alerts.py`) |
 | `gateway/radar_switch.py` | Выключатель радара `SAM_RADAR`, по умолчанию выключен: выключенный радар не виден модели и стенду, все места спрашивают здесь |
 | `radar/` | Радар присутствия отдельным приложением (SAM-198): `python -m radar.presence_service` (:8010, `start_radar.ps1`), функции для SAM - `radar/presence_sam_api.py` (`/sam/tools/*`), шлюз зовёт их через `gateway/radar_client.py` и модулей радара не импортирует, страница - `radar/static/` |
 | `gateway/soul_api.py` | REST души: `/sam/soul`, запись и откат с ключом привилегий или ключом команд |
@@ -205,7 +213,7 @@ powershell -File start_sam.ps1
 запущено, - рестарт (порты 8000/3000, мост). Мост второй раз не запускается: скрипт ищет его процесс по командной
 строке. Вкладка открывается, только если `data/voice/bus/lead.alive` старше 5 с (тот же порог, что у шлюза);
 `-NoLead` её не открывает. `-Stop` и рестарт гасят вкладки-надзиратели этого репозитория и процессы компонентов по
-командной строке, мост тоже; сессию Claude Code, тикер, надзор и живость не трогают. Чужой процесс на 8000 или 3000
+командной строке, мост тоже; сессию Claude Code, тикер, супервизор и живость не трогают. Чужой процесс на 8000 или 3000
 не гасится: скрипт называет его, а шлюз или агрегатор не поднимает. Терминал, команда, аргументы
 и первое сообщение сессии - `SAM_LEAD_TERMINAL`, `SAM_LEAD_COMMAND`, `SAM_LEAD_ARGS`, `SAM_LEAD_PROMPT` (окружение
 или `.env`).
@@ -217,7 +225,7 @@ powershell -File start_sam.ps1
 `.claude/hooks/lead_brief.py` печатает их в разделе «Старт»:
 - живость сессии: `python -u scripts/lead_heartbeat.py` (Bash run_in_background, без лимита Monitor), если
   `lead.alive` не обновляется;
-- тикер: Monitor `python -u -m voice.layer.ticker`; строки надзора: Monitor `tail -n 0 -F logs/stand_watch.log` (надзор
+- тикер: Monitor `python -u -m voice.layer.ticker`; строки супервизора: Monitor `tail -n 0 -F logs/stand_watch.log` (супервизор
   поднимают модули стенда, SAM-195).
 Сессия, открытая руками, получает тот же бриф, пока тикер писал в шину последние 10 минут.
 Проверка: `/health` - `main_model` и `components`; MCP - `tools/list` не пуст; один процесс на компонент.
@@ -247,8 +255,8 @@ LLM_ADAPTER=openai     # openai (по умолчанию, AsyncOpenAI с нат�
 ## Архитектура (кратко)
 - **Gateway**: FastAPI тонкий роутер (`gateway/main.py`)
 - **Agent**: свой цикл `gateway/agent_loop.py`, вызовы через AsyncOpenAI, litellm - запасным (`LLM_ADAPTER`). Из пакета qwen_agent берутся только `BaseTool` и `register_tool` для схем tools (`gateway/agent.py:31`), его агент не используется
-- **Оркестратор и воркеры** (ADR-005): главный агент разговаривает сам, действие на устройстве или поиск отдаёт `spawn_agent`, воркер выполняет в фоне и возвращает итог через `[TASK_DONE]`
-- **Голосовая система**: звучит весь текст ответа, кроме парных блоков `<имя>...</имя>` (ADR-003, `gateway/speech_meta.py`)
+- **Оркестратор и воркеры** (`ADR-CORTEX-002`): главный агент разговаривает сам, действие на устройстве или поиск отдаёт `spawn_agent`, воркер выполняет в фоне и возвращает итог через `[TASK_DONE]`
+- **Голосовая система**: звучит весь текст ответа, кроме парных блоков `<имя>...</имя>` (`ADR-VOICE-003`, `gateway/speech_meta.py`)
 - **История**: MongoDB нейтральный формат (`role: tool_call`), форматируется при чтении под модель
 - **Qdrant API**: `.search()` устарел → использовать `.query_points(...).points`
 - **LLM стратегии**: `harmony` (gpt-oss-20b, special tokens), `qwen`/`standard` (`<tool_call>` теги)

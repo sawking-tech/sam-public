@@ -1,6 +1,6 @@
 """Проверка внутренних ссылок документации: файл, названный в README или docs, существует.
 
-CI зовёт это на каждый PR. Ловит ссылку вида `docs/features/apps.md` или [текст](docs/adr/021-...md),
+CI зовёт это на каждый PR. Ловит ссылку вида `docs/features/apps.md` или [текст](docs/adr/gateway/003-sandbox-and-isolated-apps.md),
 у которой файла нет: переезд документа оставляет за собой такие ссылки, и в живом дереве они не видны.
 
 Запуск:
@@ -26,6 +26,7 @@ FILE_EXT = (".md", ".py", ".json", ".yml", ".yaml", ".ps1", ".sh", ".html", ".tx
 # Каталоги репозитория: имя в бэктиках проверяется, только если начинается с одного из них.
 # Иначе `agent_loop.py` в тексте читается как путь, хотя это имя модуля
 TRACKED_DIRS = ("docs/", "gateway/", "voice/", "radar/", "scripts/", "tests/", "mcp/", "cortex/",
+                "supervisor/", "memory/", "workflow_engine/", "common/",
                 "workflows/", "docker/", "n8n-workflows/", ".claude/", ".agents/")
 # data/ - данные стенда, вне git: ссылка на файл там правильна и на CI не проверяема
 UNCHECKED_PREFIXES = ("data/", "logs/", ".claude/session-context/", ".agents/session-context/",

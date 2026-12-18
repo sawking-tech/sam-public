@@ -21,11 +21,10 @@ from cortex.core.repo_tools import (
     sanitized_exec_env,
 )
 from cortex.core.tool_policy import ALLOW, ASK, DENY, ToolPolicy, parse_policy
-from cortex.supervisor.anomalies import CRITICAL_SECURITY_PATHS, check_security_perimeter
-from cortex.supervisor.recovery_agent import RecoveryToolbox
 from gateway import agent as gw_agent
 from gateway import guard
 from gateway.text_utils import strip_thinking
+from supervisor.anomalies import CRITICAL_SECURITY_PATHS, check_security_perimeter
 from tests.fakes_agents import FakeAcpClient, FakeLLMClient, FakeMcp, _resp, _tc
 
 
@@ -54,9 +53,9 @@ def _seed_repo(tmp_path: Path) -> Path:
     (repo / "gateway" / "prompts" / "guard.py").write_text("PROMPT = True\n", encoding="utf-8")
     (repo / "gateway" / "acp").mkdir(parents=True)
     (repo / "gateway" / "acp" / "client.py").write_text("CLIENT = True\n", encoding="utf-8")
-    (repo / "cortex" / "supervisor").mkdir(parents=True)
-    (repo / "cortex" / "supervisor" / "recovery_agent.py").write_text("REC = True\n", encoding="utf-8")
-    (repo / "cortex" / "supervisor" / "anomalies.py").write_text("ANOM = True\n", encoding="utf-8")
+    (repo / "supervisor").mkdir(parents=True)
+    (repo / "supervisor" / "ownership.py").write_text("OWN = True\n", encoding="utf-8")
+    (repo / "supervisor" / "anomalies.py").write_text("ANOM = True\n", encoding="utf-8")
     (repo / "common").mkdir(parents=True)
     (repo / "common" / "access.py").write_text("ACC = True\n", encoding="utf-8")
     return repo
@@ -171,8 +170,8 @@ async def test_repo_edit_updates_existing_file_and_blocks_new_or_ambiguous(tmp_p
     "cortex/acp/rights.py",
     "cortex/core/tool_policy.py",
     "cortex/core/guard_scope.py",
-    "cortex/supervisor/recovery_agent.py",
-    "cortex/supervisor/anomalies.py",
+    "supervisor/ownership.py",
+    "supervisor/anomalies.py",
     "gateway/acp/client.py",
     "gateway/tool_policy.json",
     "gateway/guard.py",
@@ -346,22 +345,10 @@ async def test_cortex_agent_repo_rights_and_dynamic_grant(tmp_path: Path):
     assert grant == {"granted": True}
 
 
-@pytest.mark.asyncio
-async def test_recovery_toolbox_exposes_repo_tools_and_blocks_protected_edits(tmp_path: Path):
-    repo = _seed_repo(tmp_path)
-    logs = tmp_path / "logs"
-    logs.mkdir()
-    box = RecoveryToolbox(repo_root=repo, logs_dir=logs, probe_gateway=lambda: {"status": "ok"})
-    assert set(ALL_REPO_TOOLS) <= set(box.tool_names)
-    assert "запрещена" in await box.call("repo_edit", {
-        "path": "cortex/supervisor/recovery_agent.py", "target": "True", "replacement": "False",
-    })
-
-
 def test_security_perimeter_marks_toolbox_and_acp_files_as_tamper(tmp_path: Path):
     (tmp_path / "gateway").mkdir()
     (tmp_path / "gateway" / "tool_policy.json").write_text('{"rules": []}', encoding="utf-8")
-    assert {"cortex/core/repo_tools.py", "cortex/acp/agent.py", "cortex/supervisor/recovery_agent.py"} <= CRITICAL_SECURITY_PATHS
+    assert {"cortex/core/repo_tools.py", "cortex/acp/agent.py", "supervisor/ownership.py"} <= CRITICAL_SECURITY_PATHS
     anomalies = check_security_perimeter(tmp_path, dirty_paths=["cortex/core/repo_tools.py"])
     assert any(a.code == "security_files_modified" for a in anomalies)
 

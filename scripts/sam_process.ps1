@@ -66,7 +66,6 @@ $SAM_COMPONENTS = @(
     [pscustomobject]@{ Key = 'Embedder'; Title = 'SAM: Embedder'; Pattern = 'gateway\.embedder_service' }   # SAM-172
     [pscustomobject]@{ Key = 'Bridge';    Title = $null;             Pattern = 'voice\.layer\.bridge' }       # без вкладки, sam_lead.ps1
     [pscustomobject]@{ Key = 'Watch';     Title = $null;             Pattern = 'stand_watch\.py' }            # без вкладки, gateway/stand_watch_keeper.py
-    [pscustomobject]@{ Key = 'CortexSup'; Title = 'SAM: CortexSup';  Pattern = 'cortex\.supervisor\b' }       # автономный надзор Cortex (ADR-030, #45)
 )
 $SAM_PYTHON_EXE = @('python.exe', 'pythonw.exe')
 $SAM_SHELL_EXE  = @('powershell.exe', 'pwsh.exe')

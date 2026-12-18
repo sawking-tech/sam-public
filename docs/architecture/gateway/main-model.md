@@ -6,7 +6,7 @@
 для стендов без API ключа: терминал с запущенным `claude` работает прокси, шлюз говорит с ним файлами шины; тем же
 обходом подключается любой другой такой CLI (kimi и подобные). Поэтому по умолчанию стоит `SAM_MAIN_MODELS=llm`,
 а `claude-code` включается явно. Решение —
-[ADR-018](../../adr/018-main-model-concrete-models.md).
+[ADR-SYS-004](../../adr/004-llm-router-and-main-model.md).
 
 ```mermaid
 flowchart TD

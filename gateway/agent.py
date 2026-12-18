@@ -2084,6 +2084,26 @@ class LoadSkillTool(BaseTool):
         return _skills.load_skill_impl(p, _skills_index)
 
 
+@register_tool("supervisor_plugin")
+class SupervisorPluginTool(BaseTool):
+    description = (
+        "Регистрация, список и снятие пользовательских плагинов внешнего Супервизора (`config/supervisor.d/`): "
+        "подключать под наблюдение и авто-рестарт новые БД, MCP или микросервисы с гибкой нормализацией ответа "
+        "пробы (`expect_path`, `status_map`, `ok_exit_codes`, `ts_field`). Базовые службы стенда "
+        "(gateway, cortex, mcp, embedder, voice, bridge, tts, radar, docker:sam-mongo, docker:sam-qdrant) "
+        "защищены от снятия или переопределения."
+    )
+    parameters = [
+        {"name": "action", "type": "string", "description": "list | register | unregister", "required": True},
+        {"name": "name", "type": "string", "description": "Имя плагина (для unregister или register без обёртки plugin)"},
+        {"name": "plugin", "type": "object", "description": "JSON-объект плагина: {name, tier, role, probe, restart, requires, depends_on}"},
+    ]
+    def call(self, params, **kwargs):
+        from .tools import supervisor as _sup_tool
+        p = params if isinstance(params, dict) else json.loads(params)
+        return _sup_tool.supervisor_plugin_impl(p)
+
+
 @register_tool("log_alert")
 class LogAlertTool(BaseTool):
     description = (
@@ -2360,8 +2380,9 @@ MAIN_TOOL_NAMES = [
     "recall_history",
     # Перезапуск компонента стенда без вопроса (SAM-195)
     "restart_component",
-    # Динамические правила-хелсчеки по логам (#74)
+    # Динамические правила-хелсчеки по логам (#74) и плагины внешнего Супервизора (ADR-SUP-001)
     "log_alert",
+    "supervisor_plugin",
     # Рабочее место задачи: ветка от dev в своей папке (SAM-234, ADR-026)
     "workspace",
     # План одним вызовом, без shell (SAM-235)
@@ -2467,6 +2488,7 @@ TOOL_IMPL: dict[str, callable] = {
     "list_capabilities": lambda p: _async_wrap(_impl_list_capabilities, p),
     "load_skill":       lambda p: _async_wrap(lambda x: _skills.load_skill_impl(x, _skills_index), p),
     "log_alert":        lambda p: _async_wrap(lambda x: __import__("gateway.tools.log_alerts", fromlist=["log_alert_impl"]).log_alert_impl(x), p),
+    "supervisor_plugin": lambda p: _async_wrap(lambda x: __import__("gateway.tools.supervisor", fromlist=["supervisor_plugin_impl"]).supervisor_plugin_impl(x), p),
     "sync_skills":      lambda p: _async_wrap(sync_skills, p),
     "noop":              lambda p: _async_wrap(lambda x: f"OK noop: {x.get('reason','')[:100]}", p),
     "set_env":          lambda p: _async_wrap(_impl_set_env, p),
@@ -2523,7 +2545,7 @@ from .prompts import WORKER_SYSTEM as _WORKER_SYSTEM  # noqa: E402
 WORKER_TOOL_NAMES = ["list_memories", "search_web", "mcp_call", "claude_delegate", "sandbox_run", "sandbox_exec",
                      "app_make", "app_update", "app_list", "app_call", "app_stop",
                      "list_capabilities", "load_skill", "report_status", "ask_creator",
-                     "estimate_steps", "request_steps", "grant_steps", "restart_component", "workspace", "plan",
+                     "estimate_steps", "request_steps", "grant_steps", "restart_component", "supervisor_plugin", "workspace", "plan",
                      "list_agents", "set_agent_effort", "agent_info"]
 
 # Текущий llm_config и session_id (устанавливаются при каждом запросе)
@@ -3626,7 +3648,7 @@ def cortex_down() -> bool:
 
 
 async def warm_cortex() -> None:
-    """Старт шлюза: поднять Cortex сразу. Не поднялся - строка в лог, health покажет down, надзор попросит перезапуск.
+    """Старт шлюза: поднять Cortex сразу. Не поднялся - строка в лог, health покажет down, супервизор попросит перезапуск.
     Держать поднятым шлюз начинает после попытки: пока процесс встаёт, health не говорит down."""
     global _cortex_warm_failed
     if not CORTEX_WARM:
@@ -3647,7 +3669,7 @@ async def warm_cortex() -> None:
 
 async def _close_cortex(only_dead: bool = False) -> int:
     """Перезапуск Cortex (SAM-195): закрыть процессы и поднять их сразу, не дожидаясь хода: Cortex чинит стенд, ему
-    нельзя лежать до первого хода. only_dead - только не живые (надзор): живой сосед и его ход не рвутся. Не поднялся
+    нельзя лежать до первого хода. only_dead - только не живые (супервизор): живой сосед и его ход не рвутся. Не поднялся
     - строка в лог, его поднимет ход или следующий перезапуск."""
     global _cortex_warm_failed
     try:
@@ -3672,7 +3694,7 @@ async def _close_cortex(only_dead: bool = False) -> int:
 
 # Перезапуск компонентов стенда из хода (SAM-195): шлюз ждёт конца ходов по воротам простоя
 async def _component_state(name: str) -> str | None:
-    """Health check перед перезапуском: Cortex - по процессам этого шлюза, остальное - как у надзора."""
+    """Health check перед перезапуском: Cortex - по процессам этого шлюза, остальное - как у супервизора."""
     from . import stand_checks
     if name == _restart.CORTEX:
         return stand_checks.DOWN if cortex_down() else stand_checks.UP

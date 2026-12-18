@@ -6,8 +6,9 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from common import log_tail
-from cortex.supervisor import runner as sup_runner
 from gateway.main import app
+import supervisor as sup_pkg
+from supervisor import status as sup_status
 
 
 def test_stand_logs_and_recovery_endpoints(tmp_path: Path, monkeypatch) -> None:
@@ -28,18 +29,23 @@ def test_stand_logs_and_recovery_endpoints(tmp_path: Path, monkeypatch) -> None:
             name, logs_dir=logs_dir, lines=lines, max_bytes=max_bytes, mask_secrets=mask_secrets
         ),
     )
-    orig_snap = sup_runner.read_recovery_snapshot
+    orig_snap = sup_status.read_supervisor_snapshot
     monkeypatch.setattr(
-        sup_runner,
-        "read_recovery_snapshot",
-        lambda bus_dir=bus_dir, *, audit_tail=20: orig_snap(bus_dir=bus_dir, audit_tail=audit_tail),
+        sup_status,
+        "read_supervisor_snapshot",
+        lambda bus_dir=bus_dir, repo_root=tmp_path, *, audit_tail=20: orig_snap(
+            bus_dir=bus_dir, repo_root=repo_root, audit_tail=audit_tail, dirty_paths=[]
+        ),
     )
-    import cortex.supervisor as sup_pkg
     monkeypatch.setattr(
         sup_pkg,
-        "read_recovery_snapshot",
-        lambda bus_dir=bus_dir, *, audit_tail=20: orig_snap(bus_dir=bus_dir, audit_tail=audit_tail),
+        "read_supervisor_snapshot",
+        lambda bus_dir=bus_dir, repo_root=tmp_path, *, audit_tail=20: orig_snap(
+            bus_dir=bus_dir, repo_root=repo_root, audit_tail=audit_tail, dirty_paths=[]
+        ),
     )
+    (tmp_path / "gateway").mkdir(exist_ok=True)
+    (tmp_path / "gateway" / "tool_policy.json").write_text('{"rules": []}', encoding="utf-8")
 
     client = TestClient(app)
 
@@ -63,10 +69,66 @@ def test_stand_logs_and_recovery_endpoints(tmp_path: Path, monkeypatch) -> None:
     assert r_rec.status_code == 200
     assert r_rec.headers.get("cache-control") == "no-store"
     rec = r_rec.json()
-    assert rec["schema_version"] == 1
+    assert rec["schema_version"] == 2
     assert rec["state"] == "green"
+    assert "helpless" in rec
+    assert "events" in rec
     assert "recovery_order" in rec
     assert "ownership" in rec
+    assert "services" in rec
+    assert "watch_plan" in rec
+
+
+def test_stand_supervisor_plugins_and_recovery_ping_api(tmp_path: Path, monkeypatch) -> None:
+    from gateway.main import event_bus
+
+    plugins_dir = tmp_path / "supervisor.d"
+    monkeypatch.setenv("SAM_SUPERVISOR_PLUGINS_DIR", str(plugins_dir))
+
+    seen_events = []
+    monkeypatch.setattr(event_bus, "emit", lambda name, payload=None: seen_events.append((name, payload or {})))
+
+    client = TestClient(app)
+
+    r_ping_bad = client.post("/sam/stand/recovery/ping", json={"component": " "})
+    assert r_ping_bad.status_code == 400
+
+    r_ping = client.post(
+        "/sam/stand/recovery/ping",
+        json={"component": "mcp", "reason": "port closed", "fail_count": 4, "ping_count": 2},
+    )
+    assert r_ping.status_code == 200
+    assert seen_events and seen_events[0][0] == "service_helpless_ping"
+    assert seen_events[0][1]["component"] == "mcp"
+
+    # Нельзя переопределить или снять базовую службу
+    r_deny_post = client.post(
+        "/sam/stand/supervisor/plugins",
+        json={"name": "gateway", "probe": {"type": "tcp", "port": 8000}},
+    )
+    assert r_deny_post.status_code == 400
+    assert client.delete("/sam/stand/supervisor/plugins/cortex").status_code == 400
+
+    r_post = client.post(
+        "/sam/stand/supervisor/plugins",
+        json={
+            "name": "svc:custom-db",
+            "tier": "P2",
+            "probe": {"type": "tcp", "host": "127.0.0.1", "port": 5432},
+            "restart": {"type": "docker_container", "container": "sam-pg"},
+        },
+    )
+    assert r_post.status_code == 200
+    assert r_post.json()["name"] == "svc:custom-db"
+
+    r_get = client.get("/sam/stand/supervisor/plugins")
+    assert r_get.status_code == 200
+    body = r_get.json()
+    assert [p["name"] for p in body["plugins"]] == ["svc:custom-db"]
+    assert "docker:sam-mongo" in body["protected_builtins"]
+
+    assert client.delete("/sam/stand/supervisor/plugins/svc:custom-db").status_code == 200
+    assert client.delete("/sam/stand/supervisor/plugins/svc:custom-db").status_code == 404
 
 
 import logging

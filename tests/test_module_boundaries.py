@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SAM_PACKAGES = frozenset({"common", "gateway", "cortex", "memory", "workflow_engine", "voice", "radar", "mcp"})
+SAM_PACKAGES = frozenset({"common", "gateway", "cortex", "memory", "workflow_engine", "supervisor", "voice", "radar", "mcp"})
 MIGRATED_LEAF_MODULES = frozenset({"env", "access", "privilege_key", "secret_mask", "app_tools", "speech_meta"})
 # Храповик (ratchet) на срок жизни sys.modules-алиасов в gateway/: число не может расти, только уменьшаться до 0
 LEGACY_LEAF_TESTS_CEILING = 32
@@ -44,7 +44,7 @@ def test_gateway_has_no_imports_from_voice_cycle_eliminated():
     assert violations == [], f"Цикл gateway -> voice запрещён (#27 P0): {violations}"
 
 
-@pytest.mark.parametrize("pkg", ["cortex", "radar", "voice", "mcp"])
+@pytest.mark.parametrize("pkg", ["cortex", "radar", "voice", "mcp", "supervisor"])
 def test_packages_import_leaf_utils_from_common_not_gateway(pkg):
     violations = []
     for rel, line, target in _iter_imports(REPO_ROOT / pkg):
@@ -54,7 +54,7 @@ def test_packages_import_leaf_utils_from_common_not_gateway(pkg):
     assert violations == [], f"{pkg}/ должен импортировать leaf-утилиты из common/*: {violations}"
 
 
-@pytest.mark.parametrize("pkg", ["cortex", "memory", "workflow_engine"])
+@pytest.mark.parametrize("pkg", ["cortex", "memory", "workflow_engine", "supervisor"])
 def test_autonomous_packages_have_zero_imports_from_gateway(pkg):
     violations = []
     for rel, line, target in _iter_imports(REPO_ROOT / pkg):
@@ -63,7 +63,7 @@ def test_autonomous_packages_have_zero_imports_from_gateway(pkg):
     assert violations == [], f"{pkg}/ должен быть автономен от gateway/ (#27, #47, #60): {violations}"
 
 
-@pytest.mark.parametrize("pkg", ["cortex", "memory", "workflow_engine"])
+@pytest.mark.parametrize("pkg", ["cortex", "memory", "workflow_engine", "supervisor"])
 def test_autonomous_packages_have_zero_imports_from_organs(pkg):
     local_mcp = frozenset(p.stem for p in (REPO_ROOT / "mcp").glob("*.py"))
     violations = []
@@ -74,6 +74,19 @@ def test_autonomous_packages_have_zero_imports_from_organs(pkg):
         elif parts[0] == "mcp" and len(parts) >= 2 and parts[1] in local_mcp:
             violations.append(f"{rel}:{line} -> {target}")
     assert violations == [], f"{pkg}/ не должен импортировать органы напрямую: {violations}"
+
+
+@pytest.mark.parametrize("src_pkg, forbidden_pkg", [
+    ("cortex", "supervisor"),
+    ("supervisor", "cortex"),
+])
+def test_cortex_and_supervisor_are_mutually_independent(src_pkg: str, forbidden_pkg: str):
+    """cortex/ (чистая агентная платформа) и supervisor/ (внешний Супервизор) не импортируют друг друга."""
+    violations = []
+    for rel, line, target in _iter_imports(REPO_ROOT / src_pkg):
+        if target == forbidden_pkg or target.startswith(f"{forbidden_pkg}."):
+            violations.append(f"{rel}:{line} -> {target}")
+    assert violations == [], f"{src_pkg}/ не должен импортировать {forbidden_pkg}/: {violations}"
 
 
 def test_legacy_leaf_alias_imports_in_tests_do_not_grow():

@@ -1,4 +1,4 @@
-"""Надзор стенда (scripts/stand_watch.py): сигнал, что сжатие истории встало (SAM-97)."""
+"""Супервизор стенда (scripts/stand_watch.py): сигнал, что сжатие истории встало (SAM-97)."""
 import importlib.util
 from pathlib import Path
 
@@ -76,7 +76,7 @@ def test_report_goes_on_change_at_once_and_otherwise_once_per_beat(reported, now
 
 
 class _Gateway:
-    """Шлюз для надзора: принимает или отказывает, пишет принятые отчёты."""
+    """Шлюз для супервизора: принимает или отказывает, пишет принятые отчёты."""
 
     def __init__(self):
         self.up, self.got = True, []
@@ -99,7 +99,7 @@ def test_change_missed_while_gateway_was_down_arrives_after_it_is_back():
     for t in range(15, 90, 15):                    # пять опросов без шлюза, мост упал
         clock[0] = t
         assert not rep.tick({**start, "bridge": sw.DOWN})
-    assert len(warns) == 2 and all("\n" not in w and "надзор работает дальше" in w for w in warns)
+    assert len(warns) == 2 and all("\n" not in w and "супервизор работает дальше" in w for w in warns)
 
     gw.up, clock[0] = True, 90
     assert rep.tick({**ALL_UP, "voice": sw.UP, "bridge": sw.DOWN})        # отбивке ещё рано: ушло как смена

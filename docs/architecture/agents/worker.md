@@ -2,7 +2,7 @@
 
 Воркер — фоновый исполнитель внутри процесса шлюза: он берёт задачу из `sam.tasks`, работает своим циклом со своими
 инструментами и возвращает итог создателю, а главный агент пересказывает этот итог человеку. Разговор и работа идут
-разными ходами и не ждут друг друга ([ADR-005](../../adr/005-orchestrator-and-background-workers.md)). Где воркеры живут
+разными ходами и не ждут друг друга ([ADR-CORTEX-002](../../adr/cortex/002-agent-loop-and-background-workers.md)). Где воркеры живут
 на стенде — [stand](../stand/stand.md), блок «Агенты»; агенты Cortex и агент кода — [README](README.md).
 
 Код: `gateway/worker.py` держит `run_worker`, `run_worker_task`, `resume_worker_task` и `WorkerDeps`; `gateway/agent.py`
