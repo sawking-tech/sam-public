@@ -28,6 +28,18 @@ from datetime import datetime
 from typing import Awaitable, Callable, Protocol
 
 from memory.segments import parse_index_selector, split_semantic_blocks
+from memory.semantic_compression import (
+    ChunkItem,
+    ConservationViolationError,
+    SemanticPool,
+    build_narrow_merge_message,
+    build_tail_analysis_message,
+    parse_and_build_pool,
+    parse_narrow_block,
+    plan_from_pool,
+    select_fallback_slice,
+    select_from_pool,
+)
 
 from . import token_usage
 from .env import env_float, env_int
@@ -127,6 +139,17 @@ class BucketSpec:
 _compress_hashes: dict[str, str] = {}    # session_id → hash последнего сжатия
 _compress_in_progress: set[str] = set()  # защита от параллельных запусков
 _failed_at: dict[str, float] = {}        # session_id → time.monotonic() последнего сбоя фонового сжатия
+_semantic_pools: dict[str, SemanticPool] = {}  # session_id → кэшированный пул семантических заготовок (#104)
+
+
+def get_semantic_pool(session_id: str) -> SemanticPool | None:
+    """Вернуть текущий кэшированный пул семантической компрессии сессии."""
+    return _semantic_pools.get(session_id)
+
+
+def clear_semantic_pool(session_id: str) -> None:
+    """Очистить кэшированный пул семантической компрессии сессии."""
+    _semantic_pools.pop(session_id, None)
 
 
 # ─── Protocols (тип-документация зависимостей) ─────────────────────────────────
@@ -2532,3 +2555,352 @@ async def compress_session_history(
         parts_msg.append(f"Каскад бакетов: объединено {merged_summaries} сводок.")
     parts_msg.append(f"В БД: {len(remaining)} записей.")
     return " ".join(parts_msg)
+
+
+# ─── Семантическая компрессия с пулом заготовок (#104) ────────────────────────
+
+def _to_semantic_llm_msg(m: dict) -> dict:
+    """Нормализовать сообщение для OpenAI-совместимого вызова (role='summary' -> 'user')."""
+    msg = _to_llm_msg(m)
+    role = str(msg.get("role") or "user")
+    content = str(msg.get("content") or "")
+    if role not in ("system", "user", "assistant"):
+        if role == "summary":
+            lvl = bucket_level_of(m)
+            prefix = f"[Сводка B{lvl}] "
+            if not content.startswith("[Сводка"):
+                content = prefix + content
+        return {"role": "user", "content": content}
+    return {"role": role, "content": content}
+
+
+def _extract_doc_topics(doc: dict) -> tuple[str, ...]:
+    raw = doc.get("topics")
+    if isinstance(raw, str):
+        parts = [raw]
+    elif isinstance(raw, (list, tuple)):
+        parts = [str(p) for p in raw]
+    else:
+        return ()
+    out: list[str] = []
+    for p in parts:
+        t = p.strip().lower()
+        if t and t not in out:
+            out.append(t)
+    return tuple(out)
+
+
+def build_chunk_items(msgs: list[dict], *, max_level: int = 3) -> list[ChunkItem]:
+    """Преобразовать записи сессии в снимок ChunkItem для семантической компрессии."""
+    items: list[ChunkItem] = []
+    for idx, doc in enumerate(msgs):
+        slug = str(doc.get("msg_id") or doc.get("_id") or f"idx_{idx}")
+        text = (doc.get("content") or "") if doc.get("role") == "summary" else _to_llm_msg(doc)["content"]
+        items.append(
+            ChunkItem(
+                slug=slug,
+                index=idx,
+                bucket=bucket_level_of(doc, max_level=max_level),
+                role=str(doc.get("role") or "user"),
+                tokens=message_tokens(doc),
+                text=text,
+                timestamp=_iso_ts(doc.get("timestamp")),
+                topics=_extract_doc_topics(doc),
+                pinned=bool(doc.get("pinned")),
+                ref_count=int(doc.get("ref_count") or 0),
+                protected=bool(doc.get("protected")),
+            )
+        )
+    return items
+
+
+def _commit_semantic_block(
+    session_id: str,
+    block,
+    group_docs: list[dict],
+    *,
+    session_repo: SessionRepoProtocol,
+    archive_repo: ArchiveRepoProtocol,
+) -> dict:
+    """Архивировать оригиналы и атомарно подменить группу на готовый текст блока (0 LLM-вызовов)."""
+    archive_repo.archive_messages(session_id, group_docs, reason="semantic_compressed")
+    first, last = group_docs[0], group_docs[-1]
+    ch = _summary_channel_for_group(group_docs)
+    ts_from = first.get("ts_from") or _iso_ts(first.get("timestamp"))
+    ts_to = last.get("ts_to") or _iso_ts(last.get("timestamp"))
+    tr = joined_range(first, last)
+    if not tr.strip(RANGE_SEP).strip():
+        tr = format_time_range(ts_from, ts_to)
+    src_msgs = sum(max(1, int(d.get("source_msgs") or 1)) for d in group_docs)
+    merged = {
+        "session_id": session_id,
+        "msg_id": block.merged_id,
+        "timestamp": first.get("timestamp"),
+        "role": "summary",
+        "is_summary": True,
+        "content": block.text,
+        "compression_level": block.dst_bucket,
+        "time_from": first.get("time_from") or _fmt_ts(first.get("timestamp")),
+        "time_to": last.get("time_to") or _fmt_ts(last.get("timestamp")),
+        "time_range": tr,
+        "ts_from": ts_from,
+        "ts_to": ts_to,
+        "source_msgs": src_msgs,
+        "topics": list(block.topics),
+        **({SUMMARY_CHANNEL: ch} if ch else {}),
+    }
+    merged["_id"] = session_repo.insert_summary(merged)
+    session_repo.hide_ids([d["_id"] for d in group_docs], MERGED_INTO.format(msg_id=block.merged_id))
+    return merged
+
+
+async def run_semantic_compression(
+    session_id: str,
+    llm_config: dict | None,
+    *,
+    session_repo: SessionRepoProtocol,
+    archive_repo: ArchiveRepoProtocol,
+    meta_repo: MetaRepoProtocol | None,
+    llm_call: Callable[[list[dict]], Awaitable[str]] | None = None,
+    base_messages: list[dict] | None = None,
+    token_budget: int | None = None,
+    target_tokens: int | None = None,
+    dry_run: bool = False,
+    refresh: bool = False,
+    buckets: tuple[BucketSpec, ...] | None = None,
+    event_emit: EventEmitter | None = None,
+    fallback_compress_fn: Callable[[], Awaitable[str]] | None = None,
+) -> dict:
+    """Семантическая компрессия с пулом заготовок по бакетам и границам (#104).
+
+    Пул-сначала: если кэшированный пул покрывает дефицит (или окно уже в цели),
+    подмена выполняется детерминированно с 0 вызовов LLM. Хвостовой temp-вызов
+    LLM добавляется последним сообщением в копию base_messages и никогда не
+    пишется в session_repo.
+    """
+    del llm_config  # используется внутри замыкания llm_call
+    specs = buckets or live_bucket_matrix()
+    max_level = specs[-1].level
+    msgs = session_repo.get_all_for_compression(session_id)
+    if len(msgs) < 2:
+        return {
+            "ok": True,
+            "mutated": False,
+            "llm_called": False,
+            "from_pool": False,
+            "pool_remaining": 0,
+            "pool_scopes": {},
+            "applied": [],
+            "line": [str(m.get("msg_id") or m.get("_id") or "") for m in msgs],
+            "result": None,
+            "audit": None,
+        }
+
+    chunks = build_chunk_items(msgs, max_level=max_level)
+    budget = token_budget if token_budget is not None else sum(s.max_tokens for s in specs)
+    target = target_tokens if target_tokens is not None else int(budget * 0.8)
+    tokens_before = sum(c.tokens for c in chunks)
+
+    cached_pool = None if refresh else _semantic_pools.get(session_id)
+    use_pool = (
+        cached_pool is not None
+        and (
+            tokens_before <= target
+            or cached_pool.can_cover_deficit(chunks, target_tokens=target)
+            or llm_call is None
+        )
+    )
+
+    llm_called = False
+    from_pool = False
+    fallback_called = False
+    audit = None
+
+    if use_pool and cached_pool is not None:
+        from_pool = True
+        full_pool = cached_pool
+        try:
+            result, remaining_pool = plan_from_pool(
+                cached_pool,
+                chunks,
+                token_budget=budget,
+                target_tokens=target,
+            )
+        except ConservationViolationError as exc:
+            return {"ok": False, "error": str(exc), "mutated": False, "llm_called": False, "from_pool": True, "fallback_called": False}
+    else:
+        if llm_call is None:
+            return {
+                "ok": False,
+                "error": "Пул заготовок пуст или недостаточен, а llm_call не передан",
+                "mutated": False,
+                "llm_called": False,
+                "from_pool": False,
+                "fallback_called": False,
+            }
+        tail_msg = build_tail_analysis_message(chunks, token_budget=budget, target_tokens=target)
+        call_messages = (
+            list(base_messages)
+            if base_messages is not None
+            else [_to_semantic_llm_msg(m) for m in msgs]
+        )
+        call_messages.append(tail_msg)
+        llm_called = True
+        raw_reply = await llm_call(call_messages)
+        try:
+            full_pool, audit = parse_and_build_pool(
+                raw_reply,
+                chunks,
+                session_id=session_id,
+                created_at=datetime.utcnow().isoformat(timespec="seconds"),
+            )
+            result, remaining_pool = select_from_pool(
+                full_pool,
+                chunks,
+                token_budget=budget,
+                target_tokens=target,
+            )
+            # Узкий дозапрос склейки, если первый проход не дал годного блока под дефицит.
+            if not result.within_budget:
+                fb_slice = select_fallback_slice(full_pool, chunks)
+                if fb_slice:
+                    fallback_called = True
+                    fb_raw = await llm_call([build_narrow_merge_message(fb_slice)])
+                    fb_block = parse_narrow_block(fb_raw, fb_slice, full_pool)
+                    if fb_block is not None:
+                        full_pool = SemanticPool(
+                            session_id=full_pool.session_id,
+                            chunks=full_pool.chunks,
+                            scores=full_pool.scores,
+                            blocks=(*full_pool.blocks, fb_block),
+                            model_line=full_pool.model_line,
+                            distant_links=full_pool.distant_links,
+                            created_at=full_pool.created_at,
+                        )
+                        result, remaining_pool = select_from_pool(
+                            full_pool,
+                            chunks,
+                            token_budget=budget,
+                            target_tokens=target,
+                        )
+        except (ValueError, ConservationViolationError) as exc:
+            if not dry_run and fallback_compress_fn is not None:
+                summary = await fallback_compress_fn()
+                return {
+                    "ok": True,
+                    "mutated": True,
+                    "llm_called": True,
+                    "from_pool": False,
+                    "fallback_called": True,
+                    "fallback_mode": "standard",
+                    "fallback_reason": str(exc),
+                    "fallback_summary": summary,
+                    "pool_remaining": 0,
+                    "pool_scopes": {},
+                    "applied": [],
+                    "line": [],
+                    "result": None,
+                    "audit": None,
+                }
+            return {
+                "ok": False,
+                "error": str(exc),
+                "mutated": False,
+                "llm_called": True,
+                "from_pool": False,
+                "fallback_called": fallback_called,
+            }
+
+    if dry_run:
+        if llm_called:
+            # Сохраняем полный пул до расхода, чтобы следующий dry_run=False применился за 0 LLM-вызовов.
+            _semantic_pools[session_id] = full_pool
+        scopes = {k: len(v) for k, v in full_pool.blocks_by_scope(chunks).items()}
+        return {
+            "ok": True,
+            "mutated": False,
+            "llm_called": llm_called,
+            "from_pool": from_pool,
+            "fallback_called": fallback_called,
+            "pool_remaining": len(full_pool.blocks),
+            "pool_scopes": scopes,
+            "applied": [b.slug for b in result.applied],
+            "line": list(result.line),
+            "result": result,
+            "audit": audit,
+        }
+
+    if not result.applied:
+        _semantic_pools[session_id] = remaining_pool
+        scopes = {k: len(v) for k, v in remaining_pool.blocks_by_scope(chunks).items()}
+        return {
+            "ok": True,
+            "mutated": False,
+            "llm_called": llm_called,
+            "from_pool": from_pool,
+            "fallback_called": fallback_called,
+            "pool_remaining": len(remaining_pool.blocks),
+            "pool_scopes": scopes,
+            "applied": [],
+            "line": list(result.line),
+            "result": result,
+            "audit": audit,
+        }
+
+    by_slug = {str(doc.get("msg_id") or doc.get("_id") or f"idx_{idx}"): doc for idx, doc in enumerate(msgs)}
+    applied_payload: list[dict] = []
+    for block in result.applied:
+        group_docs = [by_slug[s] for s in block.sources if s in by_slug]
+        if len(group_docs) != len(block.sources):
+            return {
+                "ok": False,
+                "error": f"Не найдены все исходные записи для блока {block.slug}",
+                "mutated": False,
+                "llm_called": llm_called,
+                "from_pool": from_pool,
+            }
+        merged = _commit_semantic_block(
+            session_id,
+            block,
+            group_docs,
+            session_repo=session_repo,
+            archive_repo=archive_repo,
+        )
+        applied_payload.append({
+            "block": block.slug,
+            "msg_id": merged["msg_id"],
+            "level": block.dst_bucket,
+            "scope": block.scope,
+            "sources": list(block.sources),
+            "topics": list(block.topics),
+            "text": block.text,
+        })
+
+    if meta_repo is not None:
+        meta_repo.delete(session_id)
+    _semantic_pools[session_id] = remaining_pool
+
+    after_msgs = session_repo.get_all_for_compression(session_id)
+    after_chunks = build_chunk_items(after_msgs, max_level=max_level)
+    scopes = {k: len(v) for k, v in remaining_pool.blocks_by_scope(after_chunks).items()}
+    if event_emit is not None:
+        event_emit("context_compressed", {
+            "session": session_id,
+            "total_msgs": len(after_msgs),
+            "summaries": applied_payload,
+        })
+
+    return {
+        "ok": True,
+        "mutated": True,
+        "llm_called": llm_called,
+        "from_pool": from_pool,
+        "fallback_called": fallback_called,
+        "pool_remaining": len(remaining_pool.blocks),
+        "pool_scopes": scopes,
+        "applied": [b.slug for b in result.applied],
+        "applied_details": applied_payload,
+        "line": list(result.line),
+        "result": result,
+        "audit": audit,
+    }

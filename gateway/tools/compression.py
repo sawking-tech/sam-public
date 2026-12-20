@@ -7,7 +7,7 @@ from memory.segments import parse_index_selector
 
 from .. import compression
 
-VALID_ACTIONS = ("compress", "status", "ignore", "cut_blocks", "merge")
+VALID_ACTIONS = ("compress", "semantic", "status", "ignore", "cut_blocks", "merge")
 
 
 def _parse_targets(raw: Any) -> list[str]:
@@ -37,6 +37,36 @@ def _format_status(sid: str, msgs: list[dict], specs: tuple[compression.BucketSp
     return "\n".join(lines)
 
 
+def _format_semantic_result(res: dict | str) -> str:
+    if isinstance(res, str):
+        return res
+    if res.get("fallback_mode") == "standard":
+        return (
+            f"Семантическая компрессия (откат на стандартное B0..B3): "
+            f"{res.get('fallback_summary', '')} (причина: {res.get('fallback_reason', '')})"
+        )
+    if not res.get("ok"):
+        return f"Семантическая компрессия прервана без изменений: {res.get('error', 'ошибка')}"
+    src_label = "из пула (0 LLM)" if res.get("from_pool") else ("хвостовой temp-вызов" if res.get("llm_called") else "без вызова LLM")
+    p = res.get("result")
+    parts = [f"Семантическая компрессия ({src_label}):"]
+    if p is not None:
+        parts.append(
+            f"{p.tokens_before} -> {p.tokens_after} ток., "
+            f"эконом. {p.efficiency_before:.4f} -> {p.efficiency_after:.4f}, "
+            f"применено: {len(p.applied)}"
+        )
+    else:
+        parts.append("изменений не требуется")
+    scopes = res.get("pool_scopes") or {}
+    scope_txt = ", ".join(f"{k}:{v}" for k, v in scopes.items()) if scopes else "пусто"
+    parts.append(f"в пуле осталось {res.get('pool_remaining', 0)} ({scope_txt})")
+    audit = res.get("audit")
+    if audit is not None and not audit.ok:
+        parts.append("аудит: " + "; ".join(audit.warnings))
+    return " | ".join(parts)
+
+
 async def compress_session_impl(
     params: dict,
     *,
@@ -45,9 +75,10 @@ async def compress_session_impl(
     archive_repo: Any,
     meta_repo: Any,
     compress_fn: Callable[[str, bool], Awaitable[str]],
+    semantic_fn: Callable[[str, bool, bool], Awaitable[dict | str]] | None = None,
     buckets_fn: Callable[[], tuple[compression.BucketSpec, ...]] = compression.build_bucket_matrix,
 ) -> str:
-    """Единая точка управления сжатием треда (матрица B0..B3, ignore, cut_blocks, merge)."""
+    """Единая точка управления сжатием треда (матрица B0..B3, semantic-пул, ignore, cut_blocks, merge)."""
     sid = str(params.get("session_id") or default_session or "default").strip() or "default"
     action = str(params.get("action") or "compress").strip().lower()
     if action not in VALID_ACTIONS:
@@ -58,6 +89,14 @@ async def compress_session_impl(
     if action == "status":
         msgs = session_repo.get_all_for_compression(sid)
         return _format_status(sid, msgs, specs)
+
+    if action == "semantic":
+        if semantic_fn is None:
+            return "Семантическая компрессия не подключена"
+        dry_run = bool(params.get("dry_run", False))
+        refresh = bool(params.get("refresh", False))
+        res = await semantic_fn(sid, dry_run, refresh)
+        return _format_semantic_result(res)
 
     if action == "compress":
         raw_force = params.get("force")

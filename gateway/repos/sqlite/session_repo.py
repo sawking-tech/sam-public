@@ -182,7 +182,7 @@ class SqliteSessionRepo:
         keep = {
             "_id", "role", "content", "timestamp", "msg_id", "tool_name", "tool_args", "tool_calls", "linger",
             "is_summary", "compression_level", "summary_channel", "time_from", "time_to", "time_range",
-            "ts_from", "ts_to", "source_msgs",
+            "ts_from", "ts_to", "source_msgs", "topics", "pinned", "ref_count", "protected",
         }
         rows = self._store.fetchall(
             "SELECT doc FROM sessions WHERE session_id = ? AND ignored = 0 ORDER BY timestamp ASC, id ASC",

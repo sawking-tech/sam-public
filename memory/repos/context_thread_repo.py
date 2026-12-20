@@ -215,7 +215,8 @@ class ContextThreadRepo:
                 {"session_id": session_id, **_VISIBLE},
                 {"_id": 1, "role": 1, "content": 1, "timestamp": 1, "msg_id": 1, "tool_name": 1, "tool_args": 1,
                  "tool_calls": 1, "linger": 1, "is_summary": 1, "compression_level": 1, "summary_channel": 1,
-                 "time_from": 1, "time_to": 1, "time_range": 1, "ts_from": 1, "ts_to": 1, "source_msgs": 1},
+                 "time_from": 1, "time_to": 1, "time_range": 1, "ts_from": 1, "ts_to": 1, "source_msgs": 1,
+                 "topics": 1, "pinned": 1, "ref_count": 1, "protected": 1},
                 sort=[("timestamp", 1)],
             ))
         except Exception:

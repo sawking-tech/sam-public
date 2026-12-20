@@ -1862,8 +1862,50 @@ class CreateTaskTool(BaseTool):
         ))
 
 
+async def compress_session_semantic(
+    session_id: str,
+    llm_config: dict,
+    *,
+    dry_run: bool = False,
+    refresh: bool = False,
+) -> dict:
+    """Семантическая компрессия с пулом заготовок по бакетам и границам (#104)."""
+    if not _mongo_ok:
+        return {"ok": False, "error": "MongoDB недоступна", "mutated": False, "llm_called": False}
+
+    async def _llm_call(messages: list[dict]) -> str:
+        resp = await llm_client.make_llm_call(
+            llm_config,
+            model=llm_config["model"],
+            messages=messages,
+            max_tokens=2000,
+        )
+        return resp.choices[0].message.content or ""
+
+    raw_msgs = session_repo.get_all_for_compression(session_id)
+    base_messages = [_compression_module._to_semantic_llm_msg(m) for m in raw_msgs]
+    return await _compression_module.run_semantic_compression(
+        session_id,
+        llm_config,
+        session_repo=session_repo,
+        archive_repo=archive_repo,
+        meta_repo=meta_repo,
+        llm_call=_llm_call if llm_config else None,
+        base_messages=base_messages,
+        dry_run=dry_run,
+        refresh=refresh,
+        buckets=_compression_module.live_bucket_matrix(),
+        event_emit=event_bus.emit,
+        fallback_compress_fn=(
+            (lambda: compress_session_history(session_id, llm_config, force=False))
+            if llm_config
+            else None
+        ),
+    )
+
+
 async def _impl_compress_session(params: dict) -> str:
-    """Управление сжатием треда: матрица бакетов B0..B3, статус, ignore/cut_blocks/merge."""
+    """Управление сжатием треда: матрица бакетов B0..B3, semantic-пул, статус, ignore/cut_blocks/merge."""
     from .tools import compression as _comp_tool
 
     default_sid = _token_usage.current_scope()[0] or _current_session_id
@@ -1874,6 +1916,12 @@ async def _impl_compress_session(params: dict) -> str:
             return "LLM не инициализирован"
         return await compress_session_history(sid, llm, force=force)
 
+    async def _run_semantic(sid: str, dry_run: bool, refresh: bool) -> dict | str:
+        llm = await get_service_llm() or _current_llm
+        if not llm and refresh:
+            return "LLM не инициализирован"
+        return await compress_session_semantic(sid, llm or {}, dry_run=dry_run, refresh=refresh)
+
     return await _comp_tool.compress_session_impl(
         params,
         default_session=default_sid,
@@ -1881,6 +1929,7 @@ async def _impl_compress_session(params: dict) -> str:
         archive_repo=archive_repo,
         meta_repo=meta_repo,
         compress_fn=_run_compress,
+        semantic_fn=_run_semantic,
     )
 
 
@@ -1915,9 +1964,11 @@ class CompressSessionTool(BaseTool):
         "Используй при просьбах «сожми историю», «покажи статус контекста/бакетов», «скрой оффтоп», «вырежи шумный блок»."
     )
     parameters = [
-        {"name": "action", "type": "string", "description": "Действие: compress (по умолчанию), status, ignore, cut_blocks, merge"},
+        {"name": "action", "type": "string", "description": "Действие: compress (по умолчанию), semantic, status, ignore, cut_blocks, merge"},
         {"name": "session_id", "type": "string", "description": "ID сессии (пусто = текущая)"},
         {"name": "force", "type": "boolean", "description": "Для compress: true — поднять старые 60% (min 2; 2->1 если осталось 2) по B2->B3, B1->B2, B0->B1 (по умолчанию true), false — только при переполнении"},
+        {"name": "dry_run", "type": "boolean", "description": "Для semantic: true — прогреть пул и показать план без записи в БД"},
+        {"name": "refresh", "type": "boolean", "description": "Для semantic: true — принудительно обновить пул новым хвостовым temp-вызовом LLM"},
         {"name": "target", "type": "string", "description": "ID или префикс msg_id (через запятую для ignore/merge, один для cut_blocks)"},
         {"name": "blocks", "type": "string", "description": "Для cut_blocks: номера или диапазоны подблоков ('0,2' или '1-2')"},
         {"name": "text", "type": "string", "description": "Для merge: готовый текст объединённой сводки"},
