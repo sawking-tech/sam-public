@@ -25,6 +25,7 @@ import platform
 import subprocess
 import urllib.request
 import urllib.error
+from urllib.parse import urlparse
 from datetime import datetime
 
 # Ключ SAM_API_KEY для запросов к gateway (SAM-79): модуль доступа общий с gateway, корень репозитория в пути
@@ -123,6 +124,39 @@ def get_presence_score() -> float:
     return round(score, 1)
 
 
+def is_local_server(server_url: str) -> bool:
+    host = (urlparse(server_url or "").hostname or "").strip().lower()
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
+def mcp_url_for_server(server_url: str, local_ip: str, port: int = MCP_PORT) -> str:
+    host = "127.0.0.1" if is_local_server(server_url) else (local_ip or "127.0.0.1")
+    return f"http://{host}:{port}"
+
+
+def fetch_mcp_capabilities(port: int = MCP_PORT, timeout: float = 2.0) -> list[str]:
+    """Читает реальный список поднятых MCP-серверов из /health агрегатора (без выдуманных caps)."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return []
+            doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return []
+    servers = doc.get("servers")
+    if not isinstance(servers, list):
+        return []
+    return sorted({str(s).strip() for s in servers if str(s).strip()})
+
+
+def mcp_already_running(port: int = MCP_PORT, timeout: float = 1.5) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as resp:
+            return getattr(resp, "status", 200) == 200
+    except Exception:
+        return False
+
+
 def collect_system_info(name: str, server: str) -> dict:
     ip = get_local_ip()
     return {
@@ -133,26 +167,10 @@ def collect_system_info(name: str, server: str) -> dict:
         "cpu":          platform.processor() or platform.machine(),
         "ram_gb":       get_ram_gb(),
         "gpu":          get_gpu(),
-        "mcp_url":      f"http://{ip}:{MCP_PORT}",
-        "capabilities": get_capabilities(),
+        "mcp_url":      mcp_url_for_server(server, ip, MCP_PORT),
+        "capabilities": fetch_mcp_capabilities(MCP_PORT),
         "auto_wake":    True,
     }
-
-
-def get_capabilities() -> list[str]:
-    caps = ["filesystem"]
-    # Playwright
-    try:
-        subprocess.run(["npx", "@playwright/mcp", "--version"],
-                       capture_output=True, timeout=5)
-        caps.append("playwright")
-    except Exception:
-        pass
-    # Windows Control
-    if platform.system() == "Windows":
-        caps.append("windows-control")
-        caps.append("screenshot")
-    return caps
 
 
 # ─── HTTP helpers ─────────────────────────────────────────────────────────────
@@ -232,6 +250,10 @@ def start_mcp_proxy() -> subprocess.Popen | None:
     aggregator = os.path.join(os.path.dirname(__file__), "mcp_aggregator.py")
     config = os.path.join(os.path.dirname(__file__), "configs", "local.json")
 
+    if mcp_already_running(MCP_PORT):
+        log.info("MCP aggregator already running on port %s - reusing it", MCP_PORT)
+        return None
+
     if not os.path.exists(config):
         log.warning("MCP configs/local.json not found - skipping aggregator")
         return None
@@ -272,17 +294,18 @@ def main():
     try:
         log.info("Starting ClientAgent on '%s' -> %s", args.name, args.server)
 
-        # Собрать инфу о системе
-        info = collect_system_info(args.name, args.server)
-        log.info("ClientAgent info ip=%s gpu=%s caps=%s", info["ip"], info["gpu"], info["capabilities"])
-
-        # Запустить mcp-proxy
+        # Запустить или переиспользовать mcp-proxy до сбора реальных capabilities
         if not args.no_mcp:
             mcp_proc = start_mcp_proxy()
 
+        # Собрать инфу о системе с честными capabilities из /health MCP
+        info = collect_system_info(args.name, args.server)
+        log.info("ClientAgent info ip=%s mcp_url=%s gpu=%s caps=%s",
+                 info.get("ip", ""), info.get("mcp_url", ""), info.get("gpu", ""), info.get("capabilities", []))
+
         # Зарегистрироваться
-        ok = post_json(f"{args.server}/sam/client/register", info)
-        if ok:
+        registered = post_json(f"{args.server}/sam/client/register", info)
+        if registered:
             log.info("ClientAgent registered successfully")
         else:
             log.warning("ClientAgent registration failed - will retry in heartbeats")
@@ -302,14 +325,23 @@ def main():
             time.sleep(HEARTBEAT_SEC)
             if not running:
                 break
+            cur_ip = get_local_ip()
+            cur_caps = fetch_mcp_capabilities(MCP_PORT)
+            if not registered or cur_ip != info.get("ip") or cur_caps != info.get("capabilities"):
+                info["ip"] = cur_ip
+                info["mcp_url"] = mcp_url_for_server(args.server, cur_ip, MCP_PORT)
+                info["capabilities"] = cur_caps
+                registered = post_json(f"{args.server}/sam/client/register", info)
+                if registered:
+                    log.info("ClientAgent re-registered ip=%s caps=%s", info.get("ip", ""), info.get("capabilities", []))
+                continue
             score = get_presence_score()
             ok = post_json(f"{args.server}/sam/client/heartbeat", {
                 "name": args.name,
                 "presence_score": score,
             })
             if not ok:
-                # Попробовать перерегистрироваться
-                post_json(f"{args.server}/sam/client/register", info)
+                registered = post_json(f"{args.server}/sam/client/register", info)
 
         # Уведомить сервер об офлайн
         post_json(f"{args.server}/sam/client/offline", {"name": args.name})

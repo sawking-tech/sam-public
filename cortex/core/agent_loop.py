@@ -755,6 +755,20 @@ def parse_tool_args(raw: Any) -> tuple[dict, str | None]:
     return args, None
 
 
+_FAILED_TOOL_PREFIXES = (
+    "Ошибка",
+    "mcp_call ошибка",
+    "[GUARD]",
+    "[DENY]",
+    "Неизвестный инструмент",
+)
+
+
+def _is_failed_tool_result(text: str) -> bool:
+    head = (text or "").lstrip()
+    return head.startswith(_FAILED_TOOL_PREFIXES)
+
+
 async def execute_tool(
     deps: AgentLoopDeps,
     tc: Any,
@@ -789,7 +803,8 @@ async def execute_tool(
         })
         return {"role": "tool", "tool_call_id": tc.id, "content": content}
 
-    # Дедуп action-вызовов внутри loop
+    # Дедуп action-вызовов внутри loop (ошибки и отказы гарда в seen_calls не пишутся)
+    call_key: str | None = None
     if seen_calls is not None and name not in REPEATABLE_TOOLS:
         tool_key = args.get("tool", name)
         call_key = f"{name}:{tool_key}:{json.dumps(args, sort_keys=True)}"
@@ -799,7 +814,6 @@ async def execute_tool(
                 "role": "tool", "tool_call_id": tc.id,
                 "content": "[уже выполнено — дублирующий вызов проигнорирован]",
             }
-        seen_calls.add(call_key)
 
     deps.event_bus.emit("tool_call", {
         "name": name, "args": args,
@@ -853,6 +867,7 @@ async def execute_tool(
         })
 
     impl = deps.tool_impl.get(name)
+    succeeded = False
     if not impl:
         result = f"Неизвестный инструмент: {name}"
     else:
@@ -869,11 +884,14 @@ async def execute_tool(
                 pass
         try:
             result = await impl(args)
+            succeeded = True
             print(f"[Tool] {name}({list(args.keys())}) -> {str(result)[:80]}")
         except Exception as e:
             result = f"Ошибка {name}: {e}"
 
     result_str = str(result)
+    if call_key is not None and seen_calls is not None and succeeded and not _is_failed_tool_result(result_str):
+        seen_calls.add(call_key)
     deps.event_bus.emit("tool_result", _tool_result_event(deps, name, result_str, session_id, tc.id))
 
     # Vision: если результат содержит data:image/...;base64,... — НЕ кладём

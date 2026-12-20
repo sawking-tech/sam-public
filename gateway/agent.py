@@ -510,7 +510,7 @@ def schedule_background_compression(session_id: str, urgent: bool = False) -> bo
         is_trivial_summary=_is_trivial_summary,
         event_emit=event_bus.emit, gate=_idle_gate.gate, urgent=urgent,
         status=compression_watch, on_forget=_memory_autowriter(),
-        compress=lambda sid, llm, **kw: _compression_module.compress_session_exclusive(
+        compress=lambda sid, llm, **kw: _compression_module.compress_session_history(
             sid, llm, buckets=_compression_module.live_bucket_matrix(), **kw
         ),
     )
@@ -701,7 +701,9 @@ def _impl_forget(params: dict) -> str:
 
 
 def _impl_update_memory(params: dict) -> str:
-    return _memory_tools.update_memory_impl(params, rag_store, memory_repo)
+    return _memory_tools.update_memory_impl(
+        params, rag_store, memory_repo, allow_delete=_command_auth.secret_in_turn()
+    )
 
 
 # Catalog tools: gateway/tools/catalog.py

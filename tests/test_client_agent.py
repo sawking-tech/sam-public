@@ -34,6 +34,7 @@ def popen(monkeypatch):
         return started[-1]
     fake.alive = True
     monkeypatch.setattr(client_agent.subprocess, "Popen", fake)
+    monkeypatch.setattr(client_agent, "mcp_already_running", lambda port=0: False)
     patch_module_sleep(monkeypatch, client_agent, lambda s: None)
     return started, fake
 

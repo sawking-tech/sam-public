@@ -34,6 +34,14 @@
                 "mcp-server-time"
             ],
             "description": "Текущее время и часовые пояса"
+        },
+        {
+            "name": "control",
+            "command": "python",
+            "args": [
+                "mcp/windows_control_server.py"
+            ],
+            "description": "Windows: run_command, powershell, get_windows, screenshot, show_notification"
         }
     ]
 }

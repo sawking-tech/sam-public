@@ -92,14 +92,17 @@ def forget_impl(params: dict, store) -> str:
     return store.forget_by_query(query)
 
 
-def update_memory_impl(params: dict, store, memory_repo) -> str:
-    """Обновить факт. Поиск по тегу/regex, если new_text пустой — удалить."""
+def update_memory_impl(params: dict, store, memory_repo, *, allow_delete: bool = True) -> str:
+    """Обновить факт. Поиск по тегу/regex, если new_text пустой — удалить (при allow_delete=True)."""
     if memory_repo is None:
         return "MongoDB недоступен"
     tag = params.get("tag", "").strip()
     if not tag:
         return "Нужен tag для поиска факта"
     new_text = params.get("new_text", "")
+    is_delete = not str(new_text or "").strip()
+    if is_delete and not allow_delete:
+        return "[GUARD] Удаление факта из памяти требует ключа команд (вызови forget с ключом)."
     doc = memory_repo.find_one({"$or": [
         {"tags": {"$in": [tag]}},
         {"text": {"$regex": tag, "$options": "i"}},
@@ -107,7 +110,7 @@ def update_memory_impl(params: dict, store, memory_repo) -> str:
     if not doc:
         return f"Факт '{tag}' не найден"
     mongo_id = str(doc["_id"])
-    if not new_text:
+    if is_delete:
         store.forget_by_id(mongo_id)
         return f"Удалил: {doc['text'][:80]}"
     # update с reindex=True — пересоздать vector с новым текстом
