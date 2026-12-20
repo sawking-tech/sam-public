@@ -11,6 +11,24 @@ from gateway.repos.archive_repo import ArchiveRepo
 from gateway.repos.session_repo import SessionRepo
 from tests.fakes_core import app_client  # noqa: F401  фикстура
 
+_ORIG_BUILD_BUCKET_MATRIX = compression.build_bucket_matrix
+
+
+@pytest.fixture(autouse=True)
+def pin_legacy_matrix_30(monkeypatch):
+    """Фиксирует матрицу L=30, B3=5 для сценариев наблюдателя, рассчитанных на 30 сообщений."""
+    monkeypatch.setattr(compression, "HISTORY_LIMIT", 30)
+    monkeypatch.setattr(compression, "B3_MAX_MSGS", 5)
+    monkeypatch.setattr(compression, "CEILING_MSGS", 30)
+    monkeypatch.setattr(
+        compression,
+        "build_bucket_matrix",
+        lambda limit=30, b3_max=5, b0_pct=compression.B0_SHARE_PCT,
+               evict_pct=compression.EVICT_PCT, raw_spec=None: _ORIG_BUILD_BUCKET_MATRIX(
+            limit=limit, b3_max=b3_max, b0_pct=b0_pct, evict_pct=evict_pct, raw_spec=raw_spec
+        ),
+    )
+
 
 class _Clock:
     def __init__(self):

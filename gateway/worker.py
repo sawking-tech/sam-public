@@ -17,7 +17,11 @@ from typing import Any, Awaitable, Callable
 
 from .env import env_float, env_int
 from .tools.agents import ASK_TOOL, REQUEST_STEPS_TOOL, RESULT_PREVIEW
-from .worker_partial import partial_result
+from .worker_partial import (
+    AUTO_CONTINUE_PROMPT,
+    MAX_AUTO_CONTINUATIONS,
+    partial_result,
+)
 
 # Сообщение создателя в ходе воркера (agent_loop) и при воскрешении (run_worker с prior_messages)
 INJECT_PREFIX = "[INJECT]"
@@ -150,10 +154,12 @@ async def wait_answer(deps: WorkerDeps, session_id: str) -> list[str]:
 async def _loop_until_answered(deps: WorkerDeps, messages: list, llm_config: dict, session_id: str) -> str:
     """Цикл агента до итога. Сообщение создателя, легшее в очередь за последний шаг или пришедшее в ожидании после
     его вопроса, не теряется: ещё раунд цикла с ним вместо итога (SAM-91, смоук 10 окт). Шаги кончились, а просьба о
-    шагах ждёт ответа - агент ждёт его так же: выдача продолжает работу. Без итога - частичный итог (SAM-212)."""
+    шагах ждёт ответа - агент ждёт его так же: выдача продолжает работу. Без ответа и при исчерпании шагов -
+    до MAX_AUTO_CONTINUATIONS ограниченных автопродолжений (SAM #106), затем частичный итог (SAM-212)."""
     from .agent_loop import STEP_LIMIT_REPLY   # agent_loop импортирует этот модуль: импорт при вызове
     final, out_of_steps = "", False
-    for round_no in range(MAX_ANSWER_ROUNDS + 1):
+    answer_rounds, auto_continuations = 0, 0
+    while True:
         messages[:], _ = compact_task_messages(messages)
         result, _ = await deps.agent_loop(
             messages, llm_config, deps.worker_tool_names,
@@ -162,18 +168,27 @@ async def _loop_until_answered(deps: WorkerDeps, messages: list, llm_config: dic
         answer = get_last_answer()
         out_of_steps = not answer and result == STEP_LIMIT_REPLY
         final = answer or result
-        if round_no == MAX_ANSWER_ROUNDS:
-            break
-        answers = drain_injects(deps.event_bus, session_id)
-        if not answers and (question_pending(messages)
-                            or out_of_steps and question_pending(messages, REQUEST_STEPS_TOOL)):
-            print(f"[Worker] {session_id}: жду ответ создателя до {deps.answer_wait_s:.0f} с")
-            answers = await wait_answer(deps, session_id)
-        if not answers:
-            break
-        print(f"[Worker] {session_id}: ответ создателя до итога - продолжаю")
-        messages.extend({"role": "user", "content": f"{INJECT_PREFIX} {a}"} for a in answers)
-        set_last_answer(None)   # итог «жду ответа» снят: следующий раунд даст свой
+        answers: list[str] = []
+        waited_unanswered = False
+        if answer_rounds < MAX_ANSWER_ROUNDS:
+            answers = drain_injects(deps.event_bus, session_id)
+            if not answers and (question_pending(messages)
+                                or out_of_steps and question_pending(messages, REQUEST_STEPS_TOOL)):
+                print(f"[Worker] {session_id}: жду ответ создателя до {deps.answer_wait_s:.0f} с")
+                answers = await wait_answer(deps, session_id)
+                waited_unanswered = not answers
+        if answers:
+            answer_rounds += 1
+            print(f"[Worker] {session_id}: ответ создателя до итога - продолжаю")
+            messages.extend({"role": "user", "content": f"{INJECT_PREFIX} {a}"} for a in answers)
+            set_last_answer(None)   # итог «жду ответа» снят: следующий раунд даст свой
+            continue
+        if out_of_steps and not waited_unanswered and auto_continuations < MAX_AUTO_CONTINUATIONS:
+            auto_continuations += 1
+            print(f"[Worker] {session_id}: шаги кончились - авто-продолжение {auto_continuations}/{MAX_AUTO_CONTINUATIONS}")
+            messages.append({"role": "user", "content": AUTO_CONTINUE_PROMPT})
+            continue
+        break
     if out_of_steps:
         return partial_result(messages, unanswered=question_pending(messages, REQUEST_STEPS_TOOL),
                               limit=RESULT_PREVIEW)

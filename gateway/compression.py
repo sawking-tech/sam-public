@@ -51,8 +51,8 @@ from .spoken_history import strip_fate_mark
 
 # ─── Матрица бакетов (B0 -> B1 -> B2 -> B3) и плавающее окно ────────────────
 
-HISTORY_LIMIT = env_int("SAM_HISTORY_LIMIT", 30)
-B3_MAX_MSGS = env_int("SAM_COMPRESS_B3_MAX", 5)
+HISTORY_LIMIT = env_int("SAM_HISTORY_LIMIT", 60)
+B3_MAX_MSGS = env_int("SAM_COMPRESS_B3_MAX", 8)
 B0_SHARE_PCT = env_int("SAM_COMPRESS_B0_PCT", 20)
 B1_MID_RATIO = env_float("SAM_COMPRESS_B1_RATIO", 0.65)
 EVICT_PCT = env_int("SAM_COMPRESS_EVICT_PCT", 60)
@@ -496,7 +496,7 @@ def live_bucket_settings() -> dict[str, int]:
     cfg = get_instance()
     return {
         "context_history_limit": int(cfg.get("context_history_limit", HISTORY_LIMIT)),
-        "context_window_tokens": int(cfg.get("context_window_tokens", 32000)),
+        "context_window_tokens": int(cfg.get("context_window_tokens", 64000)),
         "context_keep_recent": int(cfg.get("context_keep_recent", 6)),
         "context_b0_pct": int(cfg.get("context_b0_pct", B0_SHARE_PCT)),
         "context_b3_max": int(cfg.get("context_b3_max", B3_MAX_MSGS)),

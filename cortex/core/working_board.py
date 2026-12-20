@@ -20,7 +20,7 @@ from typing import Any, Iterable
 from common import bus_health, cli_base, log_tail
 from common.env import env_int
 
-DEFAULT_BOARD_MAX_CHARS = env_int("SAM_WORKING_BOARD_MAX_CHARS", 32_000)
+DEFAULT_BOARD_MAX_CHARS = env_int("SAM_WORKING_BOARD_MAX_CHARS", 64_000)
 DEFAULT_MAX_PINNED_SLOTS = env_int("SAM_WORKING_BOARD_MAX_PINNED_SLOTS", 8)
 DEFAULT_PINNED_RATIO = 0.5  # по умолчанию pinned (верх) не занимают больше 50% бюджета борды
 DEFAULT_MAX_PIN_BOTTOM_SLOTS = env_int("SAM_WORKING_BOARD_MAX_PIN_BOTTOM_SLOTS", 4)

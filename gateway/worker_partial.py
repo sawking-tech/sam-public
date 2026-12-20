@@ -10,6 +10,12 @@ import json
 from .env import env_int
 
 STOPPED = "[ШАГИ КОНЧИЛИСЬ] Итог неполный: агент истратил пул шагов."
+STOPPED_PREFIX = "[ШАГИ КОНЧИЛИСЬ]"
+MAX_AUTO_CONTINUATIONS = env_int("SAM_MAX_AUTO_CONTINUATIONS", 2)
+AUTO_CONTINUE_PROMPT = (
+    "[СИСТЕМА] Шаги раунда кончились, итог ещё не готов. "
+    "Продолжи с места остановки и доведи задачу до проверенного результата."
+)
 UNANSWERED = "Просьба о шагах (request_steps) осталась без ответа создателя."
 STATUS_LINE = "Последний статус: {text}"
 STOPPED_AT = "Встал на: {call}"
@@ -63,6 +69,15 @@ def _last_text(messages: list) -> str:
         if m.get("role") == "assistant" and isinstance(m.get("content"), str) and m["content"].strip():
             return m["content"].strip()[:RESULT_CHARS]
     return ""
+
+
+def needs_auto_continuation(result: str, *, ok: bool = True, cancelled: bool = False) -> bool:
+    """True only when a worker stopped due to step exhaustion (not cancellation or hard failure)."""
+    if cancelled or not ok or not isinstance(result, str):
+        return False
+    from cortex.core.agent_loop import STEP_LIMIT_REPLY
+
+    return STOPPED_PREFIX in result or STEP_LIMIT_REPLY in result
 
 
 def partial_result(messages: list, *, unanswered: bool = False, limit: int = 500) -> str:

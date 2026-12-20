@@ -575,28 +575,62 @@ class RepoToolbox:
         return await asyncio.to_thread(self._exec_sync, cmd, work_dir, timeout_s)
 
     def _exec_sync(self, cmd: str, work_dir: Path, timeout_s: int) -> str:
+        proc: subprocess.Popen[str] | None = None
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
                 shell=True,
                 cwd=str(work_dir),
                 env=sanitized_exec_env(),
-                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=timeout_s,
-                check=False,
             )
-            combined = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+            combined = ((stdout or "") + ("\n" + stderr if stderr else "")).strip()
             text = f"exit={proc.returncode}\n{combined}" if combined else f"exit={proc.returncode}"
             if len(text) > MAX_EXEC_OUTPUT_CHARS:
                 text = text[:MAX_EXEC_OUTPUT_CHARS] + "\n... (обрезано по лимиту)"
             return log_tail.scrub_log_text(text)
         except subprocess.TimeoutExpired:
+            if proc is not None:
+                _kill_process_tree(proc)
             return f"Ошибка: команда превысила таймаут {timeout_s} с"
         except OSError as e:
             return f"Ошибка запуска команды: {e}"
+
+
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Kill timed-out shell command together with child processes so stdout/stderr pipes never hang."""
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        else:
+            proc.kill()
+    except (OSError, subprocess.SubprocessError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.communicate(timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
 class CompositeTools:

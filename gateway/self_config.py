@@ -34,11 +34,11 @@ DEFAULTS: dict[str, Any] = {
     "debug_mode": False,                 # debug: НЕ сохранять chat history в Mongo (только явный remember). Полезно для отладки промптов.
     "voice_gender": "female",            # род речи SAM по голосу: female | male (SAM-78)
     # Настройки контекста, бакетов сжатия и шлейфа (#86, ADR-MEM-004)
-    "context_history_limit": 30,         # общий потолок записей в матрице B0..B3
-    "context_window_tokens": 32000,      # целевой потолок окна контекста в токенах
+    "context_history_limit": 60,         # общий потолок записей в матрице B0..B3
+    "context_window_tokens": 64000,      # целевой потолок окна контекста в токенах
     "context_keep_recent": 6,            # щит Last N свежих реплик B0 (не сжимаются)
     "context_b0_pct": 20,                # доля B0 в окне сообщений (%)
-    "context_b3_max": 5,                 # потолок архивных сводок B3
+    "context_b3_max": 8,                 # потолок архивных сводок B3
     "context_evict_pct": 60,             # доля сброса переполненного бакета (%)
     "context_trail_depth": 10,           # число хранимых дельт в шлейфе Base + N
     "context_prefix_refresh_kv_pct": 50, # окно обновления замороженного статического префикса при падении KV (%)

@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping
 
@@ -51,6 +52,43 @@ READONLY_TOOLS = frozenset({
 # Отчёт воркера повторяется дословно законно: «ОТВЕТ:», отклонённый до первого действия ([REJECT]), после работы
 # приходит тем же текстом и должен закончить задачу
 REPEATABLE_TOOLS = READONLY_TOOLS | {"report_status"}
+
+# Read-only observer-инструменты внутри mcp_call: состояние мира меняется
+# между вызовами (open -> get_windows -> close -> get_windows), повтор не
+# является дубликатом — дедуп их не блокирует и не запоминает (SAM #106).
+REPEATABLE_MCP_TOOLS: frozenset[str] = frozenset({
+    "get_windows", "tasklist", "get_audio_state", "screenshot",
+    "list_tasks", "task_status", "bg_list", "bg_tail",
+})
+
+
+def _is_repeatable_call(name: str, args: dict) -> bool:
+    if name in REPEATABLE_TOOLS:
+        return True
+    if name == "mcp_call":
+        return str(args.get("tool") or "").strip() in REPEATABLE_MCP_TOOLS
+    return False
+
+
+# SAM #106: один авто-пинок модели, обещающей действие, но не вызывающей ни одного инструмента
+MAX_PROMISE_NUDGES = 1
+PROMISE_NUDGE_PROMPT = (
+    "[СИСТЕМА] Ты пообещала действие, но не вызвала ни один инструмент. "
+    "Выполни обещание вызовом инструмента прямо сейчас или честно скажи, что останавливаешься."
+)
+_ACTION_PROMISE_RE = re.compile(
+    r"(?<!\bне\s)\b(?:"
+    r"запускаю|запущу|"
+    r"сейчас\s+(?:запущу|вызову|сделаю|проверю|посмотрю|поищу|открою|поставлю)|"
+    r"теперь\s+(?:посмотрю|поищу|сделаю|вызову|запущу|проверю)|"
+    r"приступаю\s+к"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_unfulfilled_action_promise(text: str) -> bool:
+    return bool(text and _ACTION_PROMISE_RE.search(text))
 
 # Шлюзы к инструментам: имя одно, дела разные (mcp_call - сотни инструментов устройства). Повтор подряд считается по вызову
 # целиком, иначе пять разных команд подряд закрывают ход агента как цикл (28 окт: 7 из 30 агентов ушли с итогом «Готово.»)
@@ -202,6 +240,8 @@ class AgentLoopDeps:
     split_hints: Mapping[str, str] = field(default_factory=dict)
     # Какие сессии ограничены по длине озвучки (голосовые); None - как раньше, только ROLE_MAIN
     voice_limits_for: Callable[[str], bool] | None = None
+    # Есть ли уже запущенные фоновые задачи: не пинать модель за «запускаю», если работа уже идёт (SAM #106)
+    has_active_tasks: Callable[[], bool] = lambda: False
 
 
 async def run_agent_loop(
@@ -250,6 +290,7 @@ async def _run_agent_loop(
     outcomes: dict[str, int] = {}   # вызов вместе с результатом -> сколько раз (SAM-80)
     no_progress = False
     runaways = 0   # оборванных стражем ответов агента подряд: первый - замечание и повтор, второй - итог без модели
+    nudges_done = 0   # SAM #106: не больше MAX_NUDGES авто-пинков за ход
     is_main = token_usage.role_for_session(session_id) == token_usage.ROLE_MAIN
     voice = deps.voice_limits_for(session_id) if deps.voice_limits_for is not None else is_main   # голосовые пороги длины - только живой голос
     agent_max_chars = 0 if is_main else runaway.AGENT_TEXT_MAX_CHARS
@@ -464,6 +505,16 @@ async def _run_agent_loop(
                         deps.strip_thinking(resp2.choices[0].message.content or "")
                         or "Готово."
                     ), tools_used
+                # SAM #106: обещание действия без tool_calls и без активных фоновых задач - один авто-пинок
+                if (not force_finish
+                        and not tools_used
+                        and nudges_done < MAX_PROMISE_NUDGES
+                        and _looks_like_unfulfilled_action_promise(cleaned)
+                        and not deps.has_active_tasks()):
+                    nudges_done += 1
+                    deps.event_bus.emit("promise_nudge", {"session": session_id, "turn": turn})
+                    messages.append({"role": "user", "content": PROMISE_NUDGE_PROMPT})
+                    continue
                 return cleaned, tools_used
 
             if force_finish:
@@ -805,7 +856,7 @@ async def execute_tool(
 
     # Дедуп action-вызовов внутри loop (ошибки и отказы гарда в seen_calls не пишутся)
     call_key: str | None = None
-    if seen_calls is not None and name not in REPEATABLE_TOOLS:
+    if seen_calls is not None and not _is_repeatable_call(name, args):
         tool_key = args.get("tool", name)
         call_key = f"{name}:{tool_key}:{json.dumps(args, sort_keys=True)}"
         if call_key in seen_calls:

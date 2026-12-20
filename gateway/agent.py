@@ -2800,6 +2800,7 @@ def _get_agent_loop_deps() -> _agent_loop_module.AgentLoopDeps:
         linger_tools=LINGER_TOOLS,
         split_hints=_apps_tool.SPLIT_HINTS,
         voice_limits_for=_is_voice_session,
+        has_active_tasks=lambda: running_workers(_task_handles) > 0,
     )
 
 

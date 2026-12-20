@@ -16,6 +16,11 @@ from typing import Any, Awaitable, Callable
 from .acp.prompt import TEXT, THOUGHT, TOOL
 from .env import env_float, env_int
 from .tools.agents import AGENT_MARKS, TASK_SESSION_PREFIX, is_ancestor, peer_mark
+from .worker_partial import (
+    AUTO_CONTINUE_PROMPT,
+    MAX_AUTO_CONTINUATIONS,
+    needs_auto_continuation,
+)
 
 INBOX_POLL_S = env_float("SAM_CORTEX_INBOX_POLL_S", 1.0)   # создатель отвечает ходом модели (4-13 с): раз в секунду хватает
 ASK, STATUS, PERMISSION, SEND = "ask", "status", "permission", "send"   # виды события канала (cortex/acp/channels.KIND)
@@ -181,11 +186,18 @@ class CortexWorkers:
         self._alive.add(short_id)
         self._meta[short_id] = meta
         text, result, ok = description, "", False
+        auto_continuations = 0
         try:
             for turn in range(MAX_TURNS):
                 result, ok = await self._turn(short_id, text, self._meta_for(short_id, meta), parent_session, inbox_key)
                 if not ok or turn == MAX_TURNS - 1:   # последний ход: забранное сообщение уже некуда было бы деть
                     break
+                if needs_auto_continuation(result, ok=ok) and auto_continuations < MAX_AUTO_CONTINUATIONS:
+                    auto_continuations += 1
+                    print(f"[Cortex] задача {short_id}: шаги кончились - авто-продолжение "
+                          f"{auto_continuations}/{MAX_AUTO_CONTINUATIONS}")
+                    text = CONTINUE.format(description=description, result=result, message=AUTO_CONTINUE_PROMPT)
+                    continue
                 message = await self._next_message(short_id, inbox_key)
                 if message is None:
                     break

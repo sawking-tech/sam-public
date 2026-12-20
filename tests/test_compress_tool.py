@@ -51,9 +51,9 @@ async def test_compress_tool_status_and_compress_action(mongo_db):
         default_session="voice", session_repo=repo, archive_repo=archive, meta_repo=meta,
         compress_fn=_fake_compress,
     )
-    assert "Сессия voice: 3/30 записей" in st and "B0: 3/30 зап." in st and "B3: 0/5 зап." in st
+    assert "Сессия voice: 3/60 записей" in st and "B0: 3/60 зап." in st and "B3: 0/8 зап." in st
 
-    # Тёплый тред (есть сводка B1): квота B0 возвращается к базовым 6 слотам
+    # Тёплый тред (есть сводка B1): квота B0 возвращается к базовым 12 слотам (20% от L=60)
     mongo_db.sessions.insert_one({
         "_id": "id-sum-1", "msg_id": "sum-0001", "session_id": "voice",
         "role": "summary", "is_summary": True, "compression_level": 1,
@@ -64,7 +64,7 @@ async def test_compress_tool_status_and_compress_action(mongo_db):
         default_session="voice", session_repo=repo, archive_repo=archive, meta_repo=meta,
         compress_fn=_fake_compress,
     )
-    assert "B0: 3/6 зап." in warm_st and "B1: 1/12 зап." in warm_st
+    assert "B0: 3/12 зап." in warm_st and "B1: 1/26 зап." in warm_st
 
     res = await compress_session_impl(
         {"session_id": "voice", "force": False},
@@ -72,7 +72,7 @@ async def test_compress_tool_status_and_compress_action(mongo_db):
         compress_fn=_fake_compress,
     )
     assert called == [("voice", False)]
-    assert "Сжато voice (force=False)" in res and "Матрица: B0 3/6" in res
+    assert "Сжато voice (force=False)" in res and "Матрица: B0 3/12" in res
 
 
 @pytest.mark.parametrize("params, expect_substr", [

@@ -246,6 +246,101 @@ async def test_repo_exec_allows_safe_commands_2gt1_and_scrubs_env_secrets(tmp_pa
     assert "exit=0" in res and "CLEAN" in res and "sk-secret-value" not in res
 
 
+@pytest.mark.parametrize("timeout_s", [1, 2])
+@pytest.mark.asyncio
+async def test_repo_exec_timeout_kills_process_tree_without_pipe_deadlock(tmp_path: Path, monkeypatch, timeout_s: int):
+    import subprocess
+    import cortex.core.repo_tools as repo_tools_mod
+
+    seen: dict[str, object] = {}
+    killed: list[int] = []
+
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeProc:
+        def __init__(self, *args, **kwargs) -> None:
+            seen["stdin"] = kwargs.get("stdin")
+            seen["stdout"] = kwargs.get("stdout")
+            seen["stderr"] = kwargs.get("stderr")
+            self.pid = 42424
+            self.returncode = None
+            self.stdout = _FakeStream()
+            self.stderr = _FakeStream()
+            self._calls = 0
+
+        def communicate(self, timeout=None):
+            self._calls += 1
+            if self._calls == 1:
+                raise subprocess.TimeoutExpired(cmd="sleep", timeout=timeout)
+            return ("", "")
+
+        def kill(self) -> None:
+            killed.append(self.pid)
+
+    monkeypatch.setattr(repo_tools_mod.subprocess, "Popen", _FakeProc)
+
+    def _fake_kill_tree(proc) -> None:
+        killed.append(proc.pid)
+
+    monkeypatch.setattr(repo_tools_mod, "_kill_process_tree", _fake_kill_tree)
+
+    box = RepoToolbox(_seed_repo(tmp_path), policy=_sample_policy())
+    out = await box.call("repo_exec", {"command": "python -c \"import time; time.sleep(30)\"", "timeout_s": timeout_s})
+    assert out == f"Ошибка: команда превысила таймаут {timeout_s} с"
+    assert seen["stdin"] is subprocess.DEVNULL
+    assert seen["stdout"] is subprocess.PIPE
+    assert seen["stderr"] is subprocess.PIPE
+    assert killed == [42424]
+
+
+def test_kill_process_tree_closes_streams_when_post_kill_communicate_hangs(monkeypatch):
+    import subprocess
+    import cortex.core.repo_tools as repo_tools_mod
+
+    run_calls: list[list[str]] = []
+
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _HungProc:
+        def __init__(self) -> None:
+            self.pid = 51515
+            self.stdout = _FakeStream()
+            self.stderr = _FakeStream()
+            self.killed = False
+
+        def kill(self) -> None:
+            self.killed = True
+
+        def communicate(self, timeout=None):
+            raise subprocess.TimeoutExpired(cmd="hung", timeout=timeout)
+
+    def _fake_run(cmd, **kwargs):
+        run_calls.append(list(cmd))
+        assert kwargs.get("stdin") is subprocess.DEVNULL
+        return subprocess.CompletedProcess(cmd, 0)
+
+    proc = _HungProc()
+    monkeypatch.setattr(repo_tools_mod.subprocess, "run", _fake_run)
+    repo_tools_mod._kill_process_tree(proc)
+
+    if os.name == "nt":
+        assert run_calls == [["taskkill", "/PID", "51515", "/T", "/F"]]
+    else:
+        assert proc.killed is True
+    assert proc.stdout.closed is True
+    assert proc.stderr.closed is True
+
+
 def test_tool_policy_handles_repo_exec_and_readonly_git():
     policy = _sample_policy()
     assert policy.decide("repo_exec", {"command": "git status"}) == ALLOW

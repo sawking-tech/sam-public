@@ -15,6 +15,11 @@ from gateway.repos import ArchiveRepo, SessionMetaRepo, SessionRepo
 T0 = datetime(2026, 10, 10, 12, 0)
 LLM = {"model": "fake"}
 
+# Snapshot real module defaults before the fixture pins legacy 30-message matrix scenarios.
+_ORIG_HISTORY_LIMIT = compression.HISTORY_LIMIT
+_ORIG_B3_MAX_MSGS = compression.B3_MAX_MSGS
+_ORIG_BUILD_BUCKET_MATRIX = compression.build_bucket_matrix
+
 
 # ─── Утилиты ──────────────────────────────────────────────────────────────────
 
@@ -45,8 +50,19 @@ def _task(session):
 
 
 @pytest.fixture(autouse=True)
-def reset_state():
-    """Хэши сжатых кусков и занятые сессии - состояние модуля на процесс."""
+def reset_state(monkeypatch):
+    """Хэши сжатых кусков, занятые сессии и базовая матрица L=30 для старых сценариев модуля."""
+    monkeypatch.setattr(compression, "HISTORY_LIMIT", 30)
+    monkeypatch.setattr(compression, "B3_MAX_MSGS", 5)
+    monkeypatch.setattr(compression, "CEILING_MSGS", 30)
+    monkeypatch.setattr(
+        compression,
+        "build_bucket_matrix",
+        lambda limit=30, b3_max=5, b0_pct=compression.B0_SHARE_PCT,
+               evict_pct=compression.EVICT_PCT, raw_spec=None: _ORIG_BUILD_BUCKET_MATRIX(
+            limit=limit, b3_max=b3_max, b0_pct=b0_pct, evict_pct=evict_pct, raw_spec=raw_spec
+        ),
+    )
     compression._compress_hashes.clear()
     compression._compress_in_progress.clear()
     compression._failed_at.clear()
@@ -793,6 +809,21 @@ def test_build_bucket_matrix_scales_and_caps_b3(limit):
     assert sum(s.max_msgs for s in specs) == limit
     assert specs[-1].max_msgs == compression.B3_MAX_MSGS
     assert specs[0].max_msgs >= compression.KEEP_MIN
+
+
+def test_raised_default_limits_and_b3_cap_formula():
+    from cortex.core.working_board import DEFAULT_BOARD_MAX_CHARS
+    from gateway import self_config
+
+    assert _ORIG_HISTORY_LIMIT == 60
+    assert _ORIG_B3_MAX_MSGS == 8
+    assert self_config.DEFAULTS["context_history_limit"] == 60
+    assert self_config.DEFAULTS["context_window_tokens"] == 64000
+    assert self_config.DEFAULTS["context_b3_max"] == 8
+    assert DEFAULT_BOARD_MAX_CHARS == 64_000
+    # Formula caps B3 at eff_limit // 6, so L=30 clamps b3_max=8 down to 5 while L=60 yields 8.
+    assert _ORIG_BUILD_BUCKET_MATRIX(limit=30, raw_spec="")[-1].max_msgs == 5
+    assert _ORIG_BUILD_BUCKET_MATRIX(limit=60, raw_spec="")[-1].max_msgs == 8
 
 
 def test_parse_bucket_matrix_accepts_custom_and_rejects_invalid():
